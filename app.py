@@ -27,19 +27,34 @@ ROOT = Path(__file__).parent
 RUNS = ROOT / "runs"
 RUNS.mkdir(exist_ok=True)
 
-st.set_page_config(page_title="Forme d'aile volante", page_icon="✈️", layout="wide")
-st.markdown(
+st.set_page_config(
+    page_title="DroneOpt — Optimisation aérodynamique",
+    page_icon=":material/airplanemode_active:",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+    menu_items={
+        "Get help": None,
+        "Report a bug": None,
+        "About": None,
+    },
+)
+st.html(
     """
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&display=swap');
-    html, body, [class*="css"], .stApp { font-family: 'Schibsted Grotesk', system-ui, sans-serif; }
-    h1, h2, h3 { letter-spacing: -0.01em; font-weight: 700; }
-    .block-container { padding-top: 2.2rem; max-width: 1280px; }
-    div[data-testid="stMetric"] { background: #FFFFFF; border: 1px solid #DCE2E8; border-radius: 8px; padding: 10px 14px; }
-    button[role="tab"] { font-size: 1.02rem; }
+      header[data-testid="stHeader"] { background: transparent; }
+      footer { visibility: hidden; height: 0; }
+      [data-testid="stToolbar"] { visibility: hidden; }
+      [data-testid="stDecoration"] { display: none; }
+      .stTabs [role="tablist"] { gap: 0.35rem; border-bottom: 1px solid var(--border-color); }
+      .stTabs [role="tab"] { padding: 0.75rem 1rem 0.65rem; }
+      [data-testid="stMetric"] {
+        border: 1px solid var(--border-color);
+        border-radius: 10px;
+        padding: 0.75rem 1rem;
+      }
+      [data-testid="stAppViewBlockContainer"] { max-width: 1480px; }
     </style>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
 # --------------------------------------------------------------------------- #
@@ -80,10 +95,15 @@ def load_history(path: str, mtime: float) -> pd.DataFrame:
     return pd.read_csv(path)
 
 
-st.title("Forme optimale d'une aile volante")
-st.caption("Définissez la mission, laissez l'optimiseur explorer des milliers de formes, puis choisissez vous-même le compromis.")
+st.title("Optimisation d'aile volante", icon=":material/airplanemode_active:")
+st.caption("Configuration aérodynamique et structurelle · Exploration multi-objectifs · Sélection assistée")
 
-tab_proj, tab_opt, tab_comp, tab_exp = st.tabs(["Projet", "Optimisation", "Compromis", "Export"])
+tab_proj, tab_opt, tab_comp, tab_exp = st.tabs([
+    ":material/tune: Projet",
+    ":material/play_arrow: Optimisation",
+    ":material/compare_arrows: Compromis",
+    ":material/download: Export",
+])
 
 # --------------------------------------------------------------------------- #
 # Projet
@@ -93,6 +113,34 @@ with tab_proj:
 
     with left:
         job.name = st.text_input("Nom du projet", job.name)
+        import_file = st.file_uploader(
+            "Importer une configuration JSON",
+            type=["json"],
+            key="import_config_file",
+            help="Charge un fichier créé précédemment avec la structure job.json.",
+        )
+        if import_file is not None:
+            if st.button(
+                "Importer la configuration",
+                icon=":material/upload:",
+                type="secondary",
+                width="stretch",
+            ):
+                try:
+                    import_data = json.loads(import_file.getvalue().decode("utf-8"))
+                    if not isinstance(import_data, dict):
+                        raise ValueError("Le fichier JSON doit contenir un objet de configuration.")
+                    imported_job = JobConfig.from_dict(import_data)
+                    st.session_state.job = imported_job
+                    job = imported_job
+                    st.session_state.pop("start_eval", None)
+                    st.session_state.pop("chosen", None)
+                    st.success("Configuration importée.")
+                    st.rerun()
+                except json.JSONDecodeError as exc:
+                    st.error(f"JSON invalide : {exc.msg}")
+                except (UnicodeDecodeError, TypeError, ValueError) as exc:
+                    st.error(f"Configuration invalide : {exc}")
         with st.expander("Masse, énergie et propulsion", expanded=True):
             c1, c2 = st.columns(2)
             with c1:
@@ -114,6 +162,7 @@ with tab_proj:
                 number("CLmax du profil (bas Reynolds)", job.mission, "cl_max_section", min_value=0.4, max_value=1.8, step=0.05)
                 number("Part laminaire de la couche limite", job.mission, "laminar_fraction", min_value=0.0, max_value=1.0, step=0.05)
                 number("Facteur de traînée excédentaire", job.mission, "excess_drag", min_value=1.0, max_value=1.6, step=0.01)
+                number("Facteur d'Oswald", job.mission, "oswald_efficiency", min_value=0.5, max_value=1.0, step=0.01)
             with c2:
                 number("Facteur de charge ultime", job.mission, "ultimate_load_factor", min_value=2.0, step=0.5)
                 number("Masse surfacique peau + nervures (kg/m²)", job.mission, "skin_density_kg_m2", min_value=0.05, step=0.01)
@@ -144,7 +193,7 @@ with tab_proj:
             lo, hi, x0, fr = job.bounds_for(v.key)
             rows.append(dict(Variable=v.label, Unité=v.unit, Min=lo, Départ=x0, Max=hi, Figé=fr))
         edited = st.data_editor(
-            pd.DataFrame(rows), hide_index=True, use_container_width=True, height=600,
+            pd.DataFrame(rows), hide_index=True, width="stretch", height=600,
             disabled=["Variable", "Unité"], key="var_editor",
             column_config={"Min": st.column_config.NumberColumn(format="%.3f"),
                            "Départ": st.column_config.NumberColumn(format="%.3f"),
@@ -158,12 +207,11 @@ with tab_proj:
         for e in errors:
             st.error(e)
 
-    st.divider()
-    st.subheader("Design de départ")
+    st.subheader("Design de départ", icon=":material/architecture:")
     x_start = job.start()
     c1, c2 = st.columns([1, 1], gap="large")
     with c1:
-        st.plotly_chart(planform_fig(x_start), use_container_width=True)
+        st.plotly_chart(planform_fig(x_start), width="stretch")
     with c2:
         st.write("Évaluez le design de départ avant de lancer l'optimisation : cela vérifie que le calcul fonctionne et montre quelles contraintes il viole.")
         if st.button("Évaluer le design de départ", type="primary", disabled=bool(errors)):
@@ -184,7 +232,7 @@ with tab_proj:
                 a.metric("Autonomie", f"{r['endurance_min']:.0f} min")
                 b.metric("Marge statique", f"{r['static_margin_pct']:.1f} %")
                 c.metric("Finesse", f"{r['finesse']:.1f}")
-                st.dataframe(metrics_table(r, None), hide_index=True, use_container_width=True)
+                st.dataframe(metrics_table(r, None), hide_index=True, width="stretch")
 
 # --------------------------------------------------------------------------- #
 # Optimisation
@@ -196,7 +244,7 @@ EFFORT = {
 }
 
 with tab_opt:
-    st.subheader("Que faut-il optimiser ?")
+    st.subheader("Objectifs de conception", icon=":material/tune:")
     labels = {k: v["label"] for k, v in OBJECTIVES.items()}
     chosen_obj = st.multiselect("Objectifs (de 2 à 4)", list(labels), default=job.objectives,
                                 format_func=lambda k: f"{labels[k]} ({'maximiser' if OBJECTIVES[k]['maximize'] else 'minimiser'})",
@@ -263,7 +311,8 @@ with tab_opt:
         d_.metric("Temps écoulé", f"{p['elapsed_s'] / 60:.1f} min")
         status = p["status"]
         if status.startswith("error"):
-            st.error(status)
+            detail = status.split(":", 1)[1].strip() if ":" in status else status
+            st.error(f"Erreur du calcul : {detail}")
             log = RUNS / active / "log.txt"
             if log.exists():
                 st.code(log.read_text()[-2000:])
@@ -322,7 +371,7 @@ with tab_comp:
             st.subheader("Vos priorités")
             pc = st.columns(len(PRESETS) + 1)
             for i, name in enumerate(PRESETS):
-                if pc[i].button(name, use_container_width=True):
+                if pc[i].button(name, width="stretch"):
                     for k in objs:
                         st.session_state[f"w_{k}"] = float(PRESETS[name][k])
             sc = st.columns(len(objs))
@@ -331,7 +380,7 @@ with tab_comp:
                 extra = {} if f"w_{k}" in st.session_state else {"value": 5.0}
                 weights[k] = col.slider(OBJECTIVES[k]["label"], 0.0, 10.0, step=0.5, key=f"w_{k}", **extra)
             method = st.radio("Méthode de choix", ["tchebycheff", "somme"], horizontal=True,
-                              format_func=lambda m: "Meilleur équilibre (recommandé)" if m == "tchebycheff" else "Somme pondérée")
+                              format_func=lambda m: "Équilibre optimal" if m == "tchebycheff" else "Somme pondérée")
 
             with st.expander("Limites de mission (facultatif)"):
                 lim = {}
@@ -365,14 +414,14 @@ with tab_comp:
                 with g1:
                     st.plotly_chart(planform_fig(np.array(st.session_state.chosen["x"]), best,
                                                  base_x if base_row and base_row.get("valid") else None),
-                                    use_container_width=True)
+                                    width="stretch")
                 with g2:
                     st.plotly_chart(spanwise_fig(np.array(st.session_state.chosen["x"]), rjob, best["CL_cruise"]),
-                                    use_container_width=True)
+                                    width="stretch")
 
                 with st.expander("Toutes les grandeurs et l'écart avec le design de départ"):
                     st.dataframe(metrics_table(best, base_row if base_row and base_row.get("valid") else None),
-                                 hide_index=True, use_container_width=True)
+                                 hide_index=True, width="stretch")
 
                 st.subheader("Le front des compromis")
                 st.caption(f"{len(front)} designs non dominés sur {len(feasible)} designs faisables. "
@@ -384,15 +433,15 @@ with tab_comp:
                 ycol = c2.selectbox("Axe vertical", ax_opts, index=ax_opts.index(axes[1]), format_func=lambda k: METRIC_LABELS[k][0])
                 ccol = c3.selectbox("Couleur", ax_opts, index=ax_opts.index(axes[min(2, len(axes) - 1)]), format_func=lambda k: METRIC_LABELS[k][0])
                 st.plotly_chart(pareto_fig(sel, xcol, ycol, ccol, best, feasible.sample(min(1500, len(feasible)), random_state=0)),
-                                use_container_width=True)
-                st.plotly_chart(parallel_fig(ranked, objs, best), use_container_width=True)
+                                width="stretch")
+                st.plotly_chart(parallel_fig(ranked, objs, best), width="stretch")
 
                 st.subheader("Les cinq meilleurs compromis pour vos priorités")
                 top = ranked.head(5)
                 show = ["rang"] + [OBJECTIVES[k]["metric"] for k in objs] + ["mass_kg", "span_m", "area_m2", "aspect_ratio"]
                 show = list(dict.fromkeys(show))
                 st.dataframe(top[show].rename(columns={k: METRIC_LABELS[k][0] if k in METRIC_LABELS else k for k in show}).round(2),
-                             hide_index=True, use_container_width=True)
+                             hide_index=True, width="stretch")
 
 # --------------------------------------------------------------------------- #
 # Export
@@ -417,14 +466,14 @@ with tab_exp:
         secs = pd.DataFrame(sections_table(x, rjob.mission))
 
         c1, c2, c3 = st.columns(3)
-        c1.download_button("Design complet (JSON)", design_json, file_name="design.json", mime="application/json", use_container_width=True)
-        c2.download_button("Sections pour la CAO (CSV)", secs.to_csv(index=False), file_name="sections.csv", mime="text/csv", use_container_width=True)
+        c1.download_button("Design complet (JSON)", design_json, file_name="design.json", mime="application/json", width="stretch")
+        c2.download_button("Sections pour la CAO (CSV)", secs.to_csv(index=False), file_name="sections.csv", mime="text/csv", width="stretch")
         stl_path = ROOT / "runs" / ch["run"] / "aile.stl"
         write_stl(str(stl_path), wing_triangles(x, rjob.mission))
         c3.download_button("Maillage de l'aile (STL, mm)", stl_path.read_bytes(), file_name="aile.stl",
-                           mime="model/stl", use_container_width=True)
+                           mime="model/stl", width="stretch")
 
-        st.dataframe(secs.round(4), hide_index=True, use_container_width=True)
+        st.dataframe(secs.round(4), hide_index=True, width="stretch")
         st.warning("Le STL est la peau extérieure sans structure interne, avec le profil paramétrique (épaisseur NACA 4 chiffres, "
                    "cambrure et réflexe). Placez le CG à la position indiquée : "
                    f"x = {best['x_cg_m'] * 1000:.0f} mm derrière le bord d'attaque de l'emplanture.")

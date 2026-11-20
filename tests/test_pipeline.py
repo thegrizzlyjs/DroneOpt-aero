@@ -92,6 +92,36 @@ def test_airfoil_has_reflex():
     assert yc(0.99) > yc(0.9)                # ...qui remonte vers le bord de fuite : réflexe
 
 
+def test_mh60_calibration():
+    from droneopt.config import decode
+
+    job = JobConfig()
+    x = np.array([2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18,
+                  22.0, 22.0, 22.0, 22.0,
+                  -0.875, -1.75, -2.625, -3.5, 1.79, 1.0])
+    d = decode(x)
+    p = planform(d)
+    assert abs(p["S"] - 0.63) < 1e-6
+    assert abs(p["mac"] - 0.332) < 0.01
+    mass, _ = converge_mass(p, job.mission)
+    assert abs(mass - 2.50) < 0.01
+    cd0 = profile_cd0(p, job.mission, 16.0)[0]
+    assert abs(cd0 - 0.014) < 0.001
+
+
+def test_mh60_stall_consistency_diagnosis():
+    from droneopt.calibration import stall_consistency
+
+    diagnosis = stall_consistency(
+        mass_kg=2.50,
+        area_m2=0.63,
+        vstall_ms=10.5,
+        clmax=1.12,
+    )
+    assert 0.55 < diagnosis["implied_clmax"] < 0.60
+    assert 0.32 < diagnosis["implied_area_m2"] < 0.33
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

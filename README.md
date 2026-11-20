@@ -1,7 +1,7 @@
 # Forme optimale d'une aile volante
 
 Optimisation multi-objectifs (NSGA-II) d'une aile volante à 16 variables, évaluée par VLM (AeroSandbox),
-avec modèle de masse structurale, trim par position du CG et interface Streamlit pour choisir le compromis.
+avec modèle de masse structurale, trim par position du CG et interface graphique pour choisir le compromis.
 
 ## Installation (macOS)
 
@@ -11,6 +11,15 @@ pip install -r requirements.txt
 python tests/test_pipeline.py        # tests de plomberie (utilisent un faux solveur, sans AeroSandbox)
 streamlit run app.py
 ```
+
+## Lancer en fenêtre native
+
+```bash
+source .venv/bin/activate
+python run_desktop.py
+```
+
+Cette commande lance Streamlit comme serveur local invisible et ouvre l'application dans une fenêtre macOS native.
 
 ## Première chose à faire sur votre Mac : valider le solveur réel
 
@@ -51,6 +60,8 @@ Les tests fournis n'utilisent PAS AeroSandbox. Avant de lancer un long calcul :
 
 ## Étapes suivantes recommandées
 
-1. Étalonner `Mission` sur une aile existante dont vous connaissez la masse, la finesse et la vitesse de décrochage.
+1. La configuration initiale est étalonnée sur l'aile MH 60 fournie : masse hors aile, épaisseur du profil,
+   masse surfacique et majoration des longerons. Les écarts entre les données déclarées sont signalés par
+   `droneopt/calibration.py` avant toute validation à 10 %.
 2. Valider 3 finalistes en CFD (SU2) pour établir l'écart avec le VLM.
 3. Ajouter un fuselage ou une bosse centrale si votre « carlingue » en a une (le VLM ne le voit pas).

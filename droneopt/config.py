@@ -93,7 +93,7 @@ def planform(design: dict) -> dict:
 # --------------------------------------------------------------------------- #
 @dataclass
 class Mission:
-    fixed_mass_kg: float = 0.90        # tout sauf la structure d'aile (batterie, moteur, avionique, charge utile)
+    fixed_mass_kg: float = 1.35        # référence MH 60 : masse hors structure d'aile
     battery_wh: float = 60.0
     battery_usable: float = 0.85
     v_cruise: float = 16.0             # m/s
@@ -102,20 +102,21 @@ class Mission:
     eta_total: float = 0.55            # rendement hélice x moteur x variateur
     p_avionics_w: float = 5.0
     p_max_elec_w: float = 250.0        # puissance électrique max disponible
-    thickness_ratio: float = 0.12
+    thickness_ratio: float = 0.1008     # profil MH 60
     laminar_fraction: float = 0.20     # part de couche limite laminaire (surface imprimée => faible)
     excess_drag: float = 1.10          # interstices, rugosité, charnières
     extra_cda_m2: float = 0.0005       # traînée parasite hors aile (antenne, caméra, carénage)
-    cl_max_section: float = 1.00       # CLmax du profil, bas Reynolds, avec réflexe
+    cl_max_section: float = 1.12       # CLmax de référence MH 60, avec élevons relevés
+    oswald_efficiency: float = 0.81     # facteur d'Oswald mesuré sur l'aile MH 60
     ultimate_load_factor: float = 5.0
     relief_factor: float = 0.10        # soulagement de flexion dû à la masse répartie
-    skin_density_kg_m2: float = 0.35   # peau + nervures imprimées, par m² mouillé
+    skin_density_kg_m2: float = 0.6542 # peau + nervures imprimées, étalonné sur l'aile MH 60
     cap_density: float = 1600.0
     cap_sigma_pa: float = 600e6
     cap_E_pa: float = 120e9
     cap_min_area_m2: float = 4e-6
     max_tip_deflection: float = 0.10   # flèche en bout / demi-envergure
-    spar_knockdown: float = 3.0        # longerons réels vs idéaux (jonctions, colle, fixations)
+    spar_knockdown: float = 4.7182      # longerons réels vs idéaux, étalonné sur l'aile MH 60
     web_fraction: float = 0.25
     misc_fraction: float = 0.15
 

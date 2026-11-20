@@ -5,3 +5,4 @@ scipy>=1.11
 pandas>=2.0
 plotly>=5.20
 streamlit>=1.37
+pywebview>=5.4
