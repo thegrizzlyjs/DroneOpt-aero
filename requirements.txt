@@ -1,0 +1,7 @@
+aerosandbox>=4.2
+pymoo>=0.6.1
+numpy>=1.26
+scipy>=1.11
+pandas>=2.0
+plotly>=5.20
+streamlit>=1.37

@@ -1,0 +1,129 @@
+"""Boucle d'optimisation NSGA-II (pymoo) en parallèle, avec historique complet, reprise propre et arrêt demandé."""
+from __future__ import annotations
+
+import json
+import multiprocessing as mp
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .config import JobConfig, VAR_KEYS, N_VAR
+from .evaluate import evaluate_design, N_CONS, METRIC_KEYS
+
+_STATE: dict = {}
+
+
+def _init_worker(job_dict: dict) -> None:
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    _STATE["job"] = JobConfig.from_dict(job_dict)
+
+
+def _eval_row(x: np.ndarray) -> dict:
+    return evaluate_design(x, _STATE["job"])
+
+
+def _write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def latin_hypercube(n: int, lo: np.ndarray, hi: np.ndarray, seed: int) -> np.ndarray:
+    from scipy.stats import qmc
+
+    s = qmc.LatinHypercube(d=len(lo), seed=seed).random(n)
+    return lo + s * (hi - lo)
+
+
+def run_job(job: JobConfig, outdir: str | Path) -> None:
+    from pymoo.algorithms.moo.nsga2 import NSGA2
+    from pymoo.core.callback import Callback
+    from pymoo.core.problem import Problem
+    from pymoo.optimize import minimize
+    from pymoo.termination import get_termination
+
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    job.to_json(str(outdir / "job.json"))
+    progress_path = outdir / "progress.json"
+    stop_path = outdir / "STOP"
+    if stop_path.exists():
+        stop_path.unlink()
+
+    lo, hi, x0, frozen = job.lower(), job.upper(), job.start(), job.frozen()
+    free = np.where(~frozen & (hi > lo))[0]
+    template = x0.astype(float)          # variables figées : valeur de départ
+    n_workers = job.algo.n_workers or max(1, (os.cpu_count() or 2) - 1)
+    t_start = time.time()
+    history: list[dict] = []
+    state = {"gen": 0, "evals": 0}
+
+    ctx = mp.get_context("spawn")
+    pool = ctx.Pool(n_workers, initializer=_init_worker, initargs=(job.to_dict(),))
+
+    class DroneProblem(Problem):
+        def __init__(self):
+            super().__init__(n_var=len(free), n_obj=len(job.objectives), n_ieq_constr=N_CONS,
+                             xl=lo[free], xu=hi[free])
+
+        def _evaluate(self, X, out, *args, **kwargs):
+            full = np.tile(template, (len(X), 1))
+            full[:, free] = X
+            results = pool.map(_eval_row, list(full), chunksize=max(1, len(full) // (4 * n_workers)))
+            F = np.array([r["F"] for r in results])
+            G = np.array([r["g"] for r in results])
+            for x, r in zip(full, results):
+                row = {k: float(v) for k, v in zip(VAR_KEYS, x)}
+                row.update({k: r[k] for k in METRIC_KEYS})
+                row.update(valid=r["valid"], feasible=r["feasible"], gen=state["gen"],
+                           gmax=float(np.max(r["g"])), error=r["error"])
+                history.append(row)
+            state["evals"] += len(full)
+            out["F"], out["G"] = F, G
+
+    class Progress(Callback):
+        def notify(self, algorithm):
+            state["gen"] = algorithm.n_gen
+            pop = algorithm.pop
+            feas = int(np.sum(pop.get("feasible"))) if pop.get("feasible") is not None else 0
+            elapsed = time.time() - t_start
+            _write_json(progress_path, dict(
+                status="running", gen=algorithm.n_gen, n_gen=job.algo.n_gen, evals=state["evals"],
+                feasible_in_pop=feas, pop=len(pop), elapsed_s=elapsed,
+                n_valid=int(sum(h["valid"] for h in history)),
+                n_feasible=int(sum(h["feasible"] for h in history)),
+            ))
+            if algorithm.n_gen % 5 == 0:
+                pd.DataFrame(history).to_csv(outdir / "history.csv", index=False)
+            limit = job.algo.time_limit_min * 60
+            if stop_path.exists() or (limit > 0 and elapsed > limit):
+                algorithm.termination.force_termination = True
+
+    try:
+        problem = DroneProblem()
+        pop = job.algo.pop_size
+        X0 = latin_hypercube(pop, lo[free], hi[free], job.algo.seed)
+        X0[0] = x0[free]                                  # le design de départ fait partie de la population initiale
+        algo = NSGA2(pop_size=pop, sampling=X0, eliminate_duplicates=True)
+        _write_json(progress_path, dict(status="running", gen=0, n_gen=job.algo.n_gen, evals=0,
+                                        feasible_in_pop=0, pop=pop, elapsed_s=0.0, n_valid=0, n_feasible=0))
+        minimize(problem, algo, get_termination("n_gen", job.algo.n_gen),
+                 seed=job.algo.seed, callback=Progress(), verbose=False)
+        status = "stopped" if stop_path.exists() else "done"
+    except Exception as e:  # noqa: BLE001
+        status = f"error: {type(e).__name__}: {e}"
+    finally:
+        pool.close()
+        pool.join()
+
+    df = pd.DataFrame(history)
+    df.to_csv(outdir / "history.csv", index=False)
+    prev = json.loads(progress_path.read_text()) if progress_path.exists() else {}
+    prev.update(status=status, elapsed_s=time.time() - t_start, evals=state["evals"],
+                n_valid=int(df["valid"].sum()) if len(df) else 0,
+                n_feasible=int(df["feasible"].sum()) if len(df) else 0)
+    _write_json(progress_path, prev)
