@@ -129,6 +129,23 @@ def load_history(path: str, mtime: float) -> pd.DataFrame:
     return pd.read_csv(path)
 
 
+def variables_near_bounds(job: JobConfig, x: np.ndarray) -> list[tuple[str, str]]:
+    """Return French variable names and the touched bound for values within 2 percent."""
+    near = []
+    variables = variables_for(job.param_mode)
+    for v, value in zip(variables, x):
+        lo, hi, _, _ = job.bounds_for(v.key)
+        span = hi - lo
+        if span <= 0:
+            continue
+        fraction = (float(value) - lo) / span
+        if fraction <= 0.02:
+            near.append((v.label, f"borne minimale ({lo:g} {v.unit})"))
+        elif fraction >= 0.98:
+            near.append((v.label, f"borne maximale ({hi:g} {v.unit})"))
+    return near
+
+
 st.title("Optimisation d'aile volante", icon=":material/airplanemode_active:")
 st.caption("Configuration aérodynamique et structurelle · Exploration multi-objectifs · Sélection assistée")
 
@@ -157,6 +174,12 @@ with tab_proj:
         if param_mode != job.param_mode:
             job.param_mode = param_mode
             job.bounds = {}
+            if param_mode == "legacy":
+                job.constraints.check_directional = False
+                job.constraints.check_ar = False
+            else:
+                job.constraints.check_directional = True
+                job.constraints.check_ar = True
             st.session_state.pop("start_eval", None)
         import_file = st.file_uploader(
             "Importer une configuration JSON",
@@ -229,6 +252,9 @@ with tab_proj:
                 number("CG min (fraction corde d'emplanture)", job.constraints, "cg_min_frac", step=0.05, format="%.2f")
                 number("CG max (fraction corde d'emplanture)", job.constraints, "cg_max_frac", step=0.05, format="%.2f")
                 number("Masse max (kg, 0 = aucune)", job.constraints, "mass_max_kg", min_value=0.0, step=0.1)
+                number("Allongement minimal", job.constraints, "ar_min", min_value=1.0, step=0.25)
+                number("Cm trim toléré", job.constraints, "cm_trim_tol", min_value=0.0, step=0.001, format="%.3f")
+                number("Cn_beta minimal", job.constraints, "cnb_min", step=0.005, format="%.3f")
             with c2:
                 number("Rapport V croisière / V décrochage min", job.constraints, "stall_ratio_min", step=0.05)
                 number("Marge de décrochage pour vitesse d'endurance", job.constraints, "stall_margin", min_value=1.0, step=0.05)
@@ -238,6 +264,8 @@ with tab_proj:
                 number("Incidence de trim max (°)", job.constraints, "alpha_max_deg", step=0.5)
             number("Vérifier la stabilité en lacet (Cn_β)", job.constraints, "check_directional",
                    help="Ajoute un calcul VLM par design. Vérifiez la convention de signe sur un cas connu avant de l'activer.")
+            number("Vérifier l'allongement minimal", job.constraints, "check_ar",
+                   help="Active la contrainte d'allongement ajouté à la suite des contraintes existantes.")
 
     with right:
         st.subheader("Variables de conception")
@@ -473,6 +501,38 @@ with tab_comp:
                 m2.metric("Marge statique", f"{best['static_margin_pct']:.1f} %")
                 m3.metric("V décrochage / V max", f"{best['vstall_ms']:.1f} / {best['vmax_ms']:.0f} m/s")
                 m4.metric("Masse · envergure", f"{best['mass_kg']:.2f} kg · {best['span_m']:.2f} m")
+
+                n1, n2, n3, n4, n5 = st.columns(5)
+                n1.metric("CL de croisière", f"{best['CL_cruise']:.3f}")
+                n2.metric("cl/clmax maximal", f"{best['cl_ratio_max_cruise']:.3f}")
+                n3.metric("Cn_beta", f"{best['cnb']:.3f}" if np.isfinite(best.get("cnb", np.nan)) else "Non calculable")
+                n4.metric("Cm trim", f"{best['cm_trim']:.4f}" if np.isfinite(best.get("cm_trim", np.nan)) else "Non calculable")
+                n5.metric("Allongement", f"{best['aspect_ratio']:.1f}")
+
+                recomputed = evaluate_design(np.array(st.session_state.chosen["x"], dtype=float), rjob)
+                if recomputed.get("warnings"):
+                    for warning in recomputed["warnings"]:
+                        st.warning(warning)
+
+                near = variables_near_bounds(rjob, np.array(st.session_state.chosen["x"], dtype=float))
+                if near:
+                    st.warning(
+                        "Variables proches d'une borne (moins de 2 % de la plage) : "
+                        + ", ".join(f"{name} — {bound}" for name, bound in near)
+                    )
+
+                active = [
+                    name for name, g in zip(CONSTRAINT_NAMES, recomputed["g"])
+                    if np.isfinite(g) and abs(float(g)) < 0.02
+                ]
+                if active:
+                    st.info("Contraintes actives (écart normalisé inférieur à 2 %) : " + ", ".join(active))
+
+                if (base_row and base_row.get("valid")
+                        and best["endurance_min"] < base_row["endurance_min"]):
+                    st.warning(
+                        "dégrade l'autonomie par rapport au départ, compromis choisi par les poids"
+                    )
 
                 g1, g2 = st.columns([1.1, 1], gap="large")
                 with g1:
