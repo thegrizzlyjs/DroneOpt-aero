@@ -172,29 +172,6 @@ def _axis_title(col: str) -> str:
     return f"{lab[0]} ({lab[1]})" if lab and lab[1] else (lab[0] if lab else col)
 
 
-def parallel_fig(df: pd.DataFrame, objectives: list[str], chosen: dict | None) -> go.Figure:
-    """Create a parallel-coordinate plot for selected objectives.
-
-    Args:
-        df: Design dataframe.
-        objectives: Objective identifiers to display.
-        chosen: Currently selected design, when available.
-
-    Returns:
-        A Plotly parallel-coordinate figure.
-    """
-    dims = []
-    for k in objectives:
-        o = OBJECTIVES[k]
-        col = df[o["metric"]]
-        dims.append(dict(label=f"{o['label']} ({o['unit']})" if o["unit"] else o["label"],
-                         values=col, range=[col.min(), col.max()]))
-    color = df["score"] if "score" in df else np.zeros(len(df))
-    fig = go.Figure(go.Parcoords(line=dict(color=color, colorscale=[[0, BLUE], [1, "#D6DCE3"]], showscale=False),
-                                 dimensions=dims))
-    return _layout(fig, 360)
-
-
 def metrics_table(row: dict, base: dict | None) -> pd.DataFrame:
     """Format selected metrics and optional baseline-relative changes.
 

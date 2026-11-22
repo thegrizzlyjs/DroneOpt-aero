@@ -19,7 +19,7 @@ import streamlit as st
 from droneopt.config import (JobConfig, OBJECTIVES, VARIABLES, VAR_KEYS, default_vector)
 from droneopt.evaluate import CONSTRAINT_NAMES, evaluate_design
 from droneopt.geometry import sections_table, wing_triangles, write_stl
-from droneopt.plots import (METRIC_LABELS, metrics_table, parallel_fig, pareto_fig,
+from droneopt.plots import (METRIC_LABELS, metrics_table, pareto_fig,
                             planform_fig, spanwise_fig)
 from droneopt.selection import PRESETS, apply_filters, pareto_front, rank_designs
 
@@ -468,7 +468,6 @@ with tab_comp:
                 ccol = c3.selectbox("Couleur", ax_opts, index=ax_opts.index(axes[min(2, len(axes) - 1)]), format_func=lambda k: METRIC_LABELS[k][0])
                 st.plotly_chart(pareto_fig(sel, xcol, ycol, ccol, best, feasible.sample(min(1500, len(feasible)), random_state=0)),
                                 width="stretch")
-                st.plotly_chart(parallel_fig(ranked, objs, best), width="stretch")
 
                 st.subheader("Les cinq meilleurs compromis pour vos priorités")
                 top = ranked.head(5)
