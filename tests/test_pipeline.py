@@ -106,6 +106,30 @@ def test_old_job_config_dict_defaults_to_legacy():
     assert job.param_mode == "legacy"
 
 
+def test_infer_param_mode_from_history_columns():
+    """Verify legacy and smooth history schemas are detected independently of job metadata."""
+    from droneopt.config import infer_param_mode
+
+    legacy_columns = {"span", "c0", "c1", "sw1", "tw1", "camber", "reflex"}
+    smooth_columns = {"span", "c0", "r1", "sweep_inner", "tw_tip", "camber", "reflex"}
+
+    assert infer_param_mode(legacy_columns, "smooth") == "legacy"
+    assert infer_param_mode(smooth_columns, "legacy") == "smooth"
+    assert infer_param_mode({"span", "c0"}, "smooth") == "smooth"
+
+
+def test_positive_tip_twist_violates_local_cruise_charge():
+    """Verify positive tip twist produces a local cl/clmax ratio above the limit."""
+    job = JobConfig(param_mode="smooth")
+    job.mission.endurance_speed_mode = "fixed"
+    x = default_vector("smooth")
+    x[8] = 12.0
+    r = evaluate_design(x, job)
+    assert r["valid"], r["error"]
+    assert r["cl_ratio_max_cruise"] > job.constraints.cl_ratio_cruise_max
+    assert r["g"][11] > 0.0
+
+
 def test_fixed_endurance_mode_preserves_cruise_behavior():
     """Verify fixed mode keeps cruise metrics and computed endurance unchanged."""
     job_fixed = JobConfig()

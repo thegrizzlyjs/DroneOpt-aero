@@ -5,7 +5,7 @@ import numpy as np
 
 from .config import JobConfig, OBJECTIVES, decode, planform
 from .structure import converge_mass
-from .aero import isa, profile_cd0, stall_estimate, vlm_trim
+from .aero import isa, profile_cd0, stall_estimate, spanwise_cl, vlm_trim
 from .geometry import build_airplane
 
 CONSTRAINT_NAMES = [
@@ -20,6 +20,7 @@ CONSTRAINT_NAMES = [
     "Charge alaire excessive",
     "Masse excessive",
     "Stabilité en lacet insuffisante",
+    "Rapport cl/crlmax de croisière excessif",
 ]
 N_CONS = len(CONSTRAINT_NAMES)
 PENALTY = 1e3
@@ -28,7 +29,8 @@ METRIC_KEYS = [
     "span_m", "area_m2", "aspect_ratio", "mac_m", "tip_chord_m", "mass_kg", "struct_mass_kg",
     "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "CLa_per_rad", "x_np_m", "x_cg_m",
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
-    "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing", "cnb",
+    "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
+    "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
 ]
 
 
@@ -146,6 +148,9 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
         g[9] = (m["mass_kg"] - c.mass_max_kg) / c.mass_max_kg
     if c.check_directional and np.isfinite(m["cnb"]):
         g[10] = (c.cnb_min - m["cnb"]) / max(abs(c.cnb_min), 0.02)
+    g[11] = (
+        m["cl_ratio_max_cruise"] - c.cl_ratio_cruise_max
+    ) / c.cl_ratio_cruise_max
     return np.nan_to_num(g, nan=PENALTY)
 
 
@@ -200,6 +205,11 @@ def evaluate_design(x, job: JobConfig) -> dict:
 
         stall = stall_estimate(d, plan, mission)
         vstall = float(np.sqrt(2.0 * W / (rho * S * stall["CLmax"])))
+        cl_local_cruise = spanwise_cl(stall, CL_req)
+        cl_ratio_local_cruise = cl_local_cruise / stall["clmax_loc"]
+        cl_ratio_index = int(np.nanargmax(cl_ratio_local_cruise))
+        cl_ratio_max_cruise = float(cl_ratio_local_cruise[cl_ratio_index])
+        eta_cl_ratio_max = float(stall["y"][cl_ratio_index] / (plan["span"] / 2.0))
 
         CD0_cruise = float(profile_cd0(plan, mission, V)[0])
         CDi_cruise = a["CDi"]
@@ -247,13 +257,14 @@ def evaluate_design(x, job: JobConfig) -> dict:
         m.update(
             span_m=d["span"], area_m2=S, aspect_ratio=plan["AR"], mac_m=plan["mac"],
             tip_chord_m=float(d["chords"][-1]), mass_kg=mass, struct_mass_kg=st["total"],
-            wing_loading_Npm2=W / S, CL_cruise=CL_endurance, alpha_trim_deg=a["alpha_trim"],
+            wing_loading_Npm2=W / S, CL_cruise=CL_req, alpha_trim_deg=a["alpha_trim"],
             CLa_per_rad=a["CLa"], x_np_m=a["x_np"], x_cg_m=a["x_cg"],
             x_cg_frac_root=a["x_cg"] / float(d["chords"][0]),
             static_margin_pct=100.0 * a["static_margin"], CD0=CD0, CDi=CDi, CD=CD,
             oswald=CL_endurance**2 / (np.pi * plan["AR"] * CDi) if CDi > 0 else float("nan"),
             finesse=CL_endurance / CD, drag_N=drag, power_W=power, endurance_min=endurance,
             v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
+            cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
             cnb=a["cnb"],
         )
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k != "cnb"))

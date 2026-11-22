@@ -108,6 +108,20 @@ def keys_for(param_mode: str) -> list[str]:
     return [v.key for v in variables_for(param_mode)]
 
 
+def infer_param_mode(columns, fallback: str = "smooth") -> str:
+    """Infer the geometry parameterization from history or configuration columns."""
+    assert fallback in {"smooth", "legacy"}
+    column_names = set(columns)
+    legacy_markers = {"c1", "c2", "c3", "c4", "sw1", "sw2", "sw3", "sw4",
+                      "tw1", "tw2", "tw3", "tw4"}
+    smooth_markers = {"r1", "r2", "r3", "r4", "sweep_inner", "sweep_outer", "tw_tip"}
+    if column_names & legacy_markers:
+        return "legacy"
+    if column_names & smooth_markers:
+        return "smooth"
+    return fallback
+
+
 def default_vector(param_mode: str = "smooth") -> np.ndarray:
     """Return a floating-point vector containing every default variable value.
 
@@ -242,6 +256,7 @@ class Constraints:
     alpha_max_deg: float = 10.0
     stall_ratio_min: float = 1.30      # V_croisière / V_décrochage
     stall_margin: float = 1.25         # marge minimale pour la vitesse d'endurance optimale
+    cl_ratio_cruise_max: float = 0.70  # charge locale maximale / clmax local en croisière
     vmax_ratio_min: float = 1.15       # V_max / V_croisière
     wing_loading_max: float = 90.0     # N/m²
     mass_max_kg: float = 0.0           # 0 = désactivé

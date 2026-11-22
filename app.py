@@ -16,7 +16,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from droneopt.config import (JobConfig, OBJECTIVES, default_vector, keys_for, variables_for)
+from droneopt.config import (JobConfig, OBJECTIVES, default_vector, infer_param_mode,
+                             keys_for, variables_for)
 from droneopt.evaluate import CONSTRAINT_NAMES, evaluate_design
 from droneopt.geometry import sections_table, wing_triangles, write_stl
 from droneopt.plots import (METRIC_LABELS, metrics_table, pareto_fig,
@@ -402,9 +403,16 @@ with tab_comp:
         rjob = JobConfig.from_json(str(run / "job.json"))
         hist = load_history(str(run / "history.csv"), (run / "history.csv").stat().st_mtime)
         objs = rjob.objectives
-        run_var_keys = keys_for(rjob.param_mode)
+        history_param_mode = infer_param_mode(hist.columns, rjob.param_mode)
+        if history_param_mode != rjob.param_mode:
+            rjob.param_mode = history_param_mode
+        run_var_keys = keys_for(history_param_mode)
         base_row = hist.iloc[0].to_dict() if len(hist) else None
-        base_x = np.array([base_row[k] for k in run_var_keys]) if base_row else None
+        base_x = (
+            np.array([base_row[k] for k in run_var_keys])
+            if base_row and all(k in base_row for k in run_var_keys)
+            else None
+        )
 
         feasible = hist[hist["feasible"]]
         if feasible.empty:
