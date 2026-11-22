@@ -264,6 +264,8 @@ class Constraints:
     check_trim: bool = True            # conserve la métrologie du trim; le trim est résolu par construction
     check_directional: bool = True     # vérifie Cn_beta > cnb_min en mode smooth
     cnb_min: float = 0.02             # stabilité directionnelle minimale pour l'aile volante
+    ar_min: float = 4.0               # allongement minimal en mode smooth
+    check_ar: bool = True
 
 
 @dataclass
@@ -300,9 +302,10 @@ class JobConfig:
     param_mode: str = "smooth"
 
     def __post_init__(self) -> None:
-        """Disable directional stability for legacy parameterizations."""
+        """Disable new guardrails for legacy parameterizations."""
         if self.param_mode == "legacy":
             self.constraints.check_directional = False
+            self.constraints.check_ar = False
 
     # -- bornes ----------------------------------------------------------- #
     def bounds_for(self, key: str) -> tuple[float, float, float, bool]:

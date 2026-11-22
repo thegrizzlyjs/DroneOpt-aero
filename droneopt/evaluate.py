@@ -21,6 +21,7 @@ CONSTRAINT_NAMES = [
     "Masse excessive",
     "Stabilité en lacet insuffisante",
     "Rapport cl/crlmax de croisière excessif",
+    "Allongement insuffisant",
 ]
 N_CONS = len(CONSTRAINT_NAMES)
 PENALTY = 1e3
@@ -154,6 +155,8 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     g[11] = (
         m["cl_ratio_max_cruise"] - c.cl_ratio_cruise_max
     ) / c.cl_ratio_cruise_max
+    if c.check_ar:
+        g[12] = (c.ar_min - m["aspect_ratio"]) / c.ar_min
     return np.nan_to_num(g, nan=PENALTY)
 
 

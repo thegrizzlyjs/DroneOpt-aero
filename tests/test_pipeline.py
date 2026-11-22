@@ -95,6 +95,19 @@ def test_directional_stability_defaults_and_nan_handling():
     assert g[10] > 0.0
 
 
+def test_minimum_aspect_ratio_constraint():
+    """A root chord of 0.55 m and 1 m span violate the AR minimum."""
+    job = JobConfig(param_mode="smooth")
+    job.mission.endurance_speed_mode = "fixed"
+    x = default_vector("smooth")
+    x[0] = 1.0
+    x[1] = 0.55
+    r = evaluate_design(x, job)
+    assert r["valid"], r["error"]
+    assert r["aspect_ratio"] < job.constraints.ar_min
+    assert r["g"][12] > 0.0
+
+
 def test_smooth_random_vectors_are_valid_and_monotone():
     """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
     rng = np.random.default_rng(24680)
