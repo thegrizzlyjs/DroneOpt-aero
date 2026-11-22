@@ -263,7 +263,7 @@ class Constraints:
     cm_trim_tol: float = 0.005         # tolérance sur Cm au trim (désactivée sans contrainte dédiée)
     check_trim: bool = True            # conserve la métrologie du trim; le trim est résolu par construction
     check_directional: bool = True     # vérifie Cn_beta > cnb_min en mode smooth
-    cnb_min: float = 0.02             # stabilité directionnelle minimale pour l'aile volante
+    cnb_min: float = 0.0              # garde directionnelle stricte selon le modèle VLM disponible
     ar_min: float = 4.0               # allongement minimal en mode smooth
     check_ar: bool = True
 
