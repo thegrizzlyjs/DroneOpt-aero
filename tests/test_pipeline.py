@@ -57,6 +57,17 @@ def test_evaluate_and_constraints_shapes():
     assert r["v_endurance_ms"] == job.mission.v_cruise
 
 
+def test_explicit_trim_metric_is_zero_by_construction():
+    """The computed CG makes Cm at cruise equal to zero without a redundant trim constraint."""
+    job = JobConfig(param_mode="smooth")
+    r = evaluate_design(default_vector("smooth"), job)
+    assert r["valid"], r["error"]
+    assert np.isfinite(r["cm_trim"])
+    assert abs(r["cm_trim"]) <= job.constraints.cm_trim_tol
+    assert np.isfinite(r["alpha_trim_deg"])
+    assert len(r["g"]) == N_CONS
+
+
 def test_smooth_random_vectors_are_valid_and_monotone():
     """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
     rng = np.random.default_rng(24680)

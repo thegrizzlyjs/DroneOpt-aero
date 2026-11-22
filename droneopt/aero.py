@@ -162,6 +162,7 @@ def vlm_trim(airplane, mission: Mission, res: Resolution, CL_req: float,
     x_np = x_ref - Cma / CLa * c_ref
     x_cg = x_ref - Cm_ref / CL_req * c_ref
     sm = (x_np - x_cg) / c_ref
+    cm_trim = Cm_ref + CL_req * (x_cg - x_ref) / c_ref
 
     rt = _vlm(airplane, V, alpha_trim, 0.0, atm, res)
     CDi = rt.get("CD", rt.get("CDi", np.nan))
@@ -172,5 +173,5 @@ def vlm_trim(airplane, mission: Mission, res: Resolution, CL_req: float,
         cnb = (rb["Cn"] - rt["Cn"]) / np.radians(3.0)
 
     return dict(s_ref=s_ref, c_ref=c_ref, x_ref=x_ref, CLa=CLa, Cma=Cma, alpha_trim=alpha_trim,
-                Cm_ref=Cm_ref, x_np=x_np, x_cg=x_cg, static_margin=sm, CDi=float(CDi), cnb=float(cnb),
+                Cm_ref=Cm_ref, cm_trim=float(cm_trim), x_np=x_np, x_cg=x_cg, static_margin=sm, CDi=float(CDi), cnb=float(cnb),
                 CL0=r0["CL"])

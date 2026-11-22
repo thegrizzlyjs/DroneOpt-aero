@@ -27,7 +27,7 @@ PENALTY = 1e3
 
 METRIC_KEYS = [
     "span_m", "area_m2", "aspect_ratio", "mac_m", "tip_chord_m", "mass_kg", "struct_mass_kg",
-    "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "CLa_per_rad", "x_np_m", "x_cg_m",
+    "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "cm_trim", "CLa_per_rad", "x_np_m", "x_cg_m",
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
@@ -258,6 +258,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             span_m=d["span"], area_m2=S, aspect_ratio=plan["AR"], mac_m=plan["mac"],
             tip_chord_m=float(d["chords"][-1]), mass_kg=mass, struct_mass_kg=st["total"],
             wing_loading_Npm2=W / S, CL_cruise=CL_req, alpha_trim_deg=a["alpha_trim"],
+            cm_trim=a["cm_trim"],
             CLa_per_rad=a["CLa"], x_np_m=a["x_np"], x_cg_m=a["x_cg"],
             x_cg_frac_root=a["x_cg"] / float(d["chords"][0]),
             static_margin_pct=100.0 * a["static_margin"], CD0=CD0, CDi=CDi, CD=CD,

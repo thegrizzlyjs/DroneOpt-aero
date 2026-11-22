@@ -260,6 +260,8 @@ class Constraints:
     vmax_ratio_min: float = 1.15       # V_max / V_croisière
     wing_loading_max: float = 90.0     # N/m²
     mass_max_kg: float = 0.0           # 0 = désactivé
+    cm_trim_tol: float = 0.005         # tolérance sur Cm au trim (désactivée sans contrainte dédiée)
+    check_trim: bool = True            # conserve la métrologie du trim; le trim est résolu par construction
     check_directional: bool = False    # vérifie Cn_beta > cnb_min (coût +1 calcul VLM)
     cnb_min: float = 0.0
 
