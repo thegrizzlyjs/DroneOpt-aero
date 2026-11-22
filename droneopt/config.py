@@ -262,8 +262,8 @@ class Constraints:
     mass_max_kg: float = 0.0           # 0 = désactivé
     cm_trim_tol: float = 0.005         # tolérance sur Cm au trim (désactivée sans contrainte dédiée)
     check_trim: bool = True            # conserve la métrologie du trim; le trim est résolu par construction
-    check_directional: bool = False    # vérifie Cn_beta > cnb_min (coût +1 calcul VLM)
-    cnb_min: float = 0.0
+    check_directional: bool = True     # vérifie Cn_beta > cnb_min en mode smooth
+    cnb_min: float = 0.02             # stabilité directionnelle minimale pour l'aile volante
 
 
 @dataclass
@@ -298,6 +298,11 @@ class JobConfig:
     bounds: dict[str, list] = field(default_factory=dict)
     name: str = "projet"
     param_mode: str = "smooth"
+
+    def __post_init__(self) -> None:
+        """Disable directional stability for legacy parameterizations."""
+        if self.param_mode == "legacy":
+            self.constraints.check_directional = False
 
     # -- bornes ----------------------------------------------------------- #
     def bounds_for(self, key: str) -> tuple[float, float, float, bool]:

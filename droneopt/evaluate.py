@@ -146,8 +146,11 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     g[8] = (m["wing_loading_Npm2"] - c.wing_loading_max) / c.wing_loading_max
     if c.mass_max_kg > 0:
         g[9] = (m["mass_kg"] - c.mass_max_kg) / c.mass_max_kg
-    if c.check_directional and np.isfinite(m["cnb"]):
-        g[10] = (c.cnb_min - m["cnb"]) / max(abs(c.cnb_min), 0.02)
+    if c.check_directional:
+        if np.isfinite(m["cnb"]):
+            g[10] = (c.cnb_min - m["cnb"]) / max(abs(c.cnb_min), 0.02)
+        else:
+            g[10] = PENALTY
     g[11] = (
         m["cl_ratio_max_cruise"] - c.cl_ratio_cruise_max
     ) / c.cl_ratio_cruise_max
@@ -189,6 +192,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
     m = _nan_metrics()
     m["valid"] = False
     m["error"] = ""
+    m["warnings"] = []
     try:
         d = decode(x, job.param_mode)
         plan = planform(d)
@@ -268,6 +272,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
             cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
             cnb=a["cnb"],
         )
+        if job.constraints.check_directional and not np.isfinite(m["cnb"]):
+            m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k != "cnb"))
     except Exception as e:  # noqa: BLE001 - un design invalide ne doit jamais interrompre l'optimisation
         m["error"] = f"{type(e).__name__}: {e}"

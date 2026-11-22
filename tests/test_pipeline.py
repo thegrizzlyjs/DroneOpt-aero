@@ -68,6 +68,33 @@ def test_explicit_trim_metric_is_zero_by_construction():
     assert len(r["g"]) == N_CONS
 
 
+def test_directional_stability_defaults_and_nan_handling():
+    """Smooth jobs check directional stability; legacy jobs and NaN VLM results stay safe."""
+    smooth = JobConfig(param_mode="smooth")
+    legacy = JobConfig(param_mode="legacy")
+    assert smooth.constraints.check_directional
+    assert not legacy.constraints.check_directional
+
+    x = default_vector("smooth")
+    x[6] = 0.0
+    x[7] = 0.0
+    r = evaluate_design(x, smooth)
+    assert r["valid"], r["error"]
+    assert np.isfinite(r["cnb"])
+
+    m = r.copy()
+    m["cnb"] = np.nan
+    g = constraint_vector(m, smooth)
+    assert g[10] == 1e3
+
+    m["cnb"] = 0.01
+    m_safe = m.copy()
+    m_safe["cnb"] = 0.01
+    smooth.constraints.cnb_min = 0.02
+    g = constraint_vector(m_safe, smooth)
+    assert g[10] > 0.0
+
+
 def test_smooth_random_vectors_are_valid_and_monotone():
     """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
     rng = np.random.default_rng(24680)
