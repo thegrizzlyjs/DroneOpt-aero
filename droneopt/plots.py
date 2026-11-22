@@ -73,9 +73,10 @@ def planform_fig(x, row: dict | None = None, baseline_x=None, param_mode: str = 
     """Create a planform plot with optional CG and neutral-point markers.
 
     Args:
-        x: 16-variable design vector.
+        x: Optimization-vector design in the selected parameterization.
         row: Optional evaluated metric row.
         baseline_x: Optional baseline design vector for comparison.
+        param_mode: "smooth" or "legacy" geometry encoding.
 
     Returns:
         A Plotly planform figure.
@@ -107,7 +108,7 @@ def spanwise_fig(x, job: JobConfig, cl_cruise: float) -> go.Figure:
     """Create a spanwise local-lift and stall-limit plot.
 
     Args:
-        x: 16-variable design vector.
+        x: Optimization-vector design in the selected parameterization.
         job: Job configuration.
         cl_cruise: Cruise lift coefficient.
 

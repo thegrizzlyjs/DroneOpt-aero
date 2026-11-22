@@ -91,6 +91,21 @@ def test_legacy_decode_is_backward_compatible():
     assert r["valid"], r["error"]
 
 
+def test_old_job_config_dict_defaults_to_legacy():
+    """Verify serialized pre-smooth jobs are loaded in legacy mode."""
+    old = {
+        "name": "old-project",
+        "bounds": {
+            "span": [1.0, 2.4, 1.6, False],
+            "c0": [0.20, 0.55, 0.36, False],
+            "sw1": [0.0, 50.0, 24.0, False],
+            "tw1": [-8.0, 2.0, -0.5, False],
+        },
+    }
+    job = JobConfig.from_dict(old)
+    assert job.param_mode == "legacy"
+
+
 def test_fixed_endurance_mode_preserves_cruise_behavior():
     """Verify fixed mode keeps cruise metrics and computed endurance unchanged."""
     job_fixed = JobConfig()

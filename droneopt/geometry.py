@@ -42,8 +42,9 @@ def build_airplane(x_vec, mission, param_mode: str = "smooth"):
     """Build an AeroSandbox airplane model and return its planform and design.
 
     Args:
-        x_vec: 16-variable optimization vector.
+        x_vec: Optimization vector in the selected parameterization.
         mission: Mission configuration used for wing thickness.
+        param_mode: "smooth" or "legacy" geometry encoding.
 
     Returns:
         A tuple of (AeroSandbox airplane, planform dictionary, decoded design).
@@ -68,8 +69,9 @@ def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
     """Return planform-section data for CAD or visualization export.
 
     Args:
-        x_vec: 16-variable optimization vector.
+        x_vec: Optimization vector in the selected parameterization.
         mission: Mission configuration used for wing properties.
+        param_mode: "smooth" or "legacy" geometry encoding.
 
     Returns:
         A list of dictionaries containing station, span, leading edge, chord, and twist.
@@ -88,10 +90,11 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
     """Generate a closed triangular mesh for the full symmetric wing.
 
     Args:
-        x_vec: 16-variable optimization vector.
+        x_vec: Optimization vector in the selected parameterization.
         mission: Mission configuration used for wing thickness.
         n_pts: Number of airfoil-coordinate stations.
         n_sub: Number of spanwise subdivisions per geometric segment.
+        param_mode: "smooth" or "legacy" geometry encoding.
 
     Returns:
         A (T, 3, 3) triangle array in meters.

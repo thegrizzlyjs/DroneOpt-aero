@@ -349,6 +349,14 @@ class JobConfig:
             names = {f.name for f in fields(cls)}
             return cls(**{k: v for k, v in (data or {}).items() if k in names})
 
+        if "param_mode" in d:
+            param_mode = d["param_mode"]
+        else:
+            legacy_keys = set(keys_for("legacy"))
+            serialized_bounds = d.get("bounds") or {}
+            param_mode = "legacy" if legacy_keys.intersection(serialized_bounds) else "smooth"
+        assert param_mode in {"smooth", "legacy"}
+
         return JobConfig(
             mission=build(Mission, d.get("mission")),
             constraints=build(Constraints, d.get("constraints")),
@@ -357,7 +365,7 @@ class JobConfig:
             objectives=list(d.get("objectives", ["endurance", "stability", "vmax", "vstall"])),
             bounds={k: list(v) for k, v in (d.get("bounds") or {}).items()},
             name=d.get("name", "projet"),
-            param_mode=d.get("param_mode", "smooth"),
+            param_mode=param_mode,
         )
 
     @staticmethod
