@@ -38,7 +38,7 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     return np.column_stack([X, Y])
 
 
-def build_airplane(x_vec, mission):
+def build_airplane(x_vec, mission, param_mode: str = "smooth"):
     """Build an AeroSandbox airplane model and return its planform and design.
 
     Args:
@@ -50,7 +50,7 @@ def build_airplane(x_vec, mission):
     """
     import aerosandbox as asb
 
-    d = decode(x_vec)
+    d = decode(x_vec, param_mode)
     p = planform(d)
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio)
     af = asb.Airfoil(name="custom", coordinates=coords)
@@ -64,7 +64,7 @@ def build_airplane(x_vec, mission):
     return asb.Airplane(name="aile_volante", wings=[wing], xyz_ref=[x_ref, 0.0, 0.0]), p, d
 
 
-def sections_table(x_vec, mission) -> list[dict]:
+def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
     """Return planform-section data for CAD or visualization export.
 
     Args:
@@ -74,7 +74,7 @@ def sections_table(x_vec, mission) -> list[dict]:
     Returns:
         A list of dictionaries containing station, span, leading edge, chord, and twist.
     """
-    d = decode(x_vec)
+    d = decode(x_vec, param_mode)
     p = planform(d)
     return [dict(station=i, y_m=float(p["y"][i]), x_le_m=float(p["x_le"][i]),
                  chord_m=float(p["c"][i]), twist_deg=float(d["twists"][i]))
@@ -84,7 +84,7 @@ def sections_table(x_vec, mission) -> list[dict]:
 # --------------------------------------------------------------------------- #
 # Export STL (ASCII/binaire) : aile pleine, envergure complète, unités en mm
 # --------------------------------------------------------------------------- #
-def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6) -> np.ndarray:
+def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: str = "smooth") -> np.ndarray:
     """Generate a closed triangular mesh for the full symmetric wing.
 
     Args:
@@ -98,7 +98,7 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6) -> np.ndarra
     """
     assert n_pts >= 3
     assert n_sub >= 1
-    d = decode(x_vec)
+    d = decode(x_vec, param_mode)
     p = planform(d)
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio, n_pts)
     if np.allclose(coords[0], coords[-1], atol=1e-9):   # bord de fuite vif : point dupliqué -> maillage dégénéré

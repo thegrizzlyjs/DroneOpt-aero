@@ -1,6 +1,6 @@
 {
   "mission": {
-    "fixed_mass_kg": 0.9,
+    "fixed_mass_kg": 1.35,
     "battery_wh": 60.0,
     "battery_usable": 0.85,
     "v_cruise": 16.0,
@@ -9,20 +9,21 @@
     "eta_total": 0.55,
     "p_avionics_w": 5.0,
     "p_max_elec_w": 250.0,
-    "thickness_ratio": 0.12,
+    "thickness_ratio": 0.1008,
     "laminar_fraction": 0.2,
     "excess_drag": 1.1,
     "extra_cda_m2": 0.0005,
-    "cl_max_section": 1.0,
+    "cl_max_section": 1.12,
+    "oswald_efficiency": 0.81,
     "ultimate_load_factor": 5.0,
     "relief_factor": 0.1,
-    "skin_density_kg_m2": 0.35,
+    "skin_density_kg_m2": 0.6542,
     "cap_density": 1600.0,
     "cap_sigma_pa": 600000000.0,
     "cap_E_pa": 120000000000.0,
     "cap_min_area_m2": 4e-06,
     "max_tip_deflection": 0.1,
-    "spar_knockdown": 3.0,
+    "spar_knockdown": 4.7182,
     "web_fraction": 0.25,
     "misc_fraction": 0.15
   },
@@ -155,5 +156,5 @@
       false
     ]
   },
-  "name": "projet"
+  "name": "Dimanche"
 }

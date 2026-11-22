@@ -10,7 +10,7 @@ import fake_asb; fake_asb.install()
 from droneopt.config import JobConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
 from droneopt.structure import converge_mass
 from droneopt.aero import profile_cd0, stall_estimate, isa
-from droneopt.evaluate import evaluate_design, N_CONS, constraint_vector
+from droneopt.evaluate import evaluate_design, min_power_speed, N_CONS, constraint_vector
 from droneopt.geometry import airfoil_coordinates, wing_triangles, write_stl
 from droneopt.selection import pareto_mask, rank_designs, pareto_front
 
@@ -40,10 +40,10 @@ def test_profile_drag_reasonable():
 
 def test_stall_estimate_twist_helps_tips():
     """Verify washout improves the estimated wing stall margin."""
-    x = default_vector(); d = decode(x); p = planform(d)
+    x = default_vector("legacy"); d = decode(x, "legacy"); p = planform(d)
     washout = stall_estimate(d, p, JobConfig().mission)["CLmax"]
     x2 = x.copy(); x2[11:15] = 0.0     # tw1..tw4 = 0
-    d2 = decode(x2)
+    d2 = decode(x2, "legacy")
     flat = stall_estimate(d2, planform(d2), JobConfig().mission)["CLmax"]
     assert washout > flat
 
@@ -54,6 +54,109 @@ def test_evaluate_and_constraints_shapes():
     assert r["valid"], r["error"]
     assert len(r["g"]) == N_CONS and len(r["F"]) == len(job.objectives)
     assert r["endurance_min"] > 0 and r["vstall_ms"] > 0
+    assert r["v_endurance_ms"] == job.mission.v_cruise
+
+
+def test_smooth_random_vectors_are_valid_and_monotone():
+    """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
+    rng = np.random.default_rng(24680)
+    lo = np.array([1.0, 0.20, 0.65, 0.65, 0.65, 0.65,
+                   0.0, 0.0, -8.0, 0.0, 0.0], dtype=float)
+    hi = np.array([2.4, 0.55, 1.0, 1.0, 1.0, 1.0,
+                   50.0, 50.0, 2.0, 4.0, 3.0], dtype=float)
+    for _ in range(1000):
+        x = rng.uniform(lo, hi)
+        d = decode(x, "smooth")
+        assert np.all(np.isfinite(d["chords"]))
+        assert np.all(np.diff(d["chords"]) <= 0.0)
+        assert np.all(d["chords"] > 0.0)
+        assert np.all(np.isfinite(d["sweeps"]))
+        assert np.all((d["sweeps"] >= 0.0) & (d["sweeps"] <= 50.0))
+        assert np.all(np.isfinite(d["twists"]))
+        p = planform(d)
+        assert p["S"] > 0.0 and np.isfinite(p["AR"])
+
+
+def test_legacy_decode_is_backward_compatible():
+    """Verify explicit legacy decoding reproduces the former 16-variable geometry."""
+    x = np.array([2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18,
+                  22.0, 22.0, 22.0, 22.0,
+                  -0.875, -1.75, -2.625, -3.5, 1.79, 1.0])
+    d = decode(x, "legacy")
+    assert np.allclose(d["chords"], x[1:6])
+    assert np.allclose(d["sweeps"], x[6:10])
+    assert np.allclose(d["twists"], np.array([0.0, -0.875, -1.75, -2.625, -3.5]))
+    job = JobConfig(param_mode="legacy")
+    r = evaluate_design(x, job)
+    assert r["valid"], r["error"]
+
+
+def test_fixed_endurance_mode_preserves_cruise_behavior():
+    """Verify fixed mode keeps cruise metrics and computed endurance unchanged."""
+    job_fixed = JobConfig()
+    job_fixed.mission.endurance_speed_mode = "fixed"
+    r_fixed = evaluate_design(default_vector(), job_fixed)
+
+    job_copy = JobConfig()
+    r_copy = evaluate_design(default_vector(), job_copy)
+
+    assert r_fixed["valid"] and r_copy["valid"]
+    assert r_fixed["v_endurance_ms"] == r_copy["v_endurance_ms"] == job_fixed.mission.v_cruise
+    for key in ("power_W", "endurance_min", "CD0", "CDi", "CD", "drag_N", "finesse", "CL_cruise"):
+        assert np.isclose(r_fixed[key], r_copy[key], rtol=1e-12, atol=1e-12)
+
+
+def test_optimal_endurance_respects_stall_margin_and_improves_random_designs():
+    """Verify bounded optimal-speed search and endurance improvement over fixed mode."""
+    job_fixed = JobConfig()
+    job_fixed.mission.endurance_speed_mode = "fixed"
+    job_optimal = JobConfig()
+    job_optimal.mission.endurance_speed_mode = "optimal"
+
+    rng = np.random.default_rng(12345)
+    compared = 0
+    for _ in range(100):
+        lo = np.array([1.0, 0.20, 0.65, 0.65, 0.65, 0.65,
+                       0.0, 0.0, -8.0, 0.0, 0.0], dtype=float)
+        hi = np.array([2.4, 0.55, 1.0, 1.0, 1.0, 1.0,
+                       50.0, 50.0, 2.0, 4.0, 3.0], dtype=float)
+        x = rng.uniform(lo, hi)
+
+        fixed = evaluate_design(x, job_fixed)
+        optimal = evaluate_design(x, job_optimal)
+        if not fixed["valid"] or not optimal["valid"]:
+            continue
+        if fixed["v_endurance_ms"] < fixed["vstall_ms"] * job_fixed.constraints.stall_margin:
+            continue
+
+        compared += 1
+        assert optimal["endurance_min"] >= fixed["endurance_min"] - 1e-9
+        assert optimal["v_endurance_ms"] >= optimal["vstall_ms"] * job_optimal.constraints.stall_margin - 1e-6
+        assert optimal["v_endurance_ms"] <= 90.0
+
+    assert compared >= 50
+
+
+def test_min_power_speed_respects_required_stall_margin():
+    """Verify the bounded scipy search returns a feasible positive speed."""
+    job = JobConfig()
+    job.mission.endurance_speed_mode = "fixed"
+    x = default_vector()
+    result = evaluate_design(x, job)
+    plan = planform(decode(x))
+    mass, _ = converge_mass(plan, job.mission)
+    CL_cruise = (mass * job.mission.g) / (0.5 * isa(job.mission.altitude_m)[0] * job.mission.v_cruise**2 * plan["S"])
+    speed = min_power_speed(
+        dict(
+            plan=plan,
+            W=mass * job.mission.g,
+            CD_i_factor=result["CDi"] / CL_cruise**2,
+            vstall_ms=result["vstall_ms"],
+        ),
+        job,
+    )
+    assert speed >= result["vstall_ms"] * job.constraints.stall_margin - 1e-6
+    assert 0 < speed <= 90.0
 
 
 def test_invalid_design_never_raises():
@@ -109,7 +212,7 @@ def test_mh60_calibration():
     x = np.array([2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18,
                   22.0, 22.0, 22.0, 22.0,
                   -0.875, -1.75, -2.625, -3.5, 1.79, 1.0])
-    d = decode(x)
+    d = decode(x, "legacy")
     p = planform(d)
     assert abs(p["S"] - 0.63) < 1e-6
     assert abs(p["mac"] - 0.332) < 0.01

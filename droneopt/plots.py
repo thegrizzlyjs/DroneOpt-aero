@@ -26,6 +26,7 @@ METRIC_LABELS: dict[str, tuple[str, str, int]] = {
     "oswald": ("Facteur d'Oswald", "", 2),
     "power_W": ("Puissance électrique en croisière", "W", 1),
     "endurance_min": ("Autonomie", "min", 0),
+    "v_endurance_ms": ("Vitesse d'endurance", "m/s", 1),
     "vmax_ms": ("Vitesse maximale", "m/s", 1),
     "vstall_ms": ("Vitesse de décrochage", "m/s", 1),
     "CLmax_wing": ("CLmax de l'aile (estimé)", "", 2),
@@ -68,7 +69,7 @@ def _outline(p: dict):
     return y, le, te
 
 
-def planform_fig(x, row: dict | None = None, baseline_x=None) -> go.Figure:
+def planform_fig(x, row: dict | None = None, baseline_x=None, param_mode: str = "smooth") -> go.Figure:
     """Create a planform plot with optional CG and neutral-point markers.
 
     Args:
@@ -79,12 +80,12 @@ def planform_fig(x, row: dict | None = None, baseline_x=None) -> go.Figure:
     Returns:
         A Plotly planform figure.
     """
-    d = decode(x)
+    d = decode(x, param_mode)
     p = planform(d)
     y, le, te = _outline(p)
     fig = go.Figure()
     if baseline_x is not None:
-        pb = planform(decode(baseline_x))
+        pb = planform(decode(baseline_x, param_mode))
         yb, leb, teb = _outline(pb)
         fig.add_trace(go.Scatter(x=np.r_[yb, yb[::-1], yb[0]], y=np.r_[leb, teb[::-1], leb[0]],
                                  mode="lines", line=dict(color=GREY, width=1.5, dash="dash"),
@@ -113,7 +114,7 @@ def spanwise_fig(x, job: JobConfig, cl_cruise: float) -> go.Figure:
     Returns:
         A Plotly spanwise-lift figure.
     """
-    d = decode(x)
+    d = decode(x, job.param_mode)
     p = planform(d)
     st = stall_estimate(d, p, job.mission)
     cl = spanwise_cl(st, cl_cruise)

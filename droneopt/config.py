@@ -39,8 +39,8 @@ class Variable:
     group: str
 
 
-def _build_variables() -> list[Variable]:
-    """Build the ordered catalog of all 16 optimization variables.
+def _build_legacy_variables() -> list[Variable]:
+    """Build the ordered catalog of all 16 legacy optimization variables.
 
     Returns:
         A list of Variable definitions in the vector column order.
@@ -64,23 +64,61 @@ def _build_variables() -> list[Variable]:
     return v
 
 
-VARIABLES: list[Variable] = _build_variables()
+def _build_smooth_variables() -> list[Variable]:
+    """Build the ordered catalog of 11 regularized smooth variables."""
+    return [
+        Variable("span", "Envergure", "m", 1.0, 2.4, 1.6, "Plan"),
+        Variable("c0", "Corde à l'emplanture", "m", 0.20, 0.55, 0.36, "Cordes"),
+        Variable("r1", "Rapport de corde à 25 %", "", 0.65, 1.0, 0.8333, "Cordes"),
+        Variable("r2", "Rapport de corde à 50 %", "", 0.65, 1.0, 0.6667, "Cordes"),
+        Variable("r3", "Rapport de corde à 75 %", "", 0.65, 1.0, 0.70, "Cordes"),
+        Variable("r4", "Rapport de corde en bout", "", 0.65, 1.0, 0.65, "Cordes"),
+        Variable("sweep_inner", "Flèche intérieure", "°", 0.0, 50.0, 24.0, "Flèche"),
+        Variable("sweep_outer", "Flèche extérieure", "°", 0.0, 50.0, 24.0, "Flèche"),
+        Variable("tw_tip", "Vrillage en bout", "°", -8.0, 2.0, -3.5, "Vrillage"),
+        Variable("camber", "Cambrure du profil", "% corde", 0.0, 4.0, 1.5, "Profil"),
+        Variable("reflex", "Réflexe du bord de fuite", "% corde", 0.0, 3.0, 1.0, "Profil"),
+    ]
+
+
+LEGACY_VARIABLES: list[Variable] = _build_legacy_variables()
+SMOOTH_VARIABLES: list[Variable] = _build_smooth_variables()
+VARIABLES: list[Variable] = SMOOTH_VARIABLES
 VAR_KEYS: list[str] = [v.key for v in VARIABLES]
 N_VAR = len(VARIABLES)
-assert N_VAR == 16
+assert N_VAR == 11
 
 
-def default_vector() -> np.ndarray:
+def variables_for(param_mode: str) -> list[Variable]:
+    """Return the variable catalog for a parameterization mode.
+
+    Args:
+        param_mode: "smooth" or "legacy".
+
+    Returns:
+        The corresponding ordered variable definitions.
+    """
+    assert param_mode in {"smooth", "legacy"}
+    return SMOOTH_VARIABLES if param_mode == "smooth" else LEGACY_VARIABLES
+
+
+def keys_for(param_mode: str) -> list[str]:
+    """Return ordered variable keys for a parameterization mode."""
+    assert param_mode in {"smooth", "legacy"}
+    return [v.key for v in variables_for(param_mode)]
+
+
+def default_vector(param_mode: str = "smooth") -> np.ndarray:
     """Return a floating-point vector containing every default variable value.
 
     Returns:
         A NumPy array with one value for each entry in VARIABLES.
     """
 
-    return np.array([v.default for v in VARIABLES], dtype=float)
+    return np.array([v.default for v in variables_for(param_mode)], dtype=float)
 
 
-def decode(x) -> dict:
+def decode(x, param_mode: str = "smooth") -> dict:
     """Decode an optimization vector into named geometric quantities.
 
     Args:
@@ -92,8 +130,30 @@ def decode(x) -> dict:
     Raises:
         AssertionError: If x does not contain exactly N_VAR values.
     """
-    assert len(x) == N_VAR, f"Expected {N_VAR} design variables, got {len(x)}"
-    d = dict(zip(VAR_KEYS, (float(a) for a in x)))
+    assert param_mode in {"smooth", "legacy"}
+    keys = keys_for(param_mode)
+    assert len(x) == len(keys), f"Expected {len(keys)} design variables, got {len(x)}"
+    d = dict(zip(keys, (float(a) for a in x)))
+    if param_mode == "smooth":
+        c0 = d["c0"]
+        ratios = np.array([d["r1"], d["r2"], d["r3"], d["r4"]], dtype=float)
+        assert np.all((ratios >= 0.65) & (ratios <= 1.0))
+        chords = np.empty(5, dtype=float)
+        chords[0] = c0
+        for i, ratio in enumerate(ratios, start=1):
+            chords[i] = chords[i - 1] * ratio
+        assert np.all(np.diff(chords) <= 0.0)
+        sweeps = np.linspace(d["sweep_inner"], d["sweep_outer"], 4)
+        eta = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+        twists = d["tw_tip"] * eta**1.5
+        return dict(
+            span=d["span"],
+            chords=chords,
+            sweeps=sweeps,
+            twists=twists,
+            camber=d["camber"] / 100.0,
+            reflex=d["reflex"] / 100.0,
+        )
     return dict(
         span=d["span"],
         chords=np.array([d[f"c{i}"] for i in range(5)]),
@@ -145,6 +205,7 @@ class Mission:
     battery_wh: float = 60.0
     battery_usable: float = 0.85
     v_cruise: float = 16.0             # m/s
+    endurance_speed_mode: str = "fixed"
     altitude_m: float = 100.0
     g: float = 9.81
     eta_total: float = 0.55            # rendement hélice x moteur x variateur
@@ -180,6 +241,7 @@ class Constraints:
     alpha_min_deg: float = -2.0
     alpha_max_deg: float = 10.0
     stall_ratio_min: float = 1.30      # V_croisière / V_décrochage
+    stall_margin: float = 1.25         # marge minimale pour la vitesse d'endurance optimale
     vmax_ratio_min: float = 1.15       # V_max / V_croisière
     wing_loading_max: float = 90.0     # N/m²
     mass_max_kg: float = 0.0           # 0 = désactivé
@@ -218,6 +280,7 @@ class JobConfig:
     # clé -> [min, max, valeur de départ, figé]
     bounds: dict[str, list] = field(default_factory=dict)
     name: str = "projet"
+    param_mode: str = "smooth"
 
     # -- bornes ----------------------------------------------------------- #
     def bounds_for(self, key: str) -> tuple[float, float, float, bool]:
@@ -229,8 +292,11 @@ class JobConfig:
         Returns:
             A tuple of (lower, upper, starting value, frozen).
         """
-        assert key in VAR_KEYS, f"Unknown design variable: {key}"
-        v = next(v for v in VARIABLES if v.key == key)
+        assert self.param_mode in {"smooth", "legacy"}
+        mode_variables = variables_for(self.param_mode)
+        mode_keys = [v.key for v in mode_variables]
+        assert key in mode_keys, f"Unknown design variable: {key}"
+        v = next(v for v in mode_variables if v.key == key)
         b = self.bounds.get(key)
         if b is None:
             return v.lo, v.hi, v.default, False
@@ -239,19 +305,19 @@ class JobConfig:
 
     def lower(self) -> np.ndarray:
         """Return the lower bounds in optimization-vector order."""
-        return np.array([self.bounds_for(k)[0] for k in VAR_KEYS])
+        return np.array([self.bounds_for(k)[0] for k in keys_for(self.param_mode)])
 
     def upper(self) -> np.ndarray:
         """Return the upper bounds in optimization-vector order."""
-        return np.array([self.bounds_for(k)[1] for k in VAR_KEYS])
+        return np.array([self.bounds_for(k)[1] for k in keys_for(self.param_mode)])
 
     def start(self) -> np.ndarray:
         """Return the starting vector in optimization-vector order."""
-        return np.array([self.bounds_for(k)[2] for k in VAR_KEYS])
+        return np.array([self.bounds_for(k)[2] for k in keys_for(self.param_mode)])
 
     def frozen(self) -> np.ndarray:
         """Return the frozen-variable mask in optimization-vector order."""
-        return np.array([self.bounds_for(k)[3] for k in VAR_KEYS])
+        return np.array([self.bounds_for(k)[3] for k in keys_for(self.param_mode)])
 
     # -- (dé)sérialisation ------------------------------------------------ #
     def to_dict(self) -> dict:
@@ -291,6 +357,7 @@ class JobConfig:
             objectives=list(d.get("objectives", ["endurance", "stability", "vmax", "vstall"])),
             bounds={k: list(v) for k, v in (d.get("bounds") or {}).items()},
             name=d.get("name", "projet"),
+            param_mode=d.get("param_mode", "smooth"),
         )
 
     @staticmethod

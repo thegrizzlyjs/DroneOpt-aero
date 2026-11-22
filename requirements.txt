@@ -6,3 +6,4 @@ pandas>=2.0
 plotly>=5.20
 streamlit>=1.37
 pywebview>=5.4
+pytest>=8.0

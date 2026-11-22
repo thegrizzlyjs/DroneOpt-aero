@@ -83,7 +83,7 @@ def calibration_report() -> dict:
     """Compare le modèle courant à la référence MH 60."""
     job = JobConfig()
     x = reference_vector()
-    d = decode(x)
+    d = decode(x, "legacy")
     plan = planform(d)
     mass, structure = converge_mass(plan, job.mission)
     cd0 = float(profile_cd0(plan, job.mission, job.mission.v_cruise)[0])

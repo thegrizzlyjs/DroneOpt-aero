@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from droneopt.config import (JobConfig, OBJECTIVES, VARIABLES, VAR_KEYS, default_vector)
+from droneopt.config import (JobConfig, OBJECTIVES, default_vector, keys_for, variables_for)
 from droneopt.evaluate import CONSTRAINT_NAMES, evaluate_design
 from droneopt.geometry import sections_table, wing_triangles, write_stl
 from droneopt.plots import (METRIC_LABELS, metrics_table, pareto_fig,
@@ -146,6 +146,17 @@ with tab_proj:
 
     with left:
         job.name = st.text_input("Nom du projet", job.name)
+        param_mode = st.selectbox(
+            "Paramétrisation géométrique",
+            ["smooth", "legacy"],
+            index=["smooth", "legacy"].index(job.param_mode),
+            format_func=lambda mode: "Lisse (11 variables)" if mode == "smooth" else "Legacy (16 variables)",
+            key="job.param_mode",
+        )
+        if param_mode != job.param_mode:
+            job.param_mode = param_mode
+            job.bounds = {}
+            st.session_state.pop("start_eval", None)
         import_file = st.file_uploader(
             "Importer une configuration JSON",
             type=["json"],
@@ -182,6 +193,14 @@ with tab_proj:
                 number("Énergie batterie (Wh)", job.mission, "battery_wh", min_value=1.0, step=5.0)
                 number("Vitesse de croisière (m/s)", job.mission, "v_cruise", min_value=5.0, step=0.5)
                 number("Altitude (m)", job.mission, "altitude_m", min_value=0.0, step=50.0)
+                endurance_mode = st.selectbox(
+                    "Mode de vitesse d'endurance",
+                    ["fixed", "optimal"],
+                    index=["fixed", "optimal"].index(job.mission.endurance_speed_mode),
+                    format_func=lambda mode: "Vitesse de croisière imposée" if mode == "fixed" else "Vitesse minimisant la puissance",
+                    key="mission.endurance_speed_mode",
+                )
+                job.mission.endurance_speed_mode = endurance_mode
             with c2:
                 number("Rendement hélice × moteur × variateur", job.mission, "eta_total", min_value=0.2, max_value=0.9, step=0.01)
                 number("Puissance électrique max (W)", job.mission, "p_max_elec_w", min_value=10.0, step=10.0)
@@ -211,6 +230,7 @@ with tab_proj:
                 number("Masse max (kg, 0 = aucune)", job.constraints, "mass_max_kg", min_value=0.0, step=0.1)
             with c2:
                 number("Rapport V croisière / V décrochage min", job.constraints, "stall_ratio_min", step=0.05)
+                number("Marge de décrochage pour vitesse d'endurance", job.constraints, "stall_margin", min_value=1.0, step=0.05)
                 number("Rapport V max / V croisière min", job.constraints, "vmax_ratio_min", step=0.05)
                 number("Charge alaire max (N/m²)", job.constraints, "wing_loading_max", step=5.0)
                 number("Incidence de trim min (°)", job.constraints, "alpha_min_deg", step=0.5)
@@ -222,7 +242,8 @@ with tab_proj:
         st.subheader("Variables de conception")
         st.caption("Réglez la plage explorée et la valeur de départ. Cochez « Figé » pour garder une variable constante.")
         rows = []
-        for v in VARIABLES:
+        mode_variables = variables_for(job.param_mode)
+        for v in mode_variables:
             lo, hi, x0, fr = job.bounds_for(v.key)
             rows.append(dict(Variable=v.label, Unité=v.unit, Min=lo, Départ=x0, Max=hi, Figé=fr))
         edited = st.data_editor(
@@ -233,7 +254,7 @@ with tab_proj:
                            "Max": st.column_config.NumberColumn(format="%.3f"),
                            "Figé": st.column_config.CheckboxColumn()})
         errors = []
-        for v, (_, r) in zip(VARIABLES, edited.iterrows()):
+        for v, (_, r) in zip(mode_variables, edited.iterrows()):
             if not (r["Min"] <= r["Départ"] <= r["Max"]):
                 errors.append(f"{v.label} : le départ doit être compris entre Min et Max.")
             job.bounds[v.key] = [float(r["Min"]), float(r["Max"]), float(r["Départ"]), bool(r["Figé"])]
@@ -244,7 +265,7 @@ with tab_proj:
     x_start = job.start()
     c1, c2 = st.columns([1, 1], gap="large")
     with c1:
-        st.plotly_chart(planform_fig(x_start), width="stretch")
+        st.plotly_chart(planform_fig(x_start, param_mode=job.param_mode), width="stretch")
     with c2:
         st.write("Évaluez le design de départ avant de lancer l'optimisation : cela vérifie que le calcul fonctionne et montre quelles contraintes il viole.")
         if st.button("Évaluer le design de départ", type="primary", disabled=bool(errors)):
@@ -381,8 +402,9 @@ with tab_comp:
         rjob = JobConfig.from_json(str(run / "job.json"))
         hist = load_history(str(run / "history.csv"), (run / "history.csv").stat().st_mtime)
         objs = rjob.objectives
+        run_var_keys = keys_for(rjob.param_mode)
         base_row = hist.iloc[0].to_dict() if len(hist) else None
-        base_x = np.array([base_row[k] for k in VAR_KEYS]) if base_row else None
+        base_x = np.array([base_row[k] for k in run_var_keys]) if base_row else None
 
         feasible = hist[hist["feasible"]]
         if feasible.empty:
@@ -434,7 +456,7 @@ with tab_comp:
             else:
                 ranked = rank_designs(sel, objs, weights, method)
                 best = ranked.iloc[0].to_dict()
-                st.session_state.chosen = dict(best=best, run=run.name, x=[best[k] for k in VAR_KEYS], job=rjob.to_dict())
+                st.session_state.chosen = dict(best=best, run=run.name, x=[best[k] for k in run_var_keys], job=rjob.to_dict())
 
                 st.subheader("Design recommandé")
                 m1, m2, m3, m4 = st.columns(4)
@@ -447,7 +469,8 @@ with tab_comp:
                 g1, g2 = st.columns([1.1, 1], gap="large")
                 with g1:
                     st.plotly_chart(planform_fig(np.array(st.session_state.chosen["x"]), best,
-                                                 base_x if base_row and base_row.get("valid") else None),
+                                                 base_x if base_row and base_row.get("valid") else None,
+                                                 rjob.param_mode),
                                     width="stretch")
                 with g2:
                     st.plotly_chart(spanwise_fig(np.array(st.session_state.chosen["x"]), rjob, best["CL_cruise"]),
@@ -491,18 +514,18 @@ with tab_exp:
         st.write("Exportez la géométrie pour la CAO ou l'impression 3D, puis validez par CFD ou en soufflerie avant de construire.")
 
         design_json = json.dumps(dict(
-            variables={k: float(v) for k, v in zip(VAR_KEYS, x)},
+            variables={k: float(v) for k, v in zip(keys_for(rjob.param_mode), x)},
             metriques={k: (None if (isinstance(v, float) and not np.isfinite(v)) else v)
                        for k, v in best.items() if k in METRIC_LABELS or k in ("static_margin_pct", "x_cg_m", "x_np_m")},
             mission=rjob.mission.__dict__, contraintes=rjob.constraints.__dict__,
         ), indent=2, ensure_ascii=False, default=float)
-        secs = pd.DataFrame(sections_table(x, rjob.mission))
+        secs = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
 
         c1, c2, c3 = st.columns(3)
         c1.download_button("Design complet (JSON)", design_json, file_name="design.json", mime="application/json", width="stretch")
         c2.download_button("Sections pour la CAO (CSV)", secs.to_csv(index=False), file_name="sections.csv", mime="text/csv", width="stretch")
         stl_path = ROOT / "runs" / ch["run"] / "aile.stl"
-        write_stl(str(stl_path), wing_triangles(x, rjob.mission))
+        write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
         c3.download_button("Maillage de l'aile (STL, mm)", stl_path.read_bytes(), file_name="aile.stl",
                            mime="model/stl", width="stretch")
 

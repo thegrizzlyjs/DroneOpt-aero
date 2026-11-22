@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .config import JobConfig, VAR_KEYS, N_VAR
+from .config import JobConfig, keys_for
 from .evaluate import evaluate_design, N_CONS, METRIC_KEYS
 
 _STATE: dict = {}
@@ -80,6 +80,8 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
         outdir: Directory where job, progress, history, and stop files are stored.
     """
     assert job is not None
+    assert job.param_mode in {"smooth", "legacy"}
+    var_keys = keys_for(job.param_mode)
     from pymoo.algorithms.moo.nsga2 import NSGA2
     from pymoo.core.callback import Callback
     from pymoo.core.problem import Problem
@@ -121,7 +123,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             F = np.array([r["F"] for r in results])
             G = np.array([r["g"] for r in results])
             for x, r in zip(full, results):
-                row = {k: float(v) for k, v in zip(VAR_KEYS, x)}
+                row = {k: float(v) for k, v in zip(var_keys, x)}
                 row.update({k: r[k] for k in METRIC_KEYS})
                 row.update(valid=r["valid"], feasible=r["feasible"], gen=state["gen"],
                            gmax=float(np.max(r["g"])), error=r["error"])

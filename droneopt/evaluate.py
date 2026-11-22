@@ -28,13 +28,65 @@ METRIC_KEYS = [
     "span_m", "area_m2", "aspect_ratio", "mac_m", "tip_chord_m", "mass_kg", "struct_mass_kg",
     "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "CLa_per_rad", "x_np_m", "x_cg_m",
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
-    "power_W", "endurance_min", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing", "cnb",
+    "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing", "cnb",
 ]
 
 
 def _nan_metrics() -> dict:
     """Create a metric dictionary initialized to NaN values."""
     return {k: float("nan") for k in METRIC_KEYS}
+
+
+def min_power_speed(design: dict, job: JobConfig) -> float:
+    """Find the minimum-power endurance speed within stall-margin bounds.
+
+    Args:
+        design: Evaluation context containing plan, weight, induced-drag factor,
+            stall speed, and stall margin information.
+        job: Job configuration containing mission and constraint parameters.
+
+    Returns:
+        Speed in meters per second that minimizes total propulsion plus
+        avionics power.
+
+    Raises:
+        ValueError: If the required aerodynamic context is missing.
+    """
+    assert isinstance(design, dict)
+    assert isinstance(job, JobConfig)
+
+    plan = design.get("plan")
+    W = design.get("W")
+    CD_i_factor = design.get("CD_i_factor")
+    vstall = design.get("vstall_ms")
+
+    if plan is None or W is None or CD_i_factor is None or vstall is None:
+        raise ValueError("Minimum-power search requires plan, W, CD_i_factor, and vstall_ms")
+
+    mission = job.mission
+    lower = float(vstall) * job.constraints.stall_margin
+    upper = 90.0
+    if lower >= upper:
+        raise ValueError("No feasible endurance-speed interval")
+
+    rho, _ = isa(mission.altitude_m)
+
+    def total_power(V: float) -> float:
+        q = 0.5 * rho * V**2
+        CL = W / (q * plan["S"])
+        CD0 = float(profile_cd0(plan, mission, V)[0])
+        CDi = CD_i_factor * CL**2
+        drag = q * plan["S"] * (CD0 + CDi)
+        return drag * V / mission.eta_total + mission.p_avionics_w
+
+    from scipy.optimize import minimize_scalar
+
+    result = minimize_scalar(total_power, bounds=(lower, upper), method="bounded")
+    if not result.success or not np.isfinite(result.fun):
+        raise RuntimeError(f"Minimum-power speed search failed: {result.message}")
+    speed = float(result.x)
+    assert lower - 1e-9 <= speed <= upper + 1e-9
+    return speed
 
 
 def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power) -> float:
@@ -127,11 +179,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
         Metrics, normalized constraints, objectives, and validity/feasibility flags.
     """
     mission = job.mission
+    assert mission.endurance_speed_mode in {"fixed", "optimal"}
+    assert job.constraints.stall_margin > 1.0
     m = _nan_metrics()
     m["valid"] = False
     m["error"] = ""
     try:
-        d = decode(x)
+        d = decode(x, job.param_mode)
         plan = planform(d)
         mass, st = converge_mass(plan, mission)
         W = mass * mission.g
@@ -141,32 +195,65 @@ def evaluate_design(x, job: JobConfig) -> dict:
         S = plan["S"]
         CL_req = W / (q * S)
 
-        airplane, _, _ = build_airplane(x, mission)
+        airplane, _, _ = build_airplane(x, mission, job.param_mode)
         a = vlm_trim(airplane, mission, job.resolution, CL_req, job.constraints.check_directional)
-
-        CD0 = float(profile_cd0(plan, mission, V)[0])
-        CDi = a["CDi"]
-        CD = CD0 + CDi
-        drag = q * S * CD
-        power = drag * V / mission.eta_total + mission.p_avionics_w
-        endurance = 60.0 * mission.battery_wh * mission.battery_usable / power
-
-        k_i = CDi / CL_req**2
-        vmax = vmax_estimate(plan, mission, W, k_i, mission.p_max_elec_w * mission.eta_total)
 
         stall = stall_estimate(d, plan, mission)
         vstall = float(np.sqrt(2.0 * W / (rho * S * stall["CLmax"])))
 
+        CD0_cruise = float(profile_cd0(plan, mission, V)[0])
+        CDi_cruise = a["CDi"]
+        k_i = CDi_cruise / CL_req**2
+        vmax = vmax_estimate(plan, mission, W, k_i, mission.p_max_elec_w * mission.eta_total)
+
+        if mission.endurance_speed_mode == "fixed":
+            v_endurance = V
+            CL_endurance = CL_req
+            CD0 = CD0_cruise
+            CDi = CDi_cruise
+        else:
+            v_endurance = min_power_speed(
+                dict(plan=plan, W=W, CD_i_factor=k_i, vstall_ms=vstall),
+                job,
+            )
+            q_endurance = 0.5 * rho * v_endurance**2
+            CL_endurance = W / (q_endurance * S)
+            CD0 = float(profile_cd0(plan, mission, v_endurance)[0])
+            CDi = k_i * CL_endurance**2
+
+            lower = vstall * job.constraints.stall_margin
+            if V >= lower:
+                fixed_power = (
+                    (0.5 * rho * V**2) * S * (CD0_cruise + CDi_cruise)
+                    * V / mission.eta_total
+                    + mission.p_avionics_w
+                )
+                optimal_power = (
+                    (0.5 * rho * v_endurance**2) * S * (CD0 + CDi)
+                    * v_endurance / mission.eta_total
+                    + mission.p_avionics_w
+                )
+                if optimal_power > fixed_power:
+                    v_endurance = V
+                    CL_endurance = CL_req
+                    CD0 = CD0_cruise
+                    CDi = CDi_cruise
+
+        CD = CD0 + CDi
+        drag = (0.5 * rho * v_endurance**2) * S * CD
+        power = drag * v_endurance / mission.eta_total + mission.p_avionics_w
+        endurance = 60.0 * mission.battery_wh * mission.battery_usable / power
+
         m.update(
             span_m=d["span"], area_m2=S, aspect_ratio=plan["AR"], mac_m=plan["mac"],
             tip_chord_m=float(d["chords"][-1]), mass_kg=mass, struct_mass_kg=st["total"],
-            wing_loading_Npm2=W / S, CL_cruise=CL_req, alpha_trim_deg=a["alpha_trim"],
+            wing_loading_Npm2=W / S, CL_cruise=CL_endurance, alpha_trim_deg=a["alpha_trim"],
             CLa_per_rad=a["CLa"], x_np_m=a["x_np"], x_cg_m=a["x_cg"],
             x_cg_frac_root=a["x_cg"] / float(d["chords"][0]),
             static_margin_pct=100.0 * a["static_margin"], CD0=CD0, CDi=CDi, CD=CD,
-            oswald=CL_req**2 / (np.pi * plan["AR"] * CDi) if CDi > 0 else float("nan"),
-            finesse=CL_req / CD, drag_N=drag, power_W=power, endurance_min=endurance,
-            vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
+            oswald=CL_endurance**2 / (np.pi * plan["AR"] * CDi) if CDi > 0 else float("nan"),
+            finesse=CL_endurance / CD, drag_N=drag, power_W=power, endurance_min=endurance,
+            v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
             cnb=a["cnb"],
         )
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k != "cnb"))
