@@ -10,12 +10,27 @@ from pathlib import Path
 
 
 def free_port() -> int:
+    """Reserve and return an ephemeral loopback TCP port.
+
+    Returns:
+        An available port number on 127.0.0.1.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
 
 
 def wait_for_server(url: str, timeout: float = 30.0) -> None:
+    """Wait until the Streamlit health endpoint responds successfully.
+
+    Args:
+        url: Base local server URL.
+        timeout: Maximum wait time in seconds.
+
+    Raises:
+        RuntimeError: If the server does not become healthy before timeout.
+    """
+    assert timeout > 0
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -28,6 +43,11 @@ def wait_for_server(url: str, timeout: float = 30.0) -> None:
 
 
 def main() -> int:
+    """Launch the Streamlit server and the native macOS desktop window.
+
+    Returns:
+        Process exit status.
+    """
     try:
         import webview
     except ImportError:

@@ -12,7 +12,15 @@ TWIST_EFFECT_PER_DEG = 0.5 * 2.0 * np.pi * np.pi / 180.0
 
 
 def isa(alt_m: float) -> tuple[float, float]:
-    """Masse volumique et viscosité dynamique (troposphère ISA)."""
+    """Calculate ISA density and dynamic viscosity in the troposphere.
+
+    Args:
+        alt_m: Geometric altitude in meters.
+
+    Returns:
+        Density in kg/m^3 and dynamic viscosity in Pa*s.
+    """
+    assert alt_m >= 0
     T = 288.15 - 0.0065 * alt_m
     p = 101325.0 * (T / 288.15) ** 5.25588
     rho = p / (287.053 * T)
@@ -21,7 +29,16 @@ def isa(alt_m: float) -> tuple[float, float]:
 
 
 def profile_cd0(plan: dict, mission: Mission, V) -> np.ndarray:
-    """CD0 de l'aile (référence S) + parasite, par bandes de Reynolds locaux. V peut être un tableau."""
+    """Calculate profile and parasite drag coefficients across Reynolds bands.
+
+    Args:
+        plan: Planform geometry dictionary.
+        mission: Mission configuration.
+        V: One speed or an array of speeds in meters per second.
+
+    Returns:
+        Zero-lift drag coefficients referenced to planform area.
+    """
     V = np.atleast_1d(np.asarray(V, dtype=float))
     rho, mu = isa(mission.altitude_m)
     h = plan["span"] / 2.0
@@ -39,11 +56,18 @@ def profile_cd0(plan: dict, mission: Mission, V) -> np.ndarray:
 
 
 def stall_estimate(design: dict, plan: dict, mission: Mission) -> dict:
-    """CLmax de l'aile par la distribution de Schrenk + correction de vrillage.
+    """Estimate wing CLmax using Schrenk loading and washout corrections.
 
-    cl(y) = CL * s(y) + cl_base(y)     (s : forme additionnelle ; cl_base : effet du vrillage, portance nulle)
-    Décrochage quand max_y [cl(y) / clmax_loc(y)] = 1.
-    C'est une estimation : elle ne remplace ni un VLM par bande ni une CFD.
+    Args:
+        design: Decoded design dictionary.
+        plan: Planform geometry dictionary.
+        mission: Mission configuration.
+
+    Returns:
+        Estimated CLmax and spanwise stall-analysis quantities.
+
+    Note:
+        This is an engineering estimate, not a spanwise VLM or CFD stall model.
     """
     h = plan["span"] / 2.0
     S = plan["S"]
@@ -70,6 +94,16 @@ def stall_estimate(design: dict, plan: dict, mission: Mission) -> dict:
 
 
 def spanwise_cl(stall: dict, CL: float) -> np.ndarray:
+    """Calculate the spanwise section lift coefficient at a specified wing CL.
+
+    Args:
+        stall: Stall-estimation dictionary.
+        CL: Total wing lift coefficient.
+
+    Returns:
+        Local section lift coefficients along the span.
+    """
+    assert np.isfinite(CL)
     return CL * stall["s"] + stall["cl_base"]
 
 
@@ -77,6 +111,19 @@ def spanwise_cl(stall: dict, CL: float) -> np.ndarray:
 # VLM
 # --------------------------------------------------------------------------- #
 def _vlm(airplane, V, alpha, beta, atm, res: Resolution) -> dict:
+    """Run one AeroSandbox vortex-lattice case and flatten scalar results.
+
+    Args:
+        airplane: AeroSandbox airplane model.
+        V: Flight speed in meters per second.
+        alpha: Angle of attack in degrees.
+        beta: Sideslip angle in degrees.
+        atm: AeroSandbox atmosphere object.
+        res: VLM panel resolution.
+
+    Returns:
+        A dictionary of scalar aerodynamic coefficients.
+    """
     import aerosandbox as asb
 
     op = asb.OperatingPoint(atmosphere=atm, velocity=V, alpha=alpha, beta=beta)

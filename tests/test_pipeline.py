@@ -16,12 +16,14 @@ from droneopt.selection import pareto_mask, rank_designs, pareto_front
 
 
 def test_planform_matches_trapezoid():
+    """Verify planform area and mean aerodynamic chord calculations."""
     d = decode(default_vector()); p = planform(d)
     assert abs(p["S"] - 2 * np.trapezoid(p["c"], p["y"])) < 1e-9
     assert 0.2 < p["mac"] < 0.4
 
 
 def test_mass_converges_and_grows_with_span():
+    """Verify fixed-point mass convergence and span sensitivity."""
     job = JobConfig(); x = default_vector()
     m1, _ = converge_mass(planform(decode(x)), job.mission)
     x2 = x.copy(); x2[0] = 2.4
@@ -30,12 +32,14 @@ def test_mass_converges_and_grows_with_span():
 
 
 def test_profile_drag_reasonable():
+    """Verify profile drag remains within the expected physical range."""
     p = planform(decode(default_vector())); job = JobConfig()
     cd0 = profile_cd0(p, job.mission, 16.0)[0]
     assert 0.008 < cd0 < 0.04, cd0
 
 
 def test_stall_estimate_twist_helps_tips():
+    """Verify washout improves the estimated wing stall margin."""
     x = default_vector(); d = decode(x); p = planform(d)
     washout = stall_estimate(d, p, JobConfig().mission)["CLmax"]
     x2 = x.copy(); x2[11:15] = 0.0     # tw1..tw4 = 0
@@ -45,6 +49,7 @@ def test_stall_estimate_twist_helps_tips():
 
 
 def test_evaluate_and_constraints_shapes():
+    """Verify evaluation metrics, objective vector, and constraint vector shapes."""
     job = JobConfig(); r = evaluate_design(default_vector(), job)
     assert r["valid"], r["error"]
     assert len(r["g"]) == N_CONS and len(r["F"]) == len(job.objectives)
@@ -52,12 +57,14 @@ def test_evaluate_and_constraints_shapes():
 
 
 def test_invalid_design_never_raises():
+    """Verify invalid design vectors are reported rather than raising exceptions."""
     job = JobConfig(); x = default_vector(); x[0] = np.nan
     r = evaluate_design(x, job)
     assert not r["valid"] and not r["feasible"]
 
 
 def test_pareto_and_ranking():
+    """Verify Pareto masking and objective-preference ranking behavior."""
     F = np.array([[1, 5], [2, 4], [3, 3], [3, 5], [5, 1]], float)
     assert pareto_mask(F).tolist() == [True, True, True, False, True]
     df = pd.DataFrame(dict(endurance_min=[60, 50, 40], static_margin_pct=[6, 10, 14],
@@ -70,6 +77,7 @@ def test_pareto_and_ranking():
 
 
 def test_stl_is_closed_manifold():
+    """Verify generated STL triangles form a closed manifold and correct binary size."""
     job = JobConfig(); tris = wing_triangles(default_vector(), job.mission)
     edges = {}
     q = np.round(tris, 7)
@@ -84,6 +92,7 @@ def test_stl_is_closed_manifold():
 
 
 def test_airfoil_has_reflex():
+    """Verify the airfoil camber line rises at the reflexed trailing edge."""
     c = airfoil_coordinates(0.0, 0.02, 0.12, n=121)
     n = (len(c) + 1) // 2
     up, lo = c[:n][::-1], c[n - 1:]          # extrados LE->TE, intrados LE->TE
@@ -93,6 +102,7 @@ def test_airfoil_has_reflex():
 
 
 def test_mh60_calibration():
+    """Verify MH 60 planform, mass, and profile-drag calibration targets."""
     from droneopt.config import decode
 
     job = JobConfig()
@@ -110,6 +120,7 @@ def test_mh60_calibration():
 
 
 def test_mh60_stall_consistency_diagnosis():
+    """Verify implied stall parameters for the MH 60 consistency diagnosis."""
     from droneopt.calibration import stall_consistency
 
     diagnosis = stall_consistency(

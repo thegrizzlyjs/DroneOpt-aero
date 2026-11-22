@@ -17,22 +17,55 @@ _STATE: dict = {}
 
 
 def _init_worker(job_dict: dict) -> None:
+    """Initialize a multiprocessing worker with thread limits and a job.
+
+    Args:
+        job_dict: Serialized JobConfig dictionary.
+    """
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     _STATE["job"] = JobConfig.from_dict(job_dict)
 
 
 def _eval_row(x: np.ndarray) -> dict:
+    """Evaluate one design using the worker-process job state.
+
+    Args:
+        x: Complete 16-variable design vector.
+
+    Returns:
+        Metrics and objective/constraint results for the design.
+    """
     return evaluate_design(x, _STATE["job"])
 
 
 def _write_json(path: Path, data: dict) -> None:
+    """Atomically write a JSON progress file through a temporary path.
+
+    Args:
+        path: Final JSON path.
+        data: JSON-serializable dictionary.
+    """
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False))
     tmp.replace(path)
 
 
 def latin_hypercube(n: int, lo: np.ndarray, hi: np.ndarray, seed: int) -> np.ndarray:
+    """Generate a seeded Latin-hypercube sample within variable bounds.
+
+    Args:
+        n: Number of samples.
+        lo: Lower bounds.
+        hi: Upper bounds.
+        seed: Random seed.
+
+    Returns:
+        A NumPy array with shape (n, len(lo)).
+    """
+    assert n > 0
+    assert lo.shape == hi.shape
+    assert np.all(hi >= lo)
     from scipy.stats import qmc
 
     s = qmc.LatinHypercube(d=len(lo), seed=seed).random(n)
@@ -40,6 +73,13 @@ def latin_hypercube(n: int, lo: np.ndarray, hi: np.ndarray, seed: int) -> np.nda
 
 
 def run_job(job: JobConfig, outdir: str | Path) -> None:
+    """Run the NSGA-II optimization and write history and progress outputs.
+
+    Args:
+        job: Complete optimization configuration.
+        outdir: Directory where job, progress, history, and stop files are stored.
+    """
+    assert job is not None
     from pymoo.algorithms.moo.nsga2 import NSGA2
     from pymoo.core.callback import Callback
     from pymoo.core.problem import Problem
@@ -66,11 +106,15 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
     pool = ctx.Pool(n_workers, initializer=_init_worker, initargs=(job.to_dict(),))
 
     class DroneProblem(Problem):
+        """Pymoo problem adapter that evaluates complete aircraft designs."""
+
         def __init__(self):
+            """Configure the free-variable bounds and objective/constraint counts."""
             super().__init__(n_var=len(free), n_obj=len(job.objectives), n_ieq_constr=N_CONS,
                              xl=lo[free], xu=hi[free])
 
         def _evaluate(self, X, out, *args, **kwargs):
+            """Evaluate a batch, record history, and populate pymoo objective arrays."""
             full = np.tile(template, (len(X), 1))
             full[:, free] = X
             results = pool.map(_eval_row, list(full), chunksize=max(1, len(full) // (4 * n_workers)))
@@ -86,7 +130,10 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             out["F"], out["G"] = F, G
 
     class Progress(Callback):
+        """Pymoo callback that writes progress, history, and stop-request state."""
+
         def notify(self, algorithm):
+            """Update persisted progress after each optimization generation."""
             state["gen"] = algorithm.n_gen
             pop = algorithm.pop
             feas = int(np.sum(pop.get("feasible"))) if pop.get("feasible") is not None else 0

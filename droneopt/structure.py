@@ -8,7 +8,17 @@ from .config import Mission, trapz
 
 
 def _tail_integral(f: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """int_y^h f(s) ds pour chaque y de la grille (trapèzes cumulés, depuis le bout d'aile)."""
+    """Integrate from each spanwise station to the tip using cumulative trapezoids.
+
+    Args:
+        f: Spanwise distributed quantity.
+        y: Monotonically increasing spanwise station coordinates.
+
+    Returns:
+        The cumulative integral from each station to the tip.
+    """
+    assert len(f) == len(y) and len(y) >= 2
+    assert np.all(np.diff(y) > 0)
     seg = 0.5 * (f[1:] + f[:-1]) * np.diff(y)
     out = np.zeros_like(f)
     out[:-1] = np.cumsum(seg[::-1])[::-1]
@@ -16,6 +26,17 @@ def _tail_integral(f: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 
 def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
+    """Estimate wing skin, spar, web, and miscellaneous structural mass.
+
+    Args:
+        plan: Planform geometry dictionary.
+        mission: Mission and structural-property configuration.
+        total_mass_kg: Aircraft mass used to estimate the ultimate bending load.
+
+    Returns:
+        A dictionary containing total and component masses plus root moment.
+    """
+    assert total_mass_kg > 0
     b = plan["span"]
     h = b / 2.0
     t = mission.thickness_ratio
@@ -53,7 +74,17 @@ def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
 
 
 def converge_mass(plan: dict, mission: Mission, n_iter: int = 8) -> tuple[float, dict]:
-    """La charge de flexion dépend de la masse totale, qui dépend de la structure : point fixe."""
+    """Solve the fixed-point relation between aircraft mass and wing structural mass.
+
+    Args:
+        plan: Planform geometry dictionary.
+        mission: Mission and structural-property configuration.
+        n_iter: Maximum number of fixed-point iterations.
+
+    Returns:
+        The converged total mass and final structural-mass dictionary.
+    """
+    assert n_iter >= 1
     m = mission.fixed_mass_kg + 0.3
     st = structure_mass(plan, mission, m)
     for _ in range(n_iter):

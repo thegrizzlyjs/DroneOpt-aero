@@ -33,11 +33,24 @@ METRIC_KEYS = [
 
 
 def _nan_metrics() -> dict:
+    """Create a metric dictionary initialized to NaN values."""
     return {k: float("nan") for k in METRIC_KEYS}
 
 
 def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power) -> float:
-    """Plus grande vitesse où la puissance requise <= puissance disponible (aile seule, trim supposé par gouvernes)."""
+    """Estimate maximum speed where required power does not exceed available power.
+
+    Args:
+        plan: Planform geometry dictionary.
+        mission: Mission configuration.
+        W: Aircraft weight in newtons.
+        CD_i_factor: Induced-drag coefficient relative to CL squared.
+        eta_mech_power: Available mechanical power in watts.
+
+    Returns:
+        Estimated maximum flight speed in meters per second.
+    """
+    assert W > 0 and eta_mech_power > 0
     rho, _ = isa(mission.altitude_m)
     V = np.linspace(mission.v_cruise, 90.0, 400)
     q = 0.5 * rho * V**2
@@ -55,6 +68,16 @@ def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power) -> float:
 
 
 def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
+    """Normalize every active design constraint into a feasibility vector.
+
+    Args:
+        m: Evaluated metric dictionary.
+        job: Job configuration containing constraint limits.
+
+    Returns:
+        An array of normalized constraint values; non-positive values are feasible.
+    """
+    assert len(m) > 0
     c = job.constraints
     g = np.full(N_CONS, -1.0)
     sm = m["static_margin_pct"] / 100.0
@@ -75,6 +98,16 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
 
 
 def objective_vector(m: dict, objectives: list[str]) -> np.ndarray:
+    """Convert selected metrics into a minimization objective vector.
+
+    Args:
+        m: Evaluated metric dictionary.
+        objectives: Objective identifiers from OBJECTIVES.
+
+    Returns:
+        A NumPy objective vector suitable for the optimizer.
+    """
+    assert objectives
     out = []
     for k in objectives:
         o = OBJECTIVES[k]
@@ -84,7 +117,15 @@ def objective_vector(m: dict, objectives: list[str]) -> np.ndarray:
 
 
 def evaluate_design(x, job: JobConfig) -> dict:
-    """Évalue un vecteur de 16 variables. Ne lève jamais : un échec est signalé par valid=False."""
+    """Evaluate a 16-variable design and never propagate invalid-design exceptions.
+
+    Args:
+        x: Optimization-vector values.
+        job: Job configuration used for mission and constraints.
+
+    Returns:
+        Metrics, normalized constraints, objectives, and validity/feasibility flags.
+    """
     mission = job.mission
     m = _nan_metrics()
     m["valid"] = False

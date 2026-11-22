@@ -45,6 +45,16 @@ def reference_vector() -> np.ndarray:
 
 
 def relative_error(value: float, reference: float) -> float:
+    """Calculate absolute percentage error relative to a reference value.
+
+    Args:
+        value: Computed value.
+        reference: Reference value; must be non-zero.
+
+    Returns:
+        Absolute percentage error.
+    """
+    assert reference != 0
     return 100.0 * abs(value - reference) / reference
 
 

@@ -66,7 +66,18 @@ job: JobConfig = st.session_state.job
 
 
 def number(label, obj, attr, **kw):
-    """Champ numérique lié à un attribut d'une dataclass."""
+    """Render and bind a numeric or boolean dataclass field to Streamlit.
+
+    Args:
+        label: Interface label.
+        obj: Dataclass instance containing the field.
+        attr: Field name to read and update.
+        **kw: Arguments passed to the Streamlit input widget.
+
+    Returns:
+        None.
+    """
+    assert hasattr(obj, attr)
     cur = getattr(obj, attr)
     if isinstance(cur, bool):
         setattr(obj, attr, st.checkbox(label, value=cur, key=f"{type(obj).__name__}.{attr}", help=kw.get("help")))
@@ -79,10 +90,23 @@ def number(label, obj, attr, **kw):
 
 
 def run_dirs() -> list[Path]:
+    """List optimization-run directories in reverse-creation order.
+
+    Returns:
+        Run directories containing a job.json file.
+    """
     return sorted([p for p in RUNS.iterdir() if (p / "job.json").exists()], reverse=True)
 
 
 def read_progress(d: Path) -> dict | None:
+    """Read a run's progress JSON if it exists and is valid.
+
+    Args:
+        d: Optimization-run directory.
+
+    Returns:
+        Parsed progress dictionary, or None for missing/invalid progress.
+    """
     f = d / "progress.json"
     try:
         return json.loads(f.read_text()) if f.exists() else None
@@ -92,6 +116,15 @@ def read_progress(d: Path) -> dict | None:
 
 @st.cache_data(show_spinner=False)
 def load_history(path: str, mtime: float) -> pd.DataFrame:
+    """Load and cache an optimization-history CSV by path and modification time.
+
+    Args:
+        path: History CSV path.
+        mtime: File modification time used in the cache key.
+
+    Returns:
+        Parsed optimization history.
+    """
     return pd.read_csv(path)
 
 
@@ -290,6 +323,7 @@ with tab_opt:
 
     @st.fragment(run_every=2)
     def progress_panel():
+        """Render live progress and completion status for the active run."""
         active = st.session_state.get("active_run")
         if not active:
             st.info("Aucun calcul en cours. Réglez le projet puis lancez l'optimisation : le calcul tourne en arrière-plan, "

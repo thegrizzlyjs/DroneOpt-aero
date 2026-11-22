@@ -7,22 +7,34 @@ import numpy as np
 
 
 def install():
+    """Install a minimal fake Aerosandbox package for offline pipeline tests.
+
+    The fake is analytical and must not be used for engineering results.
+    """
     m = types.ModuleType("aerosandbox")
 
     class Airfoil:
+        """Minimal airfoil type with coordinates."""
         def __init__(self, name=None, coordinates=None):
+            """Initialize the coordinate and ignore the name."""
             self.coordinates = coordinates
 
     class WingXSec:
+        """Minimal wing cross-section type."""
         def __init__(self, xyz_le, chord, twist, airfoil):
+            """Initialize leading-edge, chord, twist, and airfoil values."""
             self.xyz_le, self.chord, self.twist = np.array(xyz_le), chord, twist
 
     class Wing:
+        """Minimal wing type containing cross-sections."""
         def __init__(self, name, symmetric, xsecs):
+            """Initialize the cross-section list."""
             self.xsecs = xsecs
 
     class Airplane:
+        """Minimal airplane type with reference geometry."""
         def __init__(self, name, wings, xyz_ref):
+            """Initialize reference area and aerodynamic reference values."""
             self.wings, self.xyz_ref = wings, np.array(xyz_ref)
             xs = wings[0].xsecs
             y = np.array([x.xyz_le[1] for x in xs]); c = np.array([x.chord for x in xs])
@@ -33,17 +45,25 @@ def install():
             self.c = c; self.y = y
 
     class Atmosphere:
-        def __init__(self, altitude): pass
+        """Minimal atmosphere type."""
+        def __init__(self, altitude):
+            """Initialize the atmosphere with a requested altitude."""
+            self.altitude = altitude
 
     class OperatingPoint:
+        """Minimal operating-point type."""
         def __init__(self, atmosphere, velocity, alpha, beta):
+            """Initialize alpha and beta operating angles."""
             self.alpha, self.beta = alpha, beta
 
     class VortexLatticeMethod:
+        """Minimal VLM type with deterministic analytical coefficients."""
         def __init__(self, airplane, op_point, spanwise_resolution, chordwise_resolution):
+            """Initialize the fake airplane and operating point."""
             self.a, self.op = airplane, op_point
 
         def run(self):
+            """Calculate deterministic CL, Cm, CD, and Cn values."""
             a, al = self.a, self.op.alpha
             AR = a.b_ref**2 / a.s_ref
             CLa = 2 * np.pi * AR / (AR + 2.0)

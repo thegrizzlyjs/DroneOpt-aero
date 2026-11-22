@@ -9,11 +9,21 @@ from .config import decode, planform, ETA
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
-    """Profil à épaisseur NACA 4 chiffres, ligne de cambrure parabolique + terme de réflexe.
+    """Generate upper and lower coordinates for a cambered reflex airfoil.
 
-    Retourne (N, 2) : bord de fuite extrados -> bord d'attaque -> bord de fuite intrados.
-    camber, reflex, thickness : fractions de la corde.
+    Args:
+        camber: Maximum camber as a fraction of chord.
+        reflex: Reflex magnitude as a fraction of chord.
+        thickness: Maximum thickness as a fraction of chord.
+        n: Number of chordwise cosine stations per surface.
+
+    Returns:
+        An (N, 2) array ordered from upper trailing edge to lower trailing edge.
     """
+    assert 0 <= camber <= 1
+    assert 0 <= reflex <= 1
+    assert thickness > 0
+    assert n >= 3
     beta = np.linspace(0.0, np.pi, n)
     x = 0.5 * (1.0 - np.cos(beta))
     yt = 5.0 * thickness * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2
@@ -29,7 +39,15 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
 
 
 def build_airplane(x_vec, mission):
-    """Construit l'avion AeroSandbox (import tardif : le reste du module marche sans)."""
+    """Build an AeroSandbox airplane model and return its planform and design.
+
+    Args:
+        x_vec: 16-variable optimization vector.
+        mission: Mission configuration used for wing thickness.
+
+    Returns:
+        A tuple of (AeroSandbox airplane, planform dictionary, decoded design).
+    """
     import aerosandbox as asb
 
     d = decode(x_vec)
@@ -47,7 +65,15 @@ def build_airplane(x_vec, mission):
 
 
 def sections_table(x_vec, mission) -> list[dict]:
-    """Sections pour import CAO : y, x_le, corde, vrillage."""
+    """Return planform-section data for CAD or visualization export.
+
+    Args:
+        x_vec: 16-variable optimization vector.
+        mission: Mission configuration used for wing properties.
+
+    Returns:
+        A list of dictionaries containing station, span, leading edge, chord, and twist.
+    """
     d = decode(x_vec)
     p = planform(d)
     return [dict(station=i, y_m=float(p["y"][i]), x_le_m=float(p["x_le"][i]),
@@ -59,7 +85,19 @@ def sections_table(x_vec, mission) -> list[dict]:
 # Export STL (ASCII/binaire) : aile pleine, envergure complète, unités en mm
 # --------------------------------------------------------------------------- #
 def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6) -> np.ndarray:
-    """Retourne un tableau (T, 3, 3) de triangles (mètres)."""
+    """Generate a closed triangular mesh for the full symmetric wing.
+
+    Args:
+        x_vec: 16-variable optimization vector.
+        mission: Mission configuration used for wing thickness.
+        n_pts: Number of airfoil-coordinate stations.
+        n_sub: Number of spanwise subdivisions per geometric segment.
+
+    Returns:
+        A (T, 3, 3) triangle array in meters.
+    """
+    assert n_pts >= 3
+    assert n_sub >= 1
     d = decode(x_vec)
     p = planform(d)
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio, n_pts)
@@ -102,7 +140,15 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6) -> np.ndarra
 
 
 def write_stl(path: str, tris: np.ndarray, scale: float = 1000.0) -> None:
-    """STL binaire. scale=1000 : mètres -> millimètres."""
+    """Write a binary STL mesh.
+
+    Args:
+        path: Destination STL path.
+        tris: Triangle array with shape (T, 3, 3).
+        scale: Coordinate scale factor; 1000 converts meters to millimeters.
+    """
+    assert tris.ndim == 3 and tris.shape[1:] == (3, 3)
+    assert scale > 0
     t = tris * scale
     n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
     norm = np.linalg.norm(n, axis=1, keepdims=True)

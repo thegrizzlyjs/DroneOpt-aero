@@ -35,6 +35,16 @@ METRIC_LABELS: dict[str, tuple[str, str, int]] = {
 
 
 def _layout(fig, h=420, **kw):
+    """Apply the shared Plotly layout and axis styling.
+
+    Args:
+        fig: Plotly figure to update.
+        h: Figure height in pixels.
+        **kw: Additional layout keyword arguments.
+
+    Returns:
+        The updated Plotly figure.
+    """
     fig.update_layout(
         height=h, margin=dict(l=10, r=10, t=30, b=10), paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)", font=dict(color=INK, size=13), **kw)
@@ -44,6 +54,14 @@ def _layout(fig, h=420, **kw):
 
 
 def _outline(p: dict):
+    """Build mirrored leading- and trailing-edge coordinates for a planform.
+
+    Args:
+        p: Planform dictionary.
+
+    Returns:
+        Spanwise, leading-edge, and trailing-edge coordinate arrays.
+    """
     y = np.concatenate([-p["y"][::-1], p["y"][1:]])
     le = np.concatenate([p["x_le"][::-1], p["x_le"][1:]])
     te = le + np.concatenate([p["c"][::-1], p["c"][1:]])
@@ -51,6 +69,16 @@ def _outline(p: dict):
 
 
 def planform_fig(x, row: dict | None = None, baseline_x=None) -> go.Figure:
+    """Create a planform plot with optional CG and neutral-point markers.
+
+    Args:
+        x: 16-variable design vector.
+        row: Optional evaluated metric row.
+        baseline_x: Optional baseline design vector for comparison.
+
+    Returns:
+        A Plotly planform figure.
+    """
     d = decode(x)
     p = planform(d)
     y, le, te = _outline(p)
@@ -75,6 +103,16 @@ def planform_fig(x, row: dict | None = None, baseline_x=None) -> go.Figure:
 
 
 def spanwise_fig(x, job: JobConfig, cl_cruise: float) -> go.Figure:
+    """Create a spanwise local-lift and stall-limit plot.
+
+    Args:
+        x: 16-variable design vector.
+        job: Job configuration.
+        cl_cruise: Cruise lift coefficient.
+
+    Returns:
+        A Plotly spanwise-lift figure.
+    """
     d = decode(x)
     p = planform(d)
     st = stall_estimate(d, p, job.mission)
@@ -89,6 +127,19 @@ def spanwise_fig(x, job: JobConfig, cl_cruise: float) -> go.Figure:
 
 
 def pareto_fig(df: pd.DataFrame, xcol: str, ycol: str, ccol: str, chosen: dict | None, others=None) -> go.Figure:
+    """Create a Pareto scatter plot from selected metric columns.
+
+    Args:
+        df: Pareto-front dataframe.
+        xcol: Metric column for the x-axis.
+        ycol: Metric column for the y-axis.
+        ccol: Metric column used for marker color.
+        chosen: Optional selected design row.
+        others: Optional non-Pareto feasible designs.
+
+    Returns:
+        A Plotly Pareto figure.
+    """
     fig = go.Figure()
     if others is not None and len(others):
         fig.add_trace(go.Scatter(x=others[xcol], y=others[ycol], mode="markers", name="Designs faisables",
@@ -109,11 +160,29 @@ def pareto_fig(df: pd.DataFrame, xcol: str, ycol: str, ccol: str, chosen: dict |
 
 
 def _axis_title(col: str) -> str:
+    """Format a metric column name with its interface label and unit.
+
+    Args:
+        col: Metric column identifier.
+
+    Returns:
+        Human-readable axis title.
+    """
     lab = METRIC_LABELS.get(col)
     return f"{lab[0]} ({lab[1]})" if lab and lab[1] else (lab[0] if lab else col)
 
 
 def parallel_fig(df: pd.DataFrame, objectives: list[str], chosen: dict | None) -> go.Figure:
+    """Create a parallel-coordinate plot for selected objectives.
+
+    Args:
+        df: Design dataframe.
+        objectives: Objective identifiers to display.
+        chosen: Currently selected design, when available.
+
+    Returns:
+        A Plotly parallel-coordinate figure.
+    """
     dims = []
     for k in objectives:
         o = OBJECTIVES[k]
@@ -127,6 +196,15 @@ def parallel_fig(df: pd.DataFrame, objectives: list[str], chosen: dict | None) -
 
 
 def metrics_table(row: dict, base: dict | None) -> pd.DataFrame:
+    """Format selected metrics and optional baseline-relative changes.
+
+    Args:
+        row: Evaluated design metrics.
+        base: Optional baseline metric dictionary.
+
+    Returns:
+        A dataframe suitable for the Streamlit metrics table.
+    """
     rows = []
     for k, (lab, unit, nd) in METRIC_LABELS.items():
         v = row.get(k, np.nan)

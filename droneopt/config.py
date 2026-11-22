@@ -18,6 +18,18 @@ trapz = getattr(np, "trapezoid", None) or np.trapz
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class Variable:
+    """Describe one design variable exposed by the optimizer.
+
+    Args:
+        key: Stable identifier used in vectors and JSON configuration.
+        label: Human-readable variable name.
+        unit: Unit displayed in the interface.
+        lo: Minimum allowed value.
+        hi: Maximum allowed value.
+        default: Default value used for new jobs.
+        group: Interface grouping for the variable.
+    """
+
     key: str
     label: str
     unit: str
@@ -28,6 +40,12 @@ class Variable:
 
 
 def _build_variables() -> list[Variable]:
+    """Build the ordered catalog of all 16 optimization variables.
+
+    Returns:
+        A list of Variable definitions in the vector column order.
+    """
+
     v = [Variable("span", "Envergure", "m", 1.0, 2.4, 1.6, "Plan")]
     chords = [
         ("c0", "Corde à l'emplanture", 0.20, 0.55, 0.36),
@@ -53,11 +71,28 @@ assert N_VAR == 16
 
 
 def default_vector() -> np.ndarray:
+    """Return a floating-point vector containing every default variable value.
+
+    Returns:
+        A NumPy array with one value for each entry in VARIABLES.
+    """
+
     return np.array([v.default for v in VARIABLES], dtype=float)
 
 
 def decode(x) -> dict:
-    """Vecteur de variables -> description lisible de la géométrie."""
+    """Decode an optimization vector into named geometric quantities.
+
+    Args:
+        x: Sequence containing one value for each variable in VAR_KEYS.
+
+    Returns:
+        A dictionary describing span, chords, sweeps, twists, camber, and reflex.
+
+    Raises:
+        AssertionError: If x does not contain exactly N_VAR values.
+    """
+    assert len(x) == N_VAR, f"Expected {N_VAR} design variables, got {len(x)}"
     d = dict(zip(VAR_KEYS, (float(a) for a in x)))
     return dict(
         span=d["span"],
@@ -70,7 +105,18 @@ def decode(x) -> dict:
 
 
 def planform(design: dict) -> dict:
-    """Quantités géométriques du plan (bord d'attaque, surface, corde moyenne aérodynamique)."""
+    """Calculate planform area and aerodynamic reference quantities.
+
+    Args:
+        design: Decoded geometry dictionary.
+
+    Returns:
+        Planform coordinates and derived span, area, MAC, sweep, and taper values.
+    """
+    assert np.isfinite(design["span"]) and design["span"] > 0
+    assert len(design["chords"]) == 5
+    assert np.all(np.asarray(design["chords"]) > 0)
+    assert len(design["sweeps"]) == 4
     h = design["span"] / 2.0
     y = ETA * h
     c = design["chords"]
@@ -93,6 +139,8 @@ def planform(design: dict) -> dict:
 # --------------------------------------------------------------------------- #
 @dataclass
 class Mission:
+    """Store atmospheric, energy, aerodynamic, and structural mission parameters."""
+
     fixed_mass_kg: float = 1.35        # référence MH 60 : masse hors structure d'aile
     battery_wh: float = 60.0
     battery_usable: float = 0.85
@@ -123,6 +171,8 @@ class Mission:
 
 @dataclass
 class Constraints:
+    """Store design constraints and optional directional-stability criteria."""
+
     sm_min: float = 0.05               # marge statique, fraction de la CMA
     sm_max: float = 0.15
     cg_min_frac: float = 0.10          # plage de CG autorisée, fraction de la corde d'emplanture
@@ -139,12 +189,16 @@ class Constraints:
 
 @dataclass
 class Resolution:
+    """Store the spanwise and chordwise panel resolution used by the VLM."""
+
     spanwise: int = 8                  # panneaux par tronçon et par demi-aile
     chordwise: int = 6
 
 
 @dataclass
 class Algo:
+    """Store NSGA-II population, termination, and parallelism settings."""
+
     pop_size: int = 120
     n_gen: int = 150
     seed: int = 1
@@ -154,6 +208,8 @@ class Algo:
 
 @dataclass
 class JobConfig:
+    """Aggregate mission, constraint, resolution, objective, and bound settings."""
+
     mission: Mission = field(default_factory=Mission)
     constraints: Constraints = field(default_factory=Constraints)
     resolution: Resolution = field(default_factory=Resolution)
@@ -165,6 +221,15 @@ class JobConfig:
 
     # -- bornes ----------------------------------------------------------- #
     def bounds_for(self, key: str) -> tuple[float, float, float, bool]:
+        """Resolve a variable's lower bound, upper bound, start, and frozen flag.
+
+        Args:
+            key: Design-variable identifier.
+
+        Returns:
+            A tuple of (lower, upper, starting value, frozen).
+        """
+        assert key in VAR_KEYS, f"Unknown design variable: {key}"
         v = next(v for v in VARIABLES if v.key == key)
         b = self.bounds.get(key)
         if b is None:
@@ -173,28 +238,48 @@ class JobConfig:
         return float(lo), float(hi), float(x0), bool(frozen)
 
     def lower(self) -> np.ndarray:
+        """Return the lower bounds in optimization-vector order."""
         return np.array([self.bounds_for(k)[0] for k in VAR_KEYS])
 
     def upper(self) -> np.ndarray:
+        """Return the upper bounds in optimization-vector order."""
         return np.array([self.bounds_for(k)[1] for k in VAR_KEYS])
 
     def start(self) -> np.ndarray:
+        """Return the starting vector in optimization-vector order."""
         return np.array([self.bounds_for(k)[2] for k in VAR_KEYS])
 
     def frozen(self) -> np.ndarray:
+        """Return the frozen-variable mask in optimization-vector order."""
         return np.array([self.bounds_for(k)[3] for k in VAR_KEYS])
 
     # -- (dé)sérialisation ------------------------------------------------ #
     def to_dict(self) -> dict:
+        """Serialize this configuration to a plain dictionary."""
         return asdict(self)
 
     def to_json(self, path: str) -> None:
+        """Write this configuration to a UTF-8 JSON file.
+
+        Args:
+            path: Destination file path.
+        """
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
 
     @staticmethod
     def from_dict(d: dict) -> "JobConfig":
+        """Create a job configuration from a dictionary.
+
+        Args:
+            d: Serialized configuration dictionary.
+
+        Returns:
+            A JobConfig instance.
+        """
+        assert isinstance(d, dict), "Job configuration must be a dictionary"
         def build(cls, data):
+            """Build a nested dataclass while ignoring unknown dictionary keys."""
             names = {f.name for f in fields(cls)}
             return cls(**{k: v for k, v in (data or {}).items() if k in names})
 
@@ -210,6 +295,14 @@ class JobConfig:
 
     @staticmethod
     def from_json(path: str) -> "JobConfig":
+        """Load a job configuration from a UTF-8 JSON file.
+
+        Args:
+            path: Source file path.
+
+        Returns:
+            A deserialized JobConfig instance.
+        """
         with open(path, encoding="utf-8") as f:
             return JobConfig.from_dict(json.load(f))
 
