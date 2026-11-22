@@ -502,14 +502,23 @@ with tab_comp:
                 m3.metric("V décrochage / V max", f"{best['vstall_ms']:.1f} / {best['vmax_ms']:.0f} m/s")
                 m4.metric("Masse · envergure", f"{best['mass_kg']:.2f} kg · {best['span_m']:.2f} m")
 
+                recomputed = evaluate_design(
+                    np.array(st.session_state.chosen["x"], dtype=float),
+                    rjob,
+                )
                 n1, n2, n3, n4, n5 = st.columns(5)
                 n1.metric("CL de croisière", f"{best['CL_cruise']:.3f}")
-                n2.metric("cl/clmax maximal", f"{best['cl_ratio_max_cruise']:.3f}")
-                n3.metric("Cn_beta", f"{best['cnb']:.3f}" if np.isfinite(best.get("cnb", np.nan)) else "Non calculable")
-                n4.metric("Cm trim", f"{best['cm_trim']:.4f}" if np.isfinite(best.get("cm_trim", np.nan)) else "Non calculable")
-                n5.metric("Allongement", f"{best['aspect_ratio']:.1f}")
+                cl_ratio = recomputed.get("cl_ratio_max_cruise", np.nan)
+                n2.metric(
+                    "cl/clmax maximal",
+                    f"{cl_ratio:.3f}" if np.isfinite(cl_ratio) else "Non calculable",
+                )
+                cnb = recomputed.get("cnb", np.nan)
+                n3.metric("Cn_beta", f"{cnb:.3f}" if np.isfinite(cnb) else "Non calculable")
+                cm_trim = recomputed.get("cm_trim", np.nan)
+                n4.metric("Cm trim", f"{cm_trim:.4f}" if np.isfinite(cm_trim) else "Non calculable")
+                n5.metric("Allongement", f"{recomputed.get('aspect_ratio', best['aspect_ratio']):.1f}")
 
-                recomputed = evaluate_design(np.array(st.session_state.chosen["x"], dtype=float), rjob)
                 if recomputed.get("warnings"):
                     for warning in recomputed["warnings"]:
                         st.warning(warning)

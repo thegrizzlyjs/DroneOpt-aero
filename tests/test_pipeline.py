@@ -108,6 +108,15 @@ def test_minimum_aspect_ratio_constraint():
     assert r["g"][12] > 0.0
 
 
+def test_recommended_new_metrics_are_available_for_ui():
+    """The UI can recompute cl/clmax, cnb, Cm trim, and aspect ratio independently."""
+    job = JobConfig(param_mode="smooth")
+    r = evaluate_design(default_vector("smooth"), job)
+    assert r["valid"], r["error"]
+    for key in ("cl_ratio_max_cruise", "cnb", "cm_trim", "aspect_ratio"):
+        assert key in r
+
+
 def test_smooth_random_vectors_are_valid_and_monotone():
     """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
     rng = np.random.default_rng(24680)
