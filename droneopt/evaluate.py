@@ -22,6 +22,7 @@ CONSTRAINT_NAMES = [
     "Stabilité en lacet insuffisante",
     "Rapport cl/crlmax de croisière excessif",
     "Allongement insuffisant",
+    "Centrage physique incompatible avec le trim",
 ]
 N_CONS = len(CONSTRAINT_NAMES)
 PENALTY = 1e3
@@ -32,6 +33,7 @@ METRIC_KEYS = [
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
+    "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
 ]
 
 
@@ -157,6 +159,13 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     ) / c.cl_ratio_cruise_max
     if c.check_ar:
         g[12] = (c.ar_min - m["aspect_ratio"]) / c.ar_min
+    if c.check_physical_cg and job.mass_breakdown.enabled:
+        if np.isfinite(m["cg_error_mac"]):
+            g[13] = (
+                m["cg_error_mac"] - c.cg_tolerance_mac
+            ) / max(c.cg_tolerance_mac, 1e-3)
+        else:
+            g[13] = PENALTY
     return np.nan_to_num(g, nan=PENALTY)
 
 
@@ -199,7 +208,33 @@ def evaluate_design(x, job: JobConfig) -> dict:
     try:
         d = decode(x, job.param_mode)
         plan = planform(d)
-        mass, st = converge_mass(plan, mission)
+        mass_breakdown = job.mass_breakdown
+        mass_inventory_enabled = mass_breakdown.enabled
+        if mass_inventory_enabled:
+            fixed_mass = mass_breakdown.fixed_mass_kg()
+            structure_override = (
+                mass_breakdown.manual_wing_structure_mass_kg
+                if mass_breakdown.structure_mode == "manual" else None
+            )
+            structure_cg = (
+                (
+                    mass_breakdown.manual_wing_structure_cg_x_m,
+                    mass_breakdown.manual_wing_structure_cg_y_m,
+                    mass_breakdown.manual_wing_structure_cg_z_m,
+                )
+                if mass_breakdown.structure_mode == "manual" else None
+            )
+        else:
+            fixed_mass = mission.fixed_mass_kg
+            structure_override = None
+            structure_cg = None
+        mass, st = converge_mass(
+            plan,
+            mission,
+            fixed_mass_kg=fixed_mass,
+            structure_mass_override_kg=structure_override,
+            structure_cg_m=structure_cg,
+        )
         W = mass * mission.g
         rho, _ = isa(mission.altitude_m)
         V = mission.v_cruise
@@ -217,6 +252,22 @@ def evaluate_design(x, job: JobConfig) -> dict:
         cl_ratio_index = int(np.nanargmax(cl_ratio_local_cruise))
         cl_ratio_max_cruise = float(cl_ratio_local_cruise[cl_ratio_index])
         eta_cl_ratio_max = float(stall["y"][cl_ratio_index] / (plan["span"] / 2.0))
+
+        physical_cg_x = physical_cg_y = physical_cg_z = cg_error_mac = float("nan")
+        if mass_inventory_enabled:
+            fixed_cg_x, fixed_cg_y, fixed_cg_z = mass_breakdown.fixed_cg()
+            fixed_moment = fixed_mass
+            structure_mass = float(st["total"])
+            physical_cg_x = (
+                fixed_moment * fixed_cg_x + structure_mass * float(st["cg_x_m"])
+            ) / mass
+            physical_cg_y = (
+                fixed_moment * fixed_cg_y + structure_mass * float(st["cg_y_m"])
+            ) / mass
+            physical_cg_z = (
+                fixed_moment * fixed_cg_z + structure_mass * float(st["cg_z_m"])
+            ) / mass
+            cg_error_mac = abs(physical_cg_x - float(a["x_cg"])) / float(plan["mac"])
 
         CD0_cruise = float(profile_cd0(plan, mission, V)[0])
         CDi_cruise = a["CDi"]
@@ -274,10 +325,26 @@ def evaluate_design(x, job: JobConfig) -> dict:
             v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
             cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
             cnb=a["cnb"],
+            physical_cg_x_m=physical_cg_x,
+            physical_cg_y_m=physical_cg_y,
+            physical_cg_z_m=physical_cg_z,
+            cg_error_mac=cg_error_mac,
         )
         if job.constraints.check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
-        m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k != "cnb"))
+        optional_metrics = {"cnb"}
+        if not mass_inventory_enabled:
+            optional_metrics.update({
+                "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+            })
+        m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
+        m["mass_inventory_enabled"] = mass_inventory_enabled
+        m["mass_data_provisional"] = mass_breakdown.source_is_provisional
+        if mass_inventory_enabled and cg_error_mac > job.constraints.cg_tolerance_mac:
+            m["warnings"].append(
+                f"CG physique écarté du CG de trim de {cg_error_mac:.1%} CMA "
+                f"(tolérance {job.constraints.cg_tolerance_mac:.1%})."
+            )
     except Exception as e:  # noqa: BLE001 - un design invalide ne doit jamais interrompre l'optimisation
         m["error"] = f"{type(e).__name__}: {e}"
     if m["valid"]:

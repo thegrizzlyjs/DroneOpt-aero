@@ -245,6 +245,114 @@ class Mission:
 
 
 @dataclass
+class MassComponent:
+    """Mass, center, and provenance for an individual aircraft component."""
+
+    name: str = "Composant [HYPOTHÈSE PROVISOIRE]"
+    mass_kg: float = 0.1
+    x_m: float = 0.1
+    y_m: float = 0.0
+    z_m: float = 0.0
+    provisional: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("Le nom d'un composant massique ne peut pas être vide.")
+        values = (self.mass_kg, self.x_m, self.y_m, self.z_m)
+        if not all(np.isfinite(value) for value in values) or self.mass_kg <= 0:
+            raise ValueError("La masse doit être positive et toutes les coordonnées finies.")
+
+
+@dataclass
+class BatteryComponent(MassComponent):
+    """Battery mass properties and installation envelope."""
+
+    name: str = "Batterie [HYPOTHÈSE PROVISOIRE]"
+    mass_kg: float = 0.70
+    x_m: float = 0.055
+    y_m: float = 0.0
+    z_m: float = 0.0
+    dim_x_m: float = 0.10
+    dim_y_m: float = 0.04
+    dim_z_m: float = 0.025
+    x_min_m: float = 0.05
+    x_max_m: float = 0.25
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        dimensions = (self.dim_x_m, self.dim_y_m, self.dim_z_m)
+        if not all(np.isfinite(value) and value > 0 for value in dimensions):
+            raise ValueError("Les dimensions de la batterie doivent être positives et finies.")
+        if not np.isfinite(self.x_min_m) or not np.isfinite(self.x_max_m):
+            raise ValueError("Les limites de position batterie doivent être finies.")
+        if self.x_min_m > self.x_max_m or not self.x_min_m <= self.x_m <= self.x_max_m:
+            raise ValueError("Le centre de batterie doit respecter ses limites longitudinales.")
+
+
+@dataclass
+class MassBreakdown:
+    """Discrete component inventory and wing-structure mass model.
+
+    Default component values are illustrative placeholders, not measured aircraft data.
+    """
+
+    enabled: bool = False
+    source_is_provisional: bool = True
+    battery: BatteryComponent = field(default_factory=BatteryComponent)
+    motor: MassComponent = field(default_factory=lambda: MassComponent(
+        name="Moteur / hélice [HYPOTHÈSE PROVISOIRE]", mass_kg=0.18, x_m=0.20
+    ))
+    esc: MassComponent = field(default_factory=lambda: MassComponent(
+        name="ESC [HYPOTHÈSE PROVISOIRE]", mass_kg=0.05, x_m=0.12
+    ))
+    receiver: MassComponent = field(default_factory=lambda: MassComponent(
+        name="Récepteur [HYPOTHÈSE PROVISOIRE]", mass_kg=0.02, x_m=0.12
+    ))
+    servos: list[MassComponent] = field(default_factory=lambda: [
+        MassComponent(name="Servo gauche [HYPOTHÈSE PROVISOIRE]", mass_kg=0.04, x_m=0.12, y_m=-0.20),
+        MassComponent(name="Servo droit [HYPOTHÈSE PROVISOIRE]", mass_kg=0.04, x_m=0.12, y_m=0.20),
+    ])
+    other: MassComponent = field(default_factory=lambda: MassComponent(
+        name="Câblage et charge utile [HYPOTHÈSE PROVISOIRE]", mass_kg=0.32, x_m=0.12
+    ))
+    structure_mode: str = "estimated"
+    manual_wing_structure_mass_kg: float = 0.0
+    manual_wing_structure_cg_x_m: float = 0.0
+    manual_wing_structure_cg_y_m: float = 0.0
+    manual_wing_structure_cg_z_m: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.structure_mode not in {"estimated", "manual"}:
+            raise ValueError("structure_mode doit être 'estimated' ou 'manual'.")
+        if self.structure_mode == "manual" and (
+            not np.isfinite(self.manual_wing_structure_mass_kg)
+            or self.manual_wing_structure_mass_kg <= 0
+        ):
+            raise ValueError("La masse structurelle manuelle doit être positive et finie.")
+        if not all(np.isfinite(value) for value in (
+            self.manual_wing_structure_cg_x_m,
+            self.manual_wing_structure_cg_y_m,
+            self.manual_wing_structure_cg_z_m,
+        )):
+            raise ValueError("Le CG structurel manuel doit être fini.")
+
+    def components(self) -> list[MassComponent]:
+        """Return all non-structural components."""
+        return [self.battery, self.motor, self.esc, self.receiver, *self.servos, self.other]
+
+    def fixed_mass_kg(self) -> float:
+        return float(sum(component.mass_kg for component in self.components()))
+
+    def fixed_cg(self) -> tuple[float, float, float]:
+        components = self.components()
+        mass = self.fixed_mass_kg()
+        return tuple(
+            float(sum(component.mass_kg * getattr(component, axis) for component in components) / mass)
+            for axis in ("x_m", "y_m", "z_m")
+        )
+
+
+@dataclass
 class Constraints:
     """Store design constraints and optional directional-stability criteria."""
 
@@ -266,6 +374,8 @@ class Constraints:
     cnb_min: float = 0.0              # garde directionnelle stricte selon le modèle VLM disponible
     ar_min: float = 4.0               # allongement minimal en mode smooth
     check_ar: bool = True
+    cg_tolerance_mac: float = 0.015   # écart CG physique / trim toléré, fraction CMA
+    check_physical_cg: bool = False   # activé seulement avec un inventaire déclaré
 
 
 @dataclass
@@ -293,6 +403,7 @@ class JobConfig:
 
     mission: Mission = field(default_factory=Mission)
     constraints: Constraints = field(default_factory=Constraints)
+    mass_breakdown: MassBreakdown = field(default_factory=MassBreakdown)
     resolution: Resolution = field(default_factory=Resolution)
     algo: Algo = field(default_factory=Algo)
     objectives: list[str] = field(default_factory=lambda: ["endurance", "stability", "vmax", "vstall"])
@@ -374,6 +485,21 @@ class JobConfig:
             names = {f.name for f in fields(cls)}
             return cls(**{k: v for k, v in (data or {}).items() if k in names})
 
+        def build_mass_breakdown(data):
+            """Deserialize a component inventory while retaining old-job defaults."""
+            data = dict(data or {})
+            component_data = data.get("battery")
+            data["battery"] = BatteryComponent(**(component_data or {}))
+            for key in ("motor", "esc", "receiver", "other"):
+                component_data = data.get(key)
+                data[key] = MassComponent(**(component_data or {}))
+            data["servos"] = [
+                servo if isinstance(servo, MassComponent) else MassComponent(**servo)
+                for servo in data.get("servos", MassBreakdown().servos)
+            ]
+            names = {f.name for f in fields(MassBreakdown)}
+            return MassBreakdown(**{k: v for k, v in data.items() if k in names})
+
         if "param_mode" in d:
             param_mode = d["param_mode"]
         else:
@@ -385,6 +511,7 @@ class JobConfig:
         return JobConfig(
             mission=build(Mission, d.get("mission")),
             constraints=build(Constraints, d.get("constraints")),
+            mass_breakdown=build_mass_breakdown(d.get("mass_breakdown")),
             resolution=build(Resolution, d.get("resolution")),
             algo=build(Algo, d.get("algo")),
             objectives=list(d.get("objectives", ["endurance", "stability", "vmax", "vstall"])),

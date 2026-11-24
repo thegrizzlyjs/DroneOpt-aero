@@ -117,6 +117,31 @@ def test_recommended_new_metrics_are_available_for_ui():
         assert key in r
 
 
+def test_mass_breakdown_centroid_constraint_and_legacy_default():
+    """Provisional component masses expose physical CG error only when explicitly enabled."""
+    job = JobConfig(param_mode="smooth")
+    assert not job.mass_breakdown.enabled
+    assert not job.constraints.check_physical_cg
+    assert np.isclose(job.mass_breakdown.fixed_mass_kg(), job.mission.fixed_mass_kg)
+
+    job.mass_breakdown.enabled = True
+    job.constraints.check_physical_cg = True
+    job.constraints.cg_tolerance_mac = 0.015
+    x = default_vector("smooth")
+    front_battery = evaluate_design(x, job)
+    assert front_battery["valid"], front_battery["error"]
+    assert front_battery["mass_inventory_enabled"]
+    assert front_battery["mass_data_provisional"]
+    assert front_battery["cg_error_mac"] > job.constraints.cg_tolerance_mac
+    assert front_battery["g"][13] > 0
+    assert any("CG physique écarté" in warning for warning in front_battery["warnings"])
+
+    job.mass_breakdown.battery.x_m = job.mass_breakdown.battery.x_max_m
+    rear_battery = evaluate_design(x, job)
+    assert rear_battery["valid"], rear_battery["error"]
+    assert rear_battery["g"][13] < front_battery["g"][13]
+
+
 def test_smooth_random_vectors_are_valid_and_monotone():
     """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
     rng = np.random.default_rng(24680)
