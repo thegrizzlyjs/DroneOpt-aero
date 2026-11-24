@@ -34,23 +34,3 @@ Cette commande lance Streamlit comme serveur local invisible et ouvre l'applicat
 | `droneopt/optimizer.py` | NSGA-II parallèle, historique complet, arrêt propre |
 | `droneopt/selection.py` | front de Pareto, filtres, classement selon vos priorités |
 | `app.py` | interface : Projet, Optimisation, Compromis, Export |
-
-## Ce que le modèle fait, et ne fait pas
-
-- **Trim** : pas de gouverne modélisée. Pour chaque design, le CG qui annule le moment au CL de croisière est calculé ;
-  il doit tomber dans la plage autorisée (contrainte) et donner la marge statique demandée.
-- **Traînée** : induite par VLM + traînée de profil par frottement (Reynolds local de chaque bande). Ni décollement ni bulbe laminaire.
-- **Décrochage** : estimation de Schrenk avec correction de vrillage, Reynolds local. C'est une approximation :
-  validez les finalistes par CFD ou soufflerie.
-- **Structure** : modèle simplifié, à étalonner sur vos matériaux (`Mission` : masse surfacique, contrainte, module, majoration).
-  Sans cet étalonnage, l'optimiseur favorisera des envergures trop grandes.
-- **Vitesse max** : aile seule, gouvernes supposées compensant le moment, sans traînée de braquage.
-- Les formes que l'optimiseur trouve exploitent le modèle : validez toujours les 3 à 5 finalistes avec un autre outil (XFoil/AVL, puis SU2).
-
-## Étapes suivantes recommandées
-
-1. La configuration initiale est étalonnée sur l'aile MH 60 fournie : masse hors aile, épaisseur du profil,
-   masse surfacique et majoration des longerons. Les écarts entre les données déclarées sont signalés par
-   `droneopt/calibration.py` avant toute validation à 10 %.
-2. Valider 3 finalistes en CFD (SU2) pour établir l'écart avec le VLM.
-3. Ajouter un fuselage ou une bosse centrale si votre « carlingue » en a une (le VLM ne le voit pas).
