@@ -80,12 +80,13 @@ def number(label, obj, attr, **kw):
     """
     assert hasattr(obj, attr)
     cur = getattr(obj, attr)
+    key = kw.pop("key", f"{type(obj).__name__}.{attr}")
     if isinstance(cur, bool):
-        setattr(obj, attr, st.checkbox(label, value=cur, key=f"{type(obj).__name__}.{attr}", help=kw.get("help")))
+        setattr(obj, attr, st.checkbox(label, value=cur, key=key, help=kw.get("help")))
         return
     kind = int if isinstance(cur, int) else float
     kw.setdefault("step", 1 if kind is int else None)
-    new = st.number_input(label, value=kind(cur), key=f"{type(obj).__name__}.{attr}",
+    new = st.number_input(label, value=kind(cur), key=key,
                           format=kw.pop("format", None) if kind is float else None, **kw)
     setattr(obj, attr, kind(new))
 
@@ -266,6 +267,131 @@ with tab_proj:
                    help="Ajoute un calcul VLM par design. Vérifiez la convention de signe sur un cas connu avant de l'activer.")
             number("Vérifier l'allongement minimal", job.constraints, "check_ar",
                    help="Active la contrainte d'allongement ajouté à la suite des contraintes existantes.")
+
+        with st.expander("Bilan de masse & centrage", expanded=False):
+            number(
+                "Activer l'inventaire massique [HYPOTHÈSE PROVISOIRE]",
+                job.mass_breakdown,
+                "enabled",
+                help="Les masses et positions initiales sont illustratives, pas des mesures matérielles.",
+            )
+            if job.mass_breakdown.enabled:
+                st.warning(
+                    "[HYPOTHÈSE PROVISOIRE] Renseignez des masses et positions mesurées avant "
+                    "toute conclusion de faisabilité du centrage."
+                )
+                components = job.mass_breakdown.components()
+                component_rows = [
+                    {
+                        "Composant": component.name,
+                        "Masse (kg)": component.mass_kg,
+                        "X (m)": component.x_m,
+                        "Y (m)": component.y_m,
+                        "Z (m)": component.z_m,
+                    }
+                    for component in components
+                ]
+                inventory = st.data_editor(
+                    pd.DataFrame(component_rows),
+                    hide_index=True,
+                    width="stretch",
+                    key="mass_breakdown_editor",
+                    disabled=["Composant"],
+                    column_config={
+                        "Masse (kg)": st.column_config.NumberColumn(min_value=0.001, step=0.01),
+                        "X (m)": st.column_config.NumberColumn(min_value=0.0, step=0.005),
+                        "Y (m)": st.column_config.NumberColumn(step=0.01),
+                        "Z (m)": st.column_config.NumberColumn(step=0.005),
+                    },
+                )
+                for component, (_, row) in zip(components, inventory.iterrows()):
+                    component.mass_kg = float(row["Masse (kg)"])
+                    component.x_m = float(row["X (m)"])
+                    component.y_m = float(row["Y (m)"])
+                    component.z_m = float(row["Z (m)"])
+
+                battery = job.mass_breakdown.battery
+                st.caption("Dimensions et plage longitudinale de la batterie")
+                b1, b2 = st.columns(2)
+                with b1:
+                    number("Longueur batterie (m)", battery, "dim_x_m", min_value=0.001,
+                           step=0.005, key="battery.dim_x_m")
+                    number("Largeur batterie (m)", battery, "dim_y_m", min_value=0.001,
+                           step=0.005, key="battery.dim_y_m")
+                    number("Épaisseur batterie (m)", battery, "dim_z_m", min_value=0.001,
+                           step=0.005, key="battery.dim_z_m")
+                with b2:
+                    number("X minimum installable (m)", battery, "x_min_m", min_value=0.0,
+                           step=0.005, key="battery.x_min_m")
+                    number("X maximum installable (m)", battery, "x_max_m", min_value=0.0,
+                           step=0.005, key="battery.x_max_m")
+
+                structure_mode = st.selectbox(
+                    "Modèle de masse de la structure d'aile",
+                    ["estimated", "manual"],
+                    index=["estimated", "manual"].index(job.mass_breakdown.structure_mode),
+                    format_func=lambda value: "Estimation structurelle" if value == "estimated" else "Masse manuelle",
+                    key="mass_breakdown.structure_mode",
+                )
+                job.mass_breakdown.structure_mode = structure_mode
+                if structure_mode == "manual":
+                    number("Masse de structure d'aile (kg)", job.mass_breakdown,
+                           "manual_wing_structure_mass_kg", min_value=0.001, step=0.01)
+                    number("X du CG structurel (m)", job.mass_breakdown,
+                           "manual_wing_structure_cg_x_m", step=0.005)
+                number(
+                    "Contraindre l'écart entre CG physique et CG de trim",
+                    job.constraints,
+                    "check_physical_cg",
+                    key="Constraints.check_physical_cg.inventory",
+                )
+                number(
+                    "Tolérance d'écart (fraction CMA)",
+                    job.constraints,
+                    "cg_tolerance_mac",
+                    min_value=0.001,
+                    max_value=0.10,
+                    step=0.005,
+                    format="%.3f",
+                    key="Constraints.cg_tolerance_mac.inventory",
+                )
+
+        with st.expander("Winglets et stabilité en lacet", expanded=False):
+            number(
+                "Activer les winglets",
+                job.winglets,
+                "enabled",
+                help="Ajoute deux surfaces AeroSandbox et leur masse provisoire estimée.",
+            )
+            if job.winglets.enabled:
+                job.winglets.height_m = st.slider(
+                    "Hauteur du winglet (m)",
+                    min_value=0.04,
+                    max_value=0.15,
+                    value=float(job.winglets.height_m),
+                    step=0.005,
+                    key="winglets.height_m",
+                )
+                job.winglets.cant_angle_deg = st.slider(
+                    "Cant depuis l'horizontale (°)",
+                    min_value=75.0,
+                    max_value=90.0,
+                    value=float(job.winglets.cant_angle_deg),
+                    step=1.0,
+                    key="winglets.cant_angle_deg",
+                )
+                job.winglets.taper_ratio = st.slider(
+                    "Rapport de corde au sommet",
+                    min_value=0.5,
+                    max_value=1.0,
+                    value=float(job.winglets.taper_ratio),
+                    step=0.05,
+                    key="winglets.taper_ratio",
+                )
+                st.caption(
+                    f"Seuil smooth actif : Cn_beta ≥ {job.winglets.cnb_min:.3f}/rad. "
+                    "Masse et dimensions des renforts : estimation provisoire."
+                )
 
     with right:
         st.subheader("Variables de conception")
@@ -522,6 +648,54 @@ with tab_comp:
                 if recomputed.get("warnings"):
                     for warning in recomputed["warnings"]:
                         st.warning(warning)
+                if rjob.mass_breakdown.enabled:
+                    with st.container(border=True):
+                        st.subheader("Bilan de masse & centrage")
+                        st.warning(
+                            "[HYPOTHÈSE PROVISOIRE] Ce bilan ne valide pas la possibilité "
+                            "d'installer réellement les composants dans l'aile."
+                        )
+                        cg1, cg2, cg3 = st.columns(3)
+                        cg1.metric("CG requis par le trim", f"{recomputed['x_cg_m']:.3f} m")
+                        cg2.metric(
+                            "CG physique estimé",
+                            f"{recomputed['physical_cg_x_m']:.3f} m",
+                        )
+                        cg3.metric("Écart au trim", f"{recomputed['cg_error_mac']:.1%} CMA")
+                        if recomputed["battery_position_feasible"]:
+                            st.success("La position batterie respecte la plage longitudinale déclarée.")
+                        else:
+                            st.warning("La batterie est hors de sa plage longitudinale déclarée.")
+                        component_rows = [
+                            {
+                                "Composant": component.name,
+                                "Masse (kg)": component.mass_kg,
+                                "X (m)": component.x_m,
+                                "Y (m)": component.y_m,
+                                "Z (m)": component.z_m,
+                            }
+                            for component in rjob.mass_breakdown.components()
+                        ]
+                        if rjob.winglets.enabled:
+                            component_rows.append({
+                                "Composant": "Winglets (estimation provisoire)",
+                                "Masse (kg)": recomputed["winglet_mass_kg"],
+                                "X (m)": np.nan,
+                                "Y (m)": 0.0,
+                                "Z (m)": np.nan,
+                            })
+                        st.dataframe(
+                            pd.DataFrame(component_rows),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                if rjob.winglets.enabled:
+                    st.caption(
+                        f"Winglets : {rjob.winglets.height_m:.3f} m de haut, "
+                        f"Cn_beta={recomputed['cnb']:.4f}/rad, "
+                        f"masse estimée={recomputed['winglet_mass_kg']:.3f} kg "
+                        "[HYPOTHÈSE PROVISOIRE]."
+                    )
 
                 near = variables_near_bounds(rjob, np.array(st.session_state.chosen["x"], dtype=float))
                 if near:

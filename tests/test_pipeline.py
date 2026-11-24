@@ -141,6 +141,12 @@ def test_mass_breakdown_centroid_constraint_and_legacy_default():
     assert rear_battery["valid"], rear_battery["error"]
     assert rear_battery["g"][13] < front_battery["g"][13]
 
+    job.mass_breakdown.battery.x_m = job.mass_breakdown.battery.x_max_m + 0.01
+    out_of_range_battery = evaluate_design(x, job)
+    assert out_of_range_battery["valid"], out_of_range_battery["error"]
+    assert not out_of_range_battery["battery_position_feasible"]
+    assert any("hors de sa plage" in warning for warning in out_of_range_battery["warnings"])
+
 
 def test_real_vlm_winglets_improve_directional_stability_and_add_mass():
     """Optional AeroSandbox winglets raise Cn_beta and activate their safety threshold."""
@@ -160,6 +166,10 @@ def test_real_vlm_winglets_improve_directional_stability_and_add_mass():
     assert with_winglets["cnb"] >= job.winglets.cnb_min
     assert with_winglets["g"][10] <= 0.0
     assert with_winglets["cnb"] > without_winglets["cnb"]
+    job.winglets.cnb_min = 0.02
+    stricter = evaluate_design(x, job)
+    assert stricter["valid"], stricter["error"]
+    assert stricter["g"][10] > 0.0
 
 
 def test_winglet_configuration_round_trips_and_legacy_default_is_unchanged():

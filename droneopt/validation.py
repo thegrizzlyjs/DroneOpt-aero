@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from .config import ETA, JobConfig, decode, keys_for, planform
+from .structure import converge_mass
 
 CN_BETA_WARNING_THRESHOLD = 0.001
 
@@ -208,6 +209,102 @@ def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: lis
     return result
 
 
+def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
+                               design_mass_kg: float) -> dict:
+    """Recompute and report the job's configured inventory without claiming measurements."""
+    inventory = job.mass_breakdown
+    result = {
+        "enabled": bool(inventory.enabled),
+        "source_is_provisional": bool(inventory.source_is_provisional),
+        "components": [
+            {
+                "name": component.name,
+                "mass_kg": float(component.mass_kg),
+                "x_m": float(component.x_m),
+                "y_m": float(component.y_m),
+                "z_m": float(component.z_m),
+                "provisional": bool(getattr(component, "provisional", True)),
+            }
+            for component in inventory.components()
+        ] if inventory.enabled else [],
+    }
+    if not inventory.enabled:
+        result["status"] = "not_enabled"
+        return result
+
+    winglet_mass = 0.0
+    winglet_x = winglet_y = winglet_z = 0.0
+    if job.winglets.enabled:
+        winglet_mass, winglet_x, winglet_y, winglet_z = job.winglets.mass_properties(
+            float(plan["c"][-1]), float(plan["x_le"][-1])
+        )
+        result["components"].append({
+            "name": "Winglets (estimation provisoire)",
+            "mass_kg": winglet_mass,
+            "x_m": winglet_x,
+            "y_m": winglet_y,
+            "z_m": winglet_z,
+            "provisional": True,
+        })
+
+    inventory_mass = inventory.fixed_mass_kg()
+    fixed_mass = inventory_mass + winglet_mass
+    structure_override = (
+        inventory.manual_wing_structure_mass_kg
+        if inventory.structure_mode == "manual" else None
+    )
+    structure_cg = (
+        (
+            inventory.manual_wing_structure_cg_x_m,
+            inventory.manual_wing_structure_cg_y_m,
+            inventory.manual_wing_structure_cg_z_m,
+        )
+        if inventory.structure_mode == "manual" else None
+    )
+    estimated_mass, structure = converge_mass(
+        plan,
+        job.mission,
+        fixed_mass_kg=fixed_mass,
+        structure_mass_override_kg=structure_override,
+        structure_cg_m=structure_cg,
+    )
+    fixed_cg = inventory.fixed_cg()
+    fixed_cg = tuple(
+        (inventory_mass * coordinate + winglet_mass * winglet_coordinate) / fixed_mass
+        for coordinate, winglet_coordinate in zip(fixed_cg, (winglet_x, winglet_y, winglet_z))
+    )
+    mass_cg = tuple(
+        (fixed_mass * fixed_coordinate + structure["total"] * structure[f"cg_{axis}_m"])
+        / estimated_mass
+        for axis, fixed_coordinate in zip(("x", "y", "z"), fixed_cg)
+    )
+    cg_error_mac = abs(float(mass_cg[0]) - float(cg_trim_x_m)) / float(plan["mac"])
+    battery = inventory.battery
+    result.update(
+        status="provisional_estimate" if inventory.source_is_provisional else "estimated",
+        structure_mode=inventory.structure_mode,
+        battery_dimensions_m=[
+            float(battery.dim_x_m), float(battery.dim_y_m), float(battery.dim_z_m)
+        ],
+        battery_x_bounds_m=[float(battery.x_min_m), float(battery.x_max_m)],
+        battery_x_m=float(battery.x_m),
+        structure_mass_kg=float(structure["total"]),
+        winglet_mass_kg=float(winglet_mass),
+        estimated_total_mass_kg=float(estimated_mass),
+        optimization_mass_kg=float(design_mass_kg),
+        mass_difference_kg=float(estimated_mass - design_mass_kg),
+        physical_cg_x_m=float(mass_cg[0]),
+        physical_cg_y_m=float(mass_cg[1]),
+        physical_cg_z_m=float(mass_cg[2]),
+        trim_cg_x_m=float(cg_trim_x_m),
+        cg_error_mac=float(cg_error_mac),
+        battery_position_feasible=bool(
+            battery.x_min_m <= battery.x_m <= battery.x_max_m
+        ),
+    )
+    return result
+
+
 def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
                     mass_breakdown: dict | None = None, alpha_range_deg: tuple[float, float] = (-8, 18),
                     alpha_step_deg: float = 0.5) -> dict:
@@ -244,6 +341,9 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     x_cg_required = x_ref - cruise_ref["Cm"] / cl_required * float(plan["mac"])
     cma_about_required_cg = cma + cla * (x_cg_required - x_ref) / float(plan["mac"])
     static_margin = (x_np - x_cg_required) / float(plan["mac"])
+    mass_inventory = _configured_mass_inventory(
+        job, plan, float(x_cg_required), float(mass_kg)
+    )
     cnb = directional_stability(airplane, job, speed, alpha_trim)
     beta_values = np.arange(-5.0, 5.01, 1.0)
     beta_curve = [
@@ -307,6 +407,7 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
         "cg_mass_balance": _mass_balance(
             float(mass_kg), float(x_cg_required), stable_range, mass_breakdown
         ),
+        "mass_inventory": mass_inventory,
         "polar_summary": {
             "max_cl_cd": float(ld[max_ld_idx]),
             "alpha_at_max_cl_cd_deg": float(alphas[max_ld_idx]),
@@ -484,6 +585,8 @@ def _markdown_report(report: dict) -> str:
     summary = report["polar_summary"]
     cg = report["cg_mass_balance"]
     sensitivity = report["sensitivity"]
+    winglets = report.get("winglets", {})
+    mass_inventory = report.get("mass_inventory", {"enabled": False})
     cn_beta = stability["cn_beta_per_rad"]
     is_fragile = bool(
         stability["cn_beta_warning"]
@@ -529,8 +632,15 @@ def _markdown_report(report: dict) -> str:
         f"marge statique : {100 * stability['static_margin_mac']:.2f} % CMA.",
         f"- Cn_beta : **{cn_beta:.7f}/rad** "
         f"({'alerte : inférieur à 0,001/rad' if stability['cn_beta_warning'] else 'au-dessus du seuil 0,001/rad'}).",
-        "- Le VLM d'une aile seule ne comprend ni dérive ni fuselage : cette faible valeur "
-        "positive confirme une stabilité directionnelle marginale dans le modèle analysé.",
+        (
+            f"- Deux winglets AeroSandbox sont inclus (hauteur {winglets['height_m']:.3f} m, "
+            f"cant {winglets['cant_angle_deg']:.1f}°, taper {winglets['taper_ratio']:.2f}); "
+            f"leur masse estimée est {winglets['estimated_mass_kg']:.3f} kg "
+            "[HYPOTHÈSE PROVISOIRE]. Le modèle ne comprend toujours ni fuselage ni empennage séparé."
+            if winglets.get("enabled") else
+            "- Le VLM d'une aile seule ne comprend ni dérive ni fuselage; la stabilité de lacet "
+            "reste à valider avec des surfaces et composants réellement représentés."
+        ),
         f"- Finesse maximale de la polaire : {summary['max_cl_cd']:.2f} à "
         f"α={summary['alpha_at_max_cl_cd_deg']:.2f}°. Le Cx total additionne le CD du VLM "
         f"et une estimation séparée de traînée parasite (CD0={cruise['cd0_model']:.5f}); "
@@ -545,6 +655,36 @@ def _markdown_report(report: dict) -> str:
         "- Pour vérifier le montage réel, fournir `--mass-breakdown` avec les masses et "
         "positions longitudinales des composants; le composant mobile (par exemple la batterie) "
         "peut préciser `x_bounds_m`.",
+        "",
+        "## Inventaire massique configuré",
+        "",
+        (
+            f"- Statut : **{mass_inventory['status']}**; masse des composants listés "
+            f"{sum(row['mass_kg'] for row in mass_inventory['components']):.3f} kg, "
+            f"structure calculée {mass_inventory['structure_mass_kg']:.3f} kg, "
+            f"masse totale estimée {mass_inventory['estimated_total_mass_kg']:.3f} kg "
+            f"(masse d'optimisation {mass_inventory['optimization_mass_kg']:.3f} kg)."
+            if mass_inventory.get("enabled") else
+            "- Aucun inventaire configuré dans le job."
+        ),
+        (
+            f"- CG physique estimé : x={mass_inventory['physical_cg_x_m']:.5f} m; "
+            f"CG trim indépendant : x={mass_inventory['trim_cg_x_m']:.5f} m; "
+            f"écart={mass_inventory['cg_error_mac']:.1%} CMA. "
+            f"Position batterie dans l'intervalle déclaré : "
+            f"{'oui' if mass_inventory['battery_position_feasible'] else 'non'}."
+            if mass_inventory.get("enabled") else ""
+        ),
+        "| Composant | Masse (kg) | X (m) | Y (m) | Z (m) | Provenance provisoire |",
+        "|---|---:|---:|---:|---:|---|",
+        *[
+            f"| {component['name']} | {component['mass_kg']:.3f} | "
+            f"{component['x_m']:.3f} | {component['y_m']:.3f} | "
+            f"{component['z_m']:.3f} | {'oui' if component['provisional'] else 'non'} |"
+            for component in mass_inventory.get("components", [])
+        ],
+        "- Les estimations de structure et de winglets ne constituent pas une validation "
+        "physique; le statut « provisoire » interdit de conclure à l'accessibilité réelle du CG.",
         "",
         "## Sensibilité",
         "",

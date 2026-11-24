@@ -34,7 +34,7 @@ METRIC_KEYS = [
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
     "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-    "winglet_mass_kg",
+    "winglet_mass_kg", "battery_position_feasible",
 ]
 
 
@@ -273,6 +273,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         eta_cl_ratio_max = float(stall["y"][cl_ratio_index] / (plan["span"] / 2.0))
 
         physical_cg_x = physical_cg_y = physical_cg_z = cg_error_mac = float("nan")
+        battery_position_feasible = float("nan")
         if mass_inventory_enabled:
             fixed_cg_x, fixed_cg_y, fixed_cg_z = mass_breakdown.fixed_cg()
             fixed_cg_x = (
@@ -296,6 +297,10 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 fixed_moment * fixed_cg_z + structure_mass * float(st["cg_z_m"])
             ) / mass
             cg_error_mac = abs(physical_cg_x - float(a["x_cg"])) / float(plan["mac"])
+            battery = mass_breakdown.battery
+            battery_position_feasible = bool(
+                battery.x_min_m <= battery.x_m <= battery.x_max_m
+            )
 
         CD0_cruise = float(profile_cd0(plan, mission, V)[0])
         CDi_cruise = a["CDi"]
@@ -358,6 +363,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             physical_cg_z_m=physical_cg_z,
             cg_error_mac=cg_error_mac,
             winglet_mass_kg=winglet_mass,
+            battery_position_feasible=battery_position_feasible,
         )
         if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
@@ -365,6 +371,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         if not mass_inventory_enabled:
             optional_metrics.update({
                 "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+                "battery_position_feasible",
             })
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
         m["mass_inventory_enabled"] = mass_inventory_enabled
@@ -373,6 +380,10 @@ def evaluate_design(x, job: JobConfig) -> dict:
             m["warnings"].append(
                 f"CG physique écarté du CG de trim de {cg_error_mac:.1%} CMA "
                 f"(tolérance {job.constraints.cg_tolerance_mac:.1%})."
+            )
+        if mass_inventory_enabled and not battery_position_feasible:
+            m["warnings"].append(
+                "La position longitudinale de la batterie est hors de sa plage d'installation déclarée."
             )
     except Exception as e:  # noqa: BLE001 - un design invalide ne doit jamais interrompre l'optimisation
         m["error"] = f"{type(e).__name__}: {e}"

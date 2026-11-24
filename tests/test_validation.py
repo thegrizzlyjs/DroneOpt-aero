@@ -7,6 +7,7 @@ import pytest
 pytest.importorskip("aerosandbox")
 
 from droneopt.config import JobConfig, default_vector
+from droneopt.evaluate import evaluate_design
 from droneopt.validation import (
     build_native_airplane,
     directional_stability,
@@ -40,6 +41,28 @@ def test_independent_native_validation_includes_real_winglet_surfaces():
     result = directional_stability(airplane, job, speed=16.0, alpha=5.0)
     assert result["cnb_per_rad"] >= job.winglets.cnb_min
     assert not result["warning"]
+    report = validate_design(default_vector("smooth"), job, mass_kg=1.8, alpha_step_deg=2.0)
+    assert report["winglets"]["enabled"]
+    assert report["winglets"]["height_m"] == job.winglets.height_m
+    assert report["stability"]["cn_beta_per_rad"] >= job.winglets.cnb_min
+
+
+def test_validation_reports_provisional_mass_inventory_and_physical_cg():
+    """Independent report contains the configured components without claiming real feasibility."""
+    job = JobConfig(param_mode="smooth")
+    job.winglets.enabled = True
+    job.mass_breakdown.enabled = True
+    x = default_vector("smooth")
+    evaluated = evaluate_design(x, job)
+    assert evaluated["valid"], evaluated["error"]
+
+    report = validate_design(x, job, mass_kg=float(evaluated["mass_kg"]), alpha_step_deg=2.0)
+    inventory = report["mass_inventory"]
+    assert inventory["status"] == "provisional_estimate"
+    assert inventory["battery_position_feasible"]
+    assert np.isfinite(inventory["physical_cg_x_m"])
+    assert np.isclose(inventory["estimated_total_mass_kg"], evaluated["mass_kg"])
+    assert any("Winglets" in component["name"] for component in inventory["components"])
 
 
 def test_independent_validation_returns_real_vlm_polar_and_derivatives():
@@ -61,6 +84,7 @@ def test_independent_validation_returns_real_vlm_polar_and_derivatives():
         ),
     })
     assert "Cn_beta" in markdown and "Indéterminé" in markdown
+    assert "Inventaire massique configuré" in markdown
 
 
 def test_sensitivity_reports_requested_performance_changes():
