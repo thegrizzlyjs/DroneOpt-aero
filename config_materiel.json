@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "source_is_provisional": false,
+  "cg_tolerance_mac": 0.01,
+  "baie_batterie": {
+    "x_min_m": 0.02,
+    "x_max_m": 0.28,
+    "width_m": 0.055,
+    "height_m": 0.035
+  },
+  "batterie": {
+    "name": "Batterie LiPo 4S",
+    "mass_kg": 0.68,
+    "x_m": 0.15,
+    "y_m": 0.0,
+    "z_m": 0.0,
+    "dim_x_m": 0.105,
+    "dim_y_m": 0.042,
+    "dim_z_m": 0.026
+  },
+  "moteur": {
+    "name": "Moteur / hélice",
+    "mass_kg": 0.18,
+    "x_m": 0.22,
+    "y_m": 0.0,
+    "z_m": 0.0
+  },
+  "esc": {
+    "name": "ESC",
+    "mass_kg": 0.05,
+    "x_m": 0.15,
+    "y_m": 0.0,
+    "z_m": 0.0
+  },
+  "recepteur": {
+    "name": "Récepteur RC",
+    "mass_kg": 0.02,
+    "x_m": 0.12,
+    "y_m": 0.0,
+    "z_m": 0.0
+  },
+  "servos": [
+    {
+      "name": "Servo gauche",
+      "mass_kg": 0.04,
+      "x_m": 0.14,
+      "y_m": -0.22,
+      "z_m": 0.0
+    },
+    {
+      "name": "Servo droit",
+      "mass_kg": 0.04,
+      "x_m": 0.14,
+      "y_m": 0.22,
+      "z_m": 0.0
+    }
+  ],
+  "autres": {
+    "name": "Câblage, tube Pitot et charge utile",
+    "mass_kg": 0.34,
+    "x_m": 0.13,
+    "y_m": 0.0,
+    "z_m": 0.0
+  },
+  "structure": {
+    "mode": "estimated",
+    "manual_wing_structure_mass_kg": 0.0,
+    "manual_wing_structure_cg_x_m": 0.0,
+    "manual_wing_structure_cg_y_m": 0.0,
+    "manual_wing_structure_cg_z_m": 0.0
+  }
+}

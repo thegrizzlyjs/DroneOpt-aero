@@ -34,7 +34,7 @@ METRIC_KEYS = [
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
     "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-    "winglet_mass_kg", "battery_position_feasible",
+    "winglet_mass_kg", "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
 ]
 
 
@@ -166,11 +166,14 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     ) / c.cl_ratio_cruise_max
     if c.check_ar:
         g[12] = (c.ar_min - m["aspect_ratio"]) / c.ar_min
-    if c.check_physical_cg and job.mass_breakdown.enabled:
+    if job.mass_breakdown.enabled:
         if np.isfinite(m["cg_error_mac"]):
-            g[13] = (
+            val = (
                 m["cg_error_mac"] - c.cg_tolerance_mac
             ) / max(c.cg_tolerance_mac, 1e-3)
+            if m.get("battery_position_feasible") is False:
+                val = max(val, 1.0)
+            g[13] = val
         else:
             g[13] = PENALTY
     return np.nan_to_num(g, nan=PENALTY)
@@ -273,34 +276,30 @@ def evaluate_design(x, job: JobConfig) -> dict:
         eta_cl_ratio_max = float(stall["y"][cl_ratio_index] / (plan["span"] / 2.0))
 
         physical_cg_x = physical_cg_y = physical_cg_z = cg_error_mac = float("nan")
+        battery_x_required = battery_x_opt = float("nan")
         battery_position_feasible = float("nan")
+        cg_res = None
         if mass_inventory_enabled:
-            fixed_cg_x, fixed_cg_y, fixed_cg_z = mass_breakdown.fixed_cg()
-            fixed_cg_x = (
-                inventory_mass * fixed_cg_x + winglet_mass * winglet_x
-            ) / fixed_mass
-            fixed_cg_y = (
-                inventory_mass * fixed_cg_y + winglet_mass * winglet_y
-            ) / fixed_mass
-            fixed_cg_z = (
-                inventory_mass * fixed_cg_z + winglet_mass * winglet_z
-            ) / fixed_mass
-            fixed_moment = fixed_mass
-            structure_mass = float(st["total"])
-            physical_cg_x = (
-                fixed_moment * fixed_cg_x + structure_mass * float(st["cg_x_m"])
-            ) / mass
-            physical_cg_y = (
-                fixed_moment * fixed_cg_y + structure_mass * float(st["cg_y_m"])
-            ) / mass
-            physical_cg_z = (
-                fixed_moment * fixed_cg_z + structure_mass * float(st["cg_z_m"])
-            ) / mass
-            cg_error_mac = abs(physical_cg_x - float(a["x_cg"])) / float(plan["mac"])
-            battery = mass_breakdown.battery
-            battery_position_feasible = bool(
-                battery.x_min_m <= battery.x_m <= battery.x_max_m
+            cg_res = mass_breakdown.solve_cg_alignment(
+                trim_cg_x_m=float(a["x_cg"]),
+                mac_m=float(plan["mac"]),
+                structure_mass_kg=float(st["total"]),
+                structure_cg_m=(
+                    float(st["cg_x_m"]),
+                    float(st["cg_y_m"]),
+                    float(st["cg_z_m"]),
+                ),
+                winglet_mass_kg=winglet_mass,
+                winglet_cg_m=(winglet_x, winglet_y, winglet_z),
+                cg_tolerance_mac=job.constraints.cg_tolerance_mac,
             )
+            physical_cg_x = cg_res.physical_cg_x_m
+            physical_cg_y = cg_res.physical_cg_y_m
+            physical_cg_z = cg_res.physical_cg_z_m
+            cg_error_mac = cg_res.cg_error_mac
+            battery_x_required = cg_res.battery_x_required_m
+            battery_x_opt = cg_res.battery_x_opt_m
+            battery_position_feasible = bool(cg_res.battery_fits_bay and cg_res.cg_aligned)
 
         CD0_cruise = float(profile_cd0(plan, mission, V)[0])
         CDi_cruise = a["CDi"]
@@ -364,6 +363,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
             cg_error_mac=cg_error_mac,
             winglet_mass_kg=winglet_mass,
             battery_position_feasible=battery_position_feasible,
+            battery_x_required_m=battery_x_required,
+            battery_x_opt_m=battery_x_opt,
         )
         if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
@@ -371,19 +372,31 @@ def evaluate_design(x, job: JobConfig) -> dict:
         if not mass_inventory_enabled:
             optional_metrics.update({
                 "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-                "battery_position_feasible",
+                "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+            })
+        elif cg_res is not None and not cg_res.battery_fits_bay:
+            optional_metrics.update({
+                "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+                "battery_x_opt_m",
             })
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
         m["mass_inventory_enabled"] = mass_inventory_enabled
         m["mass_data_provisional"] = mass_breakdown.source_is_provisional
-        if mass_inventory_enabled and cg_error_mac > job.constraints.cg_tolerance_mac:
+        if cg_res is not None and not cg_res.battery_fits_bay:
+            m["warnings"].append(
+                "La batterie dépasse les dimensions physiques de sa baie."
+            )
+        elif cg_res is not None and not cg_res.cg_aligned:
             m["warnings"].append(
                 f"CG physique écarté du CG de trim de {cg_error_mac:.1%} CMA "
-                f"(tolérance {job.constraints.cg_tolerance_mac:.1%})."
+                f"(tolérance {job.constraints.cg_tolerance_mac:.1%}) même en butée de baie "
+                f"[{cg_res.battery_x_travel_min_m:.3f}, {cg_res.battery_x_travel_max_m:.3f}] m "
+                f"(position requise {cg_res.battery_x_required_m:.3f} m)."
             )
-        if mass_inventory_enabled and not battery_position_feasible:
+        elif cg_res is not None and not cg_res.battery_within_travel:
             m["warnings"].append(
-                "La position longitudinale de la batterie est hors de sa plage d'installation déclarée."
+                f"Batterie en butée de baie ({cg_res.battery_x_opt_m:.3f} m, requis {cg_res.battery_x_required_m:.3f} m) "
+                f"mais écart CG de {cg_error_mac:.1%} CMA dans la tolérance ({job.constraints.cg_tolerance_mac:.1%})."
             )
     except Exception as e:  # noqa: BLE001 - un design invalide ne doit jamais interrompre l'optimisation
         m["error"] = f"{type(e).__name__}: {e}"

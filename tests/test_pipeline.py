@@ -118,34 +118,36 @@ def test_recommended_new_metrics_are_available_for_ui():
 
 
 def test_mass_breakdown_centroid_constraint_and_legacy_default():
-    """Provisional component masses expose physical CG error only when explicitly enabled."""
+    """Provisional component masses slide the battery within bounds and reject unreachable CGs."""
     job = JobConfig(param_mode="smooth")
     assert not job.mass_breakdown.enabled
     assert not job.constraints.check_physical_cg
     assert np.isclose(job.mass_breakdown.fixed_mass_kg(), job.mission.fixed_mass_kg)
 
     job.mass_breakdown.enabled = True
-    job.constraints.check_physical_cg = True
-    job.constraints.cg_tolerance_mac = 0.015
+    job.constraints.cg_tolerance_mac = 0.01
     x = default_vector("smooth")
-    front_battery = evaluate_design(x, job)
-    assert front_battery["valid"], front_battery["error"]
-    assert front_battery["mass_inventory_enabled"]
-    assert front_battery["mass_data_provisional"]
-    assert front_battery["cg_error_mac"] > job.constraints.cg_tolerance_mac
-    assert front_battery["g"][13] > 0
-    assert any("CG physique écarté" in warning for warning in front_battery["warnings"])
 
-    job.mass_breakdown.battery.x_m = job.mass_breakdown.battery.x_max_m
-    rear_battery = evaluate_design(x, job)
-    assert rear_battery["valid"], rear_battery["error"]
-    assert rear_battery["g"][13] < front_battery["g"][13]
+    # Plage trop avancée : même en butée arrière (0.20 m), le CG de trim (~0.204 m) est inatteignable
+    job.mass_breakdown.battery.x_min_m = 0.05
+    job.mass_breakdown.battery.x_max_m = 0.20
+    short_bay = evaluate_design(x, job)
+    assert short_bay["valid"], short_bay["error"]
+    assert short_bay["mass_inventory_enabled"]
+    assert short_bay["mass_data_provisional"]
+    assert short_bay["cg_error_mac"] > job.constraints.cg_tolerance_mac
+    assert short_bay["g"][13] > 0
+    assert not short_bay["battery_position_feasible"]
+    assert any("CG physique écarté" in warning for warning in short_bay["warnings"])
 
-    job.mass_breakdown.battery.x_m = job.mass_breakdown.battery.x_max_m + 0.01
-    out_of_range_battery = evaluate_design(x, job)
-    assert out_of_range_battery["valid"], out_of_range_battery["error"]
-    assert not out_of_range_battery["battery_position_feasible"]
-    assert any("hors de sa plage" in warning for warning in out_of_range_battery["warnings"])
+    # Plage suffisamment large : la batterie coulisse pour aligner exactement le CG physique sur le trim
+    job.mass_breakdown.battery.x_max_m = 0.45
+    aligned = evaluate_design(x, job)
+    assert aligned["valid"], aligned["error"]
+    assert aligned["cg_error_mac"] <= job.constraints.cg_tolerance_mac
+    assert aligned["g"][13] <= 0.0
+    assert aligned["battery_position_feasible"]
+    assert job.mass_breakdown.battery.x_min_m <= aligned["battery_x_opt_m"] <= job.mass_breakdown.battery.x_max_m
 
 
 def test_real_vlm_winglets_improve_directional_stability_and_add_mass():

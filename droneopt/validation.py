@@ -270,39 +270,54 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
         structure_mass_override_kg=structure_override,
         structure_cg_m=structure_cg,
     )
-    fixed_cg = inventory.fixed_cg()
-    fixed_cg = tuple(
-        (inventory_mass * coordinate + winglet_mass * winglet_coordinate) / fixed_mass
-        for coordinate, winglet_coordinate in zip(fixed_cg, (winglet_x, winglet_y, winglet_z))
+    cg_res = inventory.solve_cg_alignment(
+        trim_cg_x_m=float(cg_trim_x_m),
+        mac_m=float(plan["mac"]),
+        structure_mass_kg=float(structure["total"]),
+        structure_cg_m=(
+            float(structure["cg_x_m"]),
+            float(structure["cg_y_m"]),
+            float(structure["cg_z_m"]),
+        ),
+        winglet_mass_kg=float(winglet_mass),
+        winglet_cg_m=(float(winglet_x), float(winglet_y), float(winglet_z)),
+        cg_tolerance_mac=float(job.constraints.cg_tolerance_mac),
     )
-    mass_cg = tuple(
-        (fixed_mass * fixed_coordinate + structure["total"] * structure[f"cg_{axis}_m"])
-        / estimated_mass
-        for axis, fixed_coordinate in zip(("x", "y", "z"), fixed_cg)
-    )
-    cg_error_mac = abs(float(mass_cg[0]) - float(cg_trim_x_m)) / float(plan["mac"])
     battery = inventory.battery
     result.update(
-        status="provisional_estimate" if inventory.source_is_provisional else "estimated",
+        status="provisional_estimate" if inventory.source_is_provisional else "measured_hardware",
         structure_mode=inventory.structure_mode,
         battery_dimensions_m=[
             float(battery.dim_x_m), float(battery.dim_y_m), float(battery.dim_z_m)
         ],
         battery_x_bounds_m=[float(battery.x_min_m), float(battery.x_max_m)],
+        battery_x_travel_m=[
+            float(cg_res.battery_x_travel_min_m), float(cg_res.battery_x_travel_max_m)
+        ],
         battery_x_m=float(battery.x_m),
+        battery_x_required_m=float(cg_res.battery_x_required_m),
+        battery_x_opt_m=float(cg_res.battery_x_opt_m),
+        battery_bay_m=(
+            {
+                "x_min_m": float(inventory.battery_bay.x_min_m),
+                "x_max_m": float(inventory.battery_bay.x_max_m),
+                "width_m": float(inventory.battery_bay.width_m),
+                "height_m": float(inventory.battery_bay.height_m),
+            }
+            if inventory.battery_bay is not None
+            else None
+        ),
         structure_mass_kg=float(structure["total"]),
         winglet_mass_kg=float(winglet_mass),
         estimated_total_mass_kg=float(estimated_mass),
         optimization_mass_kg=float(design_mass_kg),
         mass_difference_kg=float(estimated_mass - design_mass_kg),
-        physical_cg_x_m=float(mass_cg[0]),
-        physical_cg_y_m=float(mass_cg[1]),
-        physical_cg_z_m=float(mass_cg[2]),
+        physical_cg_x_m=float(cg_res.physical_cg_x_m),
+        physical_cg_y_m=float(cg_res.physical_cg_y_m),
+        physical_cg_z_m=float(cg_res.physical_cg_z_m),
         trim_cg_x_m=float(cg_trim_x_m),
-        cg_error_mac=float(cg_error_mac),
-        battery_position_feasible=bool(
-            battery.x_min_m <= battery.x_m <= battery.x_max_m
-        ),
+        cg_error_mac=float(cg_res.cg_error_mac),
+        battery_position_feasible=bool(cg_res.battery_fits_bay and cg_res.cg_aligned),
     )
     return result
 

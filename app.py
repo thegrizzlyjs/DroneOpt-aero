@@ -20,21 +20,28 @@ from droneopt.plots import (
 )
 from droneopt.selection import PRESETS
 from droneopt.service import (
+    DEFAULT_HARDWARE_CONFIG_NAME,
     apply_bounds_rows,
     apply_mass_inventory_rows,
     bounds_table_rows,
+    ensure_battery_bay,
     evaluate_start_design,
+    export_hardware_config_json,
+    import_hardware_config_bytes,
     import_job_config_bytes,
     launch_optimization_run,
     list_completed_runs,
     list_run_dirs,
+    load_hardware_config_file,
     load_run_analysis,
     parse_progress_metrics,
     prepare_export_bundle,
     read_progress,
     read_run_log_tail,
     request_stop_run,
+    save_hardware_config_file,
     select_compromise,
+    validate_battery_envelope,
 )
 
 ROOT = Path(__file__).parent
@@ -97,6 +104,28 @@ def number(label, obj, attr, **kw):
         **kw,
     )
     setattr(obj, attr, kind(new))
+
+
+def _reset_hardware_widget_state() -> None:
+    """Clear cached Streamlit widget keys so reloaded hardware values appear immediately."""
+    for key in (
+        "MassBreakdown.enabled",
+        "mass_breakdown_editor",
+        "battery.dim_x_m",
+        "battery.dim_y_m",
+        "battery.dim_z_m",
+        "battery.x_min_m",
+        "battery.x_max_m",
+        "bay.x_min_m",
+        "bay.x_max_m",
+        "bay.width_m",
+        "bay.height_m",
+        "mass_breakdown.structure_mode",
+        "MassBreakdown.manual_wing_structure_mass_kg",
+        "MassBreakdown.manual_wing_structure_cg_x_m",
+        "Constraints.cg_tolerance_mac.inventory",
+    ):
+        st.session_state.pop(key, None)
 
 
 @st.cache_data(show_spinner=False)
@@ -219,17 +248,64 @@ with tab_proj:
                    help="Active la contrainte d'allongement ajouté à la suite des contraintes existantes.")
 
         with st.expander("Bilan de masse & centrage", expanded=False):
+            env_err: str | None = None
+            hw_path = ROOT / DEFAULT_HARDWARE_CONFIG_NAME
+            hw_c1, hw_c2 = st.columns(2)
+            with hw_c1:
+                if hw_path.exists() and st.button(
+                    f"Charger {DEFAULT_HARDWARE_CONFIG_NAME}",
+                    icon=":material/inventory_2:",
+                    type="secondary",
+                    width="stretch",
+                    key="load_default_hardware_btn",
+                ):
+                    try:
+                        load_hardware_config_file(job, hw_path)
+                        st.session_state.pop("start_eval", None)
+                        _reset_hardware_widget_state()
+                        st.success(f"Configuration matériel chargée depuis {DEFAULT_HARDWARE_CONFIG_NAME}.")
+                        st.rerun()
+                    except (OSError, TypeError, ValueError) as exc:
+                        st.error(f"Fichier matériel invalide : {exc}")
+            with hw_c2:
+                hw_file = st.file_uploader(
+                    "Importer un fichier matériel JSON",
+                    type=["json"],
+                    key="import_hardware_file",
+                    help="Charge des masses mesurées et les cotes de baie batterie (ex: config_materiel.json).",
+                )
+                if hw_file is not None and st.button(
+                    "Appliquer le fichier matériel",
+                    icon=":material/upload:",
+                    type="secondary",
+                    width="stretch",
+                    key="apply_imported_hardware_btn",
+                ):
+                    try:
+                        import_hardware_config_bytes(job, hw_file.getvalue(), hw_file.name)
+                        st.session_state.pop("start_eval", None)
+                        _reset_hardware_widget_state()
+                        st.success(f"Matériel importé depuis {hw_file.name}.")
+                        st.rerun()
+                    except (UnicodeDecodeError, TypeError, ValueError) as exc:
+                        st.error(f"Fichier matériel invalide : {exc}")
+
             number(
                 "Activer l'inventaire massique [HYPOTHÈSE PROVISOIRE]",
                 job.mass_breakdown,
                 "enabled",
-                help="Les masses et positions initiales sont illustratives, pas des mesures matérielles.",
+                help="Active la contrainte dure de centrage par déplacement de la batterie dans sa baie.",
             )
             if job.mass_breakdown.enabled:
-                st.warning(
-                    "[HYPOTHÈSE PROVISOIRE] Renseignez des masses et positions mesurées avant "
-                    "toute conclusion de faisabilité du centrage."
-                )
+                if job.mass_breakdown.source_is_provisional:
+                    st.warning(
+                        "[HYPOTHÈSE PROVISOIRE] Renseignez des masses et positions mesurées dans "
+                        f"{DEFAULT_HARDWARE_CONFIG_NAME} avant toute conclusion de faisabilité du centrage."
+                    )
+                else:
+                    src = job.mass_breakdown.hardware_config_path or DEFAULT_HARDWARE_CONFIG_NAME
+                    st.success(f"Inventaire matériel mesuré actif ({src}).")
+
                 inventory = st.data_editor(
                     pd.DataFrame(job.mass_breakdown.to_rows()),
                     hide_index=True,
@@ -248,7 +324,7 @@ with tab_proj:
                     st.error(inv_err)
 
                 battery = job.mass_breakdown.battery
-                st.caption("Dimensions et plage longitudinale de la batterie")
+                st.caption("Dimensions de la batterie et cotes de la baie d'installation")
                 b1, b2 = st.columns(2)
                 with b1:
                     number("Longueur batterie (m)", battery, "dim_x_m", min_value=0.001,
@@ -257,11 +333,24 @@ with tab_proj:
                            step=0.005, key="battery.dim_y_m")
                     number("Épaisseur batterie (m)", battery, "dim_z_m", min_value=0.001,
                            step=0.005, key="battery.dim_z_m")
-                with b2:
-                    number("X minimum installable (m)", battery, "x_min_m", min_value=0.0,
+                    number("X minimum centre batterie (m)", battery, "x_min_m", min_value=0.0,
                            step=0.005, key="battery.x_min_m")
-                    number("X maximum installable (m)", battery, "x_max_m", min_value=0.0,
+                    number("X maximum centre batterie (m)", battery, "x_max_m", min_value=0.0,
                            step=0.005, key="battery.x_max_m")
+                with b2:
+                    bay = ensure_battery_bay(job)
+                    number("Baie : X avant (m)", bay, "x_min_m", min_value=0.0,
+                           step=0.005, key="bay.x_min_m")
+                    number("Baie : X arrière (m)", bay, "x_max_m", min_value=0.01,
+                           step=0.005, key="bay.x_max_m")
+                    number("Baie : largeur (m)", bay, "width_m", min_value=0.005,
+                           step=0.005, key="bay.width_m")
+                    number("Baie : hauteur (m)", bay, "height_m", min_value=0.005,
+                           step=0.005, key="bay.height_m")
+
+                env_err = validate_battery_envelope(job)
+                if env_err:
+                    st.error(env_err)
 
                 structure_mode = st.selectbox(
                     "Modèle de masse de la structure d'aile",
@@ -276,14 +365,9 @@ with tab_proj:
                            "manual_wing_structure_mass_kg", min_value=0.001, step=0.01)
                     number("X du CG structurel (m)", job.mass_breakdown,
                            "manual_wing_structure_cg_x_m", step=0.005)
+                st.caption("Contrainte dure de centrage active : l'optimiseur déplace la batterie dans sa baie et rejette tout design hors tolérance.")
                 number(
-                    "Contraindre l'écart entre CG physique et CG de trim",
-                    job.constraints,
-                    "check_physical_cg",
-                    key="Constraints.check_physical_cg.inventory",
-                )
-                number(
-                    "Tolérance d'écart (fraction CMA)",
+                    "Tolérance d'écart au trim (fraction CMA)",
                     job.constraints,
                     "cg_tolerance_mac",
                     min_value=0.001,
@@ -292,6 +376,30 @@ with tab_proj:
                     format="%.3f",
                     key="Constraints.cg_tolerance_mac.inventory",
                 )
+
+                sv1, sv2 = st.columns(2)
+                with sv1:
+                    if st.button(
+                        f"Enregistrer dans {DEFAULT_HARDWARE_CONFIG_NAME}",
+                        icon=":material/save:",
+                        type="secondary",
+                        width="stretch",
+                        key="save_default_hardware_btn",
+                    ):
+                        try:
+                            job.mass_breakdown.source_is_provisional = False
+                            save_hardware_config_file(job, hw_path)
+                            st.success(f"Enregistré dans {DEFAULT_HARDWARE_CONFIG_NAME}.")
+                        except (OSError, ValueError) as exc:
+                            st.error(f"Impossible d'enregistrer : {exc}")
+                with sv2:
+                    st.download_button(
+                        f"Exporter {DEFAULT_HARDWARE_CONFIG_NAME}",
+                        export_hardware_config_json(job),
+                        file_name=DEFAULT_HARDWARE_CONFIG_NAME,
+                        mime="application/json",
+                        width="stretch",
+                    )
 
         with st.expander("Winglets et stabilité en lacet", expanded=False):
             number(
@@ -423,7 +531,7 @@ with tab_opt:
     is_running = bool(ap and ap.get("status") == "running")
 
     b1, b2 = st.columns([1, 1])
-    if b1.button("Lancer l'optimisation", type="primary", disabled=is_running or bool(errors) or len(job.objectives) < 2):
+    if b1.button("Lancer l'optimisation", type="primary", disabled=is_running or bool(errors) or bool(env_err) or len(job.objectives) < 2):
         st.session_state.active_run = launch_optimization_run(job, effort, RUNS, ROOT)
         st.rerun()
     if b2.button("Arrêter proprement", disabled=not is_running):
@@ -581,18 +689,26 @@ with tab_comp:
                 if rjob.mass_breakdown.enabled:
                     with st.container(border=True):
                         st.subheader("Bilan de masse & centrage")
-                        st.warning(
-                            "[HYPOTHÈSE PROVISOIRE] Ce bilan ne valide pas la possibilité "
-                            "d'installer réellement les composants dans l'aile."
-                        )
-                        cg1, cg2, cg3 = st.columns(3)
+                        if rjob.mass_breakdown.source_is_provisional:
+                            st.warning(
+                                "[HYPOTHÈSE PROVISOIRE] Ce bilan utilise des masses provisoires."
+                            )
+                        cg1, cg2, cg3, cg4 = st.columns(4)
                         cg1.metric("CG requis par le trim", f"{recomputed['x_cg_m']:.3f} m")
-                        cg2.metric("CG physique estimé", f"{recomputed['physical_cg_x_m']:.3f} m")
+                        cg2.metric("CG physique atteint", f"{recomputed['physical_cg_x_m']:.3f} m")
                         cg3.metric("Écart au trim", f"{recomputed['cg_error_mac']:.1%} CMA")
+                        bat_opt = recomputed.get("battery_x_opt_m", float("nan"))
+                        cg4.metric(
+                            "Position batterie optimale",
+                            f"{bat_opt:.3f} m" if math.isfinite(bat_opt) else "Hors baie",
+                        )
                         if recomputed["battery_position_feasible"]:
-                            st.success("La position batterie respecte la plage longitudinale déclarée.")
+                            st.success(
+                                "La batterie s'aligne dans la baie sur le CG de trim "
+                                f"(±{rjob.constraints.cg_tolerance_mac:.1%} CMA)."
+                            )
                         else:
-                            st.warning("La batterie est hors de sa plage longitudinale déclarée.")
+                            st.error("Centrage impossible dans les limites physiques de la baie batterie.")
                         st.dataframe(
                             pd.DataFrame(compromise["mass_inventory_rows"]),
                             hide_index=True,

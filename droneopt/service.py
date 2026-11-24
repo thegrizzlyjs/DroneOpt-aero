@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from .config import (
+    BatteryBay,
     EFFORT_PRESETS,
     JobConfig,
     OBJECTIVES,
@@ -30,6 +31,8 @@ from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
 from .plots import METRIC_LABELS
 from .selection import apply_filters, pareto_front, rank_designs
+
+DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
 
 
 # --------------------------------------------------------------------------- #
@@ -63,7 +66,64 @@ def apply_mass_inventory_rows(job: JobConfig, rows: list[dict[str, Any]]) -> str
     """Validate and apply edited component-inventory rows; return error message or None."""
     try:
         job.mass_breakdown.update_from_rows(rows)
+        job.mission.fixed_mass_kg = job.mass_breakdown.fixed_mass_kg()
     except (KeyError, TypeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def load_hardware_config_file(job: JobConfig, path: Path) -> None:
+    """Load an external hardware JSON file into job."""
+    job.load_hardware_json(path)
+
+
+def import_hardware_config_bytes(
+    job: JobConfig,
+    raw_bytes: bytes,
+    source_name: str = DEFAULT_HARDWARE_CONFIG_NAME,
+) -> None:
+    """Decode UTF-8 JSON bytes and apply an external hardware configuration to job."""
+    data = json.loads(raw_bytes.decode("utf-8"))
+    job.apply_hardware_dict(data, source_path=source_name)
+
+
+def export_hardware_config_json(job: JobConfig) -> str:
+    """Serialize job's hardware inventory and battery bay to formatted JSON."""
+    return json.dumps(
+        job.mass_breakdown.to_hardware_dict(
+            cg_tolerance_mac=job.constraints.cg_tolerance_mac
+        ),
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+def save_hardware_config_file(job: JobConfig, path: Path) -> None:
+    """Validate and save job's hardware inventory and battery bay to a JSON file."""
+    job.mass_breakdown.validate()
+    job.mass_breakdown.to_hardware_json(
+        path, cg_tolerance_mac=job.constraints.cg_tolerance_mac
+    )
+
+
+def ensure_battery_bay(job: JobConfig) -> BatteryBay:
+    """Return the configured BatteryBay or initialize a default physical bay."""
+    if job.mass_breakdown.battery_bay is None:
+        bat = job.mass_breakdown.battery
+        job.mass_breakdown.battery_bay = BatteryBay(
+            x_min_m=max(0.0, float(bat.x_min_m) - 0.5 * float(bat.dim_x_m)),
+            x_max_m=float(bat.x_max_m) + 0.5 * float(bat.dim_x_m),
+            width_m=max(0.06, float(bat.dim_y_m) + 0.01),
+            height_m=max(0.035, float(bat.dim_z_m) + 0.005),
+        )
+    return job.mass_breakdown.battery_bay
+
+
+def validate_battery_envelope(job: JobConfig) -> str | None:
+    """Validate battery dimensions, travel bounds, and battery bay fit."""
+    try:
+        job.mass_breakdown.validate()
+    except ValueError as exc:
         return str(exc)
     return None
 
@@ -282,8 +342,12 @@ def select_compromise(
         ) * 100.0
 
     mass_inventory_rows: list[dict[str, Any]] = []
+    battery_travel_m: tuple[float, float] | None = None
     if rjob.mass_breakdown.enabled:
-        mass_inventory_rows = rjob.mass_breakdown.to_rows()
+        mass_inventory_rows = rjob.mass_breakdown.to_rows(
+            battery_x_override_m=recomputed.get("battery_x_opt_m")
+        )
+        battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
         if rjob.winglets.enabled:
             mass_inventory_rows.append(
                 {
@@ -333,6 +397,7 @@ def select_compromise(
         "recomputed": recomputed,
         "endurance_delta_pct": endurance_delta_pct,
         "mass_inventory_rows": mass_inventory_rows,
+        "battery_travel_m": battery_travel_m,
         "near_bounds": near_bounds,
         "active_constraints": active,
         "degrades_endurance": degrades_endurance,

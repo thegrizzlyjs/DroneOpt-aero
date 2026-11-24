@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, asdict, fields, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -665,6 +666,68 @@ class BatteryComponent(MassComponent):
 
 
 @dataclass
+class BatteryBay:
+    """Physical geometry envelope of the fuselage/wing battery bay."""
+
+    x_min_m: float = 0.02
+    x_max_m: float = 0.30
+    width_m: float = 0.06
+    height_m: float = 0.035
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validate that bay bounds and cross-section dimensions are physical."""
+        x_min = _require_non_negative(self.x_min_m, "BatteryBay.x_min_m")
+        x_max = _require_finite(self.x_max_m, "BatteryBay.x_max_m")
+        if x_max <= x_min:
+            raise ValueError("La baie batterie doit avoir x_max_m > x_min_m.")
+        self.x_min_m = x_min
+        self.x_max_m = x_max
+        self.width_m = _require_positive(self.width_m, "BatteryBay.width_m")
+        self.height_m = _require_positive(self.height_m, "BatteryBay.height_m")
+
+    @property
+    def length_m(self) -> float:
+        """Available longitudinal length of the battery bay in meters."""
+        return float(self.x_max_m - self.x_min_m)
+
+    def fits_battery(self, battery: BatteryComponent) -> bool:
+        """Return True if the battery outer dimensions fit inside the bay."""
+        return bool(
+            battery.dim_x_m <= self.length_m + 1e-12
+            and battery.dim_y_m <= self.width_m + 1e-12
+            and battery.dim_z_m <= self.height_m + 1e-12
+        )
+
+    def center_x_bounds(self, battery: BatteryComponent) -> tuple[float, float]:
+        """Return admissible battery center longitudinal bounds [x_lo, x_hi] inside the bay."""
+        half_len = 0.5 * float(battery.dim_x_m)
+        return float(self.x_min_m + half_len), float(self.x_max_m - half_len)
+
+
+@dataclass(frozen=True)
+class CGAlignmentResult:
+    """Result of sliding the battery within its bay to match the trim CG."""
+
+    total_mass_kg: float
+    trim_cg_x_m: float
+    physical_cg_x_m: float
+    physical_cg_y_m: float
+    physical_cg_z_m: float
+    cg_error_m: float
+    cg_error_mac: float
+    battery_x_required_m: float
+    battery_x_opt_m: float
+    battery_x_travel_min_m: float
+    battery_x_travel_max_m: float
+    battery_fits_bay: bool
+    battery_within_travel: bool
+    cg_aligned: bool
+
+
+@dataclass
 class MassBreakdown:
     """Discrete component inventory and wing-structure mass model.
 
@@ -673,6 +736,8 @@ class MassBreakdown:
 
     enabled: bool = False
     source_is_provisional: bool = True
+    battery_bay: BatteryBay | None = None
+    hardware_config_path: str | None = None
     battery: BatteryComponent = field(default_factory=BatteryComponent)
     motor: MassComponent = field(default_factory=lambda: MassComponent(
         name="Moteur / hélice [HYPOTHÈSE PROVISOIRE]", mass_kg=0.18, x_m=0.20
@@ -703,9 +768,17 @@ class MassBreakdown:
         """Validate inventory structure, component types, and battery/structure bounds."""
         if not isinstance(self.battery, BatteryComponent):
             raise ValueError("La batterie doit être une instance de BatteryComponent.")
+        if self.battery_bay is not None:
+            if not isinstance(self.battery_bay, BatteryBay):
+                raise ValueError("battery_bay doit être une instance de BatteryBay.")
+            self.battery_bay.validate()
+            if not self.battery_bay.fits_battery(self.battery):
+                raise ValueError("La batterie dépasse les cotes physiques de sa baie.")
         for comp in (self.motor, self.esc, self.receiver, self.other, *self.servos):
             if not isinstance(comp, MassComponent):
                 raise ValueError("Chaque composant de l'inventaire doit être un MassComponent.")
+        if not self.servos:
+            raise ValueError("L'inventaire doit contenir au moins un servo.")
         if self.structure_mode not in {"estimated", "manual"}:
             raise ValueError("structure_mode doit être 'estimated' ou 'manual'.")
         if not np.isfinite(self.manual_wing_structure_mass_kg) or self.manual_wing_structure_mass_kg < 0:
@@ -722,23 +795,330 @@ class MassBreakdown:
             raise ValueError("Les limites de position batterie doivent être finies.")
         if self.battery.x_min_m < 0.0 or self.battery.x_min_m > self.battery.x_max_m:
             raise ValueError("La plage longitudinale de la batterie est invalide (x_min > x_max ou < 0).")
+        travel_lo, travel_hi = self.battery_travel_bounds_m()
+        if travel_lo > travel_hi:
+            raise ValueError("La plage utile du centre batterie dans sa baie est vide (x_min > x_max).")
+
+    def non_battery_components(self) -> list[MassComponent]:
+        """Return all fixed-position non-structural components excluding the battery."""
+        return [self.motor, self.esc, self.receiver, *self.servos, self.other]
 
     def components(self) -> list[MassComponent]:
         """Return all non-structural components."""
-        return [self.battery, self.motor, self.esc, self.receiver, *self.servos, self.other]
+        return [self.battery, *self.non_battery_components()]
 
-    def to_rows(self) -> list[dict[str, Any]]:
+    def battery_travel_bounds_m(self) -> tuple[float, float]:
+        """Return effective [x_min, x_max] bounds for the battery center of mass."""
+        lo = float(self.battery.x_min_m)
+        hi = float(self.battery.x_max_m)
+        if self.battery_bay is not None:
+            bay_lo, bay_hi = self.battery_bay.center_x_bounds(self.battery)
+            lo = max(lo, bay_lo)
+            hi = min(hi, bay_hi)
+        return float(lo), float(hi)
+
+    def solve_cg_alignment(
+        self,
+        *,
+        trim_cg_x_m: float,
+        mac_m: float,
+        structure_mass_kg: float,
+        structure_cg_m: tuple[float, float, float],
+        winglet_mass_kg: float = 0.0,
+        winglet_cg_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        cg_tolerance_mac: float = 0.01,
+    ) -> CGAlignmentResult:
+        """Slide the battery within its bay to match trim_cg_x_m as closely as possible."""
+        trim_x = _require_finite(trim_cg_x_m, "trim_cg_x_m")
+        mac = _require_positive(mac_m, "mac_m")
+        struct_m = _require_non_negative(structure_mass_kg, "structure_mass_kg")
+        wlet_m = _require_non_negative(winglet_mass_kg, "winglet_mass_kg")
+        tol_mac = _require_positive(cg_tolerance_mac, "cg_tolerance_mac")
+
+        m_bat = float(self.battery.mass_kg)
+        non_bat = self.non_battery_components()
+        m_non_bat = sum(float(c.mass_kg) for c in non_bat) + struct_m + wlet_m
+        total_mass = m_bat + m_non_bat
+
+        mx_non_bat = (
+            sum(float(c.mass_kg) * float(c.x_m) for c in non_bat)
+            + struct_m * float(structure_cg_m[0])
+            + wlet_m * float(winglet_cg_m[0])
+        )
+        my_non_bat = (
+            sum(float(c.mass_kg) * float(c.y_m) for c in non_bat)
+            + struct_m * float(structure_cg_m[1])
+            + wlet_m * float(winglet_cg_m[1])
+        )
+        mz_non_bat = (
+            sum(float(c.mass_kg) * float(c.z_m) for c in non_bat)
+            + struct_m * float(structure_cg_m[2])
+            + wlet_m * float(winglet_cg_m[2])
+        )
+
+        x_bat_req = float((total_mass * trim_x - mx_non_bat) / m_bat)
+        travel_lo, travel_hi = self.battery_travel_bounds_m()
+        fits_bay = (
+            self.battery_bay.fits_battery(self.battery)
+            if self.battery_bay is not None
+            else True
+        )
+        if not fits_bay or travel_lo > travel_hi:
+            return CGAlignmentResult(
+                total_mass_kg=float(total_mass),
+                trim_cg_x_m=trim_x,
+                physical_cg_x_m=float("nan"),
+                physical_cg_y_m=float("nan"),
+                physical_cg_z_m=float("nan"),
+                cg_error_m=float("inf"),
+                cg_error_mac=float("inf"),
+                battery_x_required_m=x_bat_req,
+                battery_x_opt_m=float("nan"),
+                battery_x_travel_min_m=travel_lo,
+                battery_x_travel_max_m=travel_hi,
+                battery_fits_bay=False,
+                battery_within_travel=False,
+                cg_aligned=False,
+            )
+
+        x_bat_opt = float(np.clip(x_bat_req, travel_lo, travel_hi))
+        phys_x = float((mx_non_bat + m_bat * x_bat_opt) / total_mass)
+        phys_y = float((my_non_bat + m_bat * float(self.battery.y_m)) / total_mass)
+        phys_z = float((mz_non_bat + m_bat * float(self.battery.z_m)) / total_mass)
+        cg_error_m = float(abs(phys_x - trim_x))
+        cg_error_mac = float(cg_error_m / mac)
+        within_travel = bool(travel_lo - 1e-12 <= x_bat_req <= travel_hi + 1e-12)
+        cg_aligned = bool(cg_error_mac <= tol_mac + 1e-12)
+        return CGAlignmentResult(
+            total_mass_kg=float(total_mass),
+            trim_cg_x_m=trim_x,
+            physical_cg_x_m=phys_x,
+            physical_cg_y_m=phys_y,
+            physical_cg_z_m=phys_z,
+            cg_error_m=cg_error_m,
+            cg_error_mac=cg_error_mac,
+            battery_x_required_m=x_bat_req,
+            battery_x_opt_m=x_bat_opt,
+            battery_x_travel_min_m=travel_lo,
+            battery_x_travel_max_m=travel_hi,
+            battery_fits_bay=True,
+            battery_within_travel=within_travel,
+            cg_aligned=cg_aligned,
+        )
+
+    def to_rows(self, *, battery_x_override_m: float | None = None) -> list[dict[str, Any]]:
         """Serialize non-structural components into tabular rows for display or editing."""
-        return [
-            {
-                "Composant": component.name,
-                "Masse (kg)": component.mass_kg,
-                "X (m)": component.x_m,
-                "Y (m)": component.y_m,
-                "Z (m)": component.z_m,
-            }
-            for component in self.components()
+        rows: list[dict[str, Any]] = []
+        for component in self.components():
+            x_val = (
+                float(battery_x_override_m)
+                if component is self.battery
+                and battery_x_override_m is not None
+                and np.isfinite(battery_x_override_m)
+                else component.x_m
+            )
+            rows.append(
+                {
+                    "Composant": component.name,
+                    "Masse (kg)": component.mass_kg,
+                    "X (m)": x_val,
+                    "Y (m)": component.y_m,
+                    "Z (m)": component.z_m,
+                }
+            )
+        return rows
+
+    @staticmethod
+    def from_hardware_dict(
+        data: dict[str, Any], *, source_path: str | None = None
+    ) -> "MassBreakdown":
+        """Build a validated MassBreakdown from an external hardware configuration dictionary."""
+        if not isinstance(data, dict):
+            raise ValueError("La configuration matériel doit être un objet JSON.")
+
+        def pick(fr_key: str, en_key: str) -> Any:
+            return data[fr_key] if fr_key in data else data.get(en_key)
+
+        provisional = bool(data.get("source_is_provisional", False))
+        bay_raw = pick("baie_batterie", "battery_bay")
+        if not isinstance(bay_raw, dict):
+            raise ValueError("La configuration matériel doit définir 'baie_batterie' (x_min_m, x_max_m, width_m, height_m).")
+        bay = BatteryBay(
+            x_min_m=float(bay_raw["x_min_m"]),
+            x_max_m=float(bay_raw["x_max_m"]),
+            width_m=float(bay_raw["width_m"]),
+            height_m=float(bay_raw["height_m"]),
+        )
+
+        bat_raw = pick("batterie", "battery")
+        if not isinstance(bat_raw, dict):
+            raise ValueError("La configuration matériel doit définir 'batterie'.")
+        dim_x = float(bat_raw["dim_x_m"])
+        dim_y = float(bat_raw["dim_y_m"])
+        dim_z = float(bat_raw["dim_z_m"])
+        bay_lo = bay.x_min_m + 0.5 * dim_x
+        bay_hi = bay.x_max_m - 0.5 * dim_x
+        x_min_m = float(bat_raw.get("x_min_m", bay_lo))
+        x_max_m = float(bat_raw.get("x_max_m", bay_hi))
+        x_m = float(bat_raw.get("x_m", 0.5 * (x_min_m + x_max_m)))
+        battery = BatteryComponent(
+            name=str(bat_raw.get("name", "Batterie")),
+            mass_kg=float(bat_raw["mass_kg"]),
+            x_m=x_m,
+            y_m=float(bat_raw.get("y_m", 0.0)),
+            z_m=float(bat_raw.get("z_m", 0.0)),
+            dim_x_m=dim_x,
+            dim_y_m=dim_y,
+            dim_z_m=dim_z,
+            x_min_m=x_min_m,
+            x_max_m=x_max_m,
+            provisional=provisional,
+        )
+
+        def build_component(fr_key: str, en_key: str, default_name: str) -> MassComponent:
+            raw = pick(fr_key, en_key)
+            if not isinstance(raw, dict):
+                raise ValueError(f"Composant matériel obligatoire manquant : '{fr_key}'.")
+            return MassComponent(
+                name=str(raw.get("name", default_name)),
+                mass_kg=float(raw["mass_kg"]),
+                x_m=float(raw["x_m"]),
+                y_m=float(raw.get("y_m", 0.0)),
+                z_m=float(raw.get("z_m", 0.0)),
+                provisional=provisional,
+            )
+
+        motor = build_component("moteur", "motor", "Moteur / hélice")
+        esc = build_component("esc", "esc", "ESC")
+        receiver = build_component("recepteur", "receiver", "Récepteur")
+
+        servos_raw = pick("servos", "servos")
+        if not isinstance(servos_raw, list) or not servos_raw:
+            raise ValueError("La configuration matériel doit définir une liste non vide 'servos'.")
+        servos = [
+            MassComponent(
+                name=str(item.get("name", f"Servo {idx + 1}")),
+                mass_kg=float(item["mass_kg"]),
+                x_m=float(item["x_m"]),
+                y_m=float(item.get("y_m", 0.0)),
+                z_m=float(item.get("z_m", 0.0)),
+                provisional=provisional,
+            )
+            for idx, item in enumerate(servos_raw)
         ]
+
+        other_raw = pick("autres", "other")
+        if isinstance(other_raw, dict):
+            other = MassComponent(
+                name=str(other_raw.get("name", "Câblage et charge utile")),
+                mass_kg=float(other_raw["mass_kg"]),
+                x_m=float(other_raw["x_m"]),
+                y_m=float(other_raw.get("y_m", 0.0)),
+                z_m=float(other_raw.get("z_m", 0.0)),
+                provisional=provisional,
+            )
+        else:
+            other = MassComponent(
+                name="Câblage et charge utile",
+                mass_kg=0.05,
+                x_m=0.12,
+                provisional=provisional,
+            )
+
+        struct_raw = data.get("structure") or {}
+        if not isinstance(struct_raw, dict):
+            raise ValueError("'structure' doit être un objet JSON.")
+        structure_mode = str(struct_raw.get("mode", struct_raw.get("structure_mode", "estimated")))
+        manual_mass = float(struct_raw.get("manual_wing_structure_mass_kg", 0.0))
+        manual_x = float(struct_raw.get("manual_wing_structure_cg_x_m", 0.0))
+        manual_y = float(struct_raw.get("manual_wing_structure_cg_y_m", 0.0))
+        manual_z = float(struct_raw.get("manual_wing_structure_cg_z_m", 0.0))
+
+        return MassBreakdown(
+            enabled=True,
+            source_is_provisional=provisional,
+            battery_bay=bay,
+            hardware_config_path=source_path,
+            battery=battery,
+            motor=motor,
+            esc=esc,
+            receiver=receiver,
+            servos=servos,
+            other=other,
+            structure_mode=structure_mode,
+            manual_wing_structure_mass_kg=manual_mass,
+            manual_wing_structure_cg_x_m=manual_x,
+            manual_wing_structure_cg_y_m=manual_y,
+            manual_wing_structure_cg_z_m=manual_z,
+        )
+
+    @staticmethod
+    def from_hardware_json(path: str | Path) -> "MassBreakdown":
+        """Load and validate an external hardware configuration JSON file."""
+        p = Path(path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return MassBreakdown.from_hardware_dict(data, source_path=str(p))
+
+    def to_hardware_dict(self, *, cg_tolerance_mac: float = 0.01) -> dict[str, Any]:
+        """Serialize component inventory and battery bay to the external hardware JSON schema."""
+        bay = self.battery_bay or BatteryBay(
+            x_min_m=max(0.0, self.battery.x_min_m - 0.5 * self.battery.dim_x_m),
+            x_max_m=self.battery.x_max_m + 0.5 * self.battery.dim_x_m,
+            width_m=max(0.06, self.battery.dim_y_m + 0.01),
+            height_m=max(0.035, self.battery.dim_z_m + 0.005),
+        )
+
+        def comp_dict(c: MassComponent) -> dict[str, Any]:
+            return {
+                "name": c.name,
+                "mass_kg": float(c.mass_kg),
+                "x_m": float(c.x_m),
+                "y_m": float(c.y_m),
+                "z_m": float(c.z_m),
+            }
+
+        return {
+            "schema_version": 1,
+            "source_is_provisional": bool(self.source_is_provisional),
+            "cg_tolerance_mac": float(cg_tolerance_mac),
+            "baie_batterie": {
+                "x_min_m": float(bay.x_min_m),
+                "x_max_m": float(bay.x_max_m),
+                "width_m": float(bay.width_m),
+                "height_m": float(bay.height_m),
+            },
+            "batterie": {
+                **comp_dict(self.battery),
+                "dim_x_m": float(self.battery.dim_x_m),
+                "dim_y_m": float(self.battery.dim_y_m),
+                "dim_z_m": float(self.battery.dim_z_m),
+                "x_min_m": float(self.battery.x_min_m),
+                "x_max_m": float(self.battery.x_max_m),
+            },
+            "moteur": comp_dict(self.motor),
+            "esc": comp_dict(self.esc),
+            "recepteur": comp_dict(self.receiver),
+            "servos": [comp_dict(s) for s in self.servos],
+            "autres": comp_dict(self.other),
+            "structure": {
+                "mode": self.structure_mode,
+                "manual_wing_structure_mass_kg": float(self.manual_wing_structure_mass_kg),
+                "manual_wing_structure_cg_x_m": float(self.manual_wing_structure_cg_x_m),
+                "manual_wing_structure_cg_y_m": float(self.manual_wing_structure_cg_y_m),
+                "manual_wing_structure_cg_z_m": float(self.manual_wing_structure_cg_z_m),
+            },
+        }
+
+    def to_hardware_json(self, path: str | Path, *, cg_tolerance_mac: float = 0.01) -> None:
+        """Write the external hardware configuration to a UTF-8 JSON file."""
+        Path(path).write_text(
+            json.dumps(
+                self.to_hardware_dict(cg_tolerance_mac=cg_tolerance_mac),
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
 
     def update_from_rows(self, rows: list[dict[str, Any]]) -> None:
         """Validate and apply edited tabular rows to the non-structural components."""
@@ -839,8 +1219,8 @@ class Constraints:
     cnb_min: float = 0.0              # garde directionnelle stricte selon le modèle VLM disponible
     ar_min: float = 4.0               # allongement minimal en mode smooth
     check_ar: bool = True
-    cg_tolerance_mac: float = 0.015   # écart CG physique / trim toléré, fraction CMA
-    check_physical_cg: bool = False   # activé seulement avec un inventaire déclaré
+    cg_tolerance_mac: float = 0.01    # écart CG physique / trim toléré, fraction CMA (±1 % CMA)
+    check_physical_cg: bool = False   # activé automatiquement dès que l'inventaire est actif
 
     def __post_init__(self) -> None:
         numeric = (
@@ -929,7 +1309,28 @@ class JobConfig:
         if self.param_mode == "smooth" and self.winglets.enabled:
             self.constraints.check_directional = True
             self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+        if self.mass_breakdown.enabled:
+            self.constraints.check_physical_cg = True
         self.validate_bounds()
+
+    def apply_hardware_dict(
+        self, data: dict[str, Any], *, source_path: str | None = None
+    ) -> None:
+        """Apply a validated external hardware inventory to this job configuration."""
+        breakdown = MassBreakdown.from_hardware_dict(data, source_path=source_path)
+        self.mass_breakdown = breakdown
+        self.mission.fixed_mass_kg = breakdown.fixed_mass_kg()
+        self.constraints.check_physical_cg = True
+        if "cg_tolerance_mac" in data:
+            self.constraints.cg_tolerance_mac = _require_positive(
+                data["cg_tolerance_mac"], "cg_tolerance_mac"
+            )
+
+    def load_hardware_json(self, path: str | Path) -> None:
+        """Load an external hardware JSON file and synchronize mission/constraints."""
+        p = Path(path)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        self.apply_hardware_dict(data, source_path=str(p))
 
     def validate_bounds(self) -> None:
         """Ensure every configured bound entry has finite values with lo <= x0 <= hi."""
@@ -1047,6 +1448,9 @@ class JobConfig:
         def build_mass_breakdown(data):
             """Deserialize a component inventory while retaining old-job defaults."""
             data = dict(data or {})
+            bay_data = data.get("battery_bay")
+            if isinstance(bay_data, dict):
+                data["battery_bay"] = BatteryBay(**bay_data)
             component_data = data.get("battery")
             data["battery"] = BatteryComponent(**(component_data or {}))
             for key in ("motor", "esc", "receiver", "other"):

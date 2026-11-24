@@ -35,6 +35,7 @@ METRIC_LABELS: dict[str, tuple[str, str, int]] = {
     "CLmax_wing": ("CLmax de l'aile (estimé)", "", 2),
     "static_margin_pct": ("Marge statique", "% CMA", 1),
     "x_cg_frac_root": ("Position du CG / corde d'emplanture", "", 2),
+    "battery_x_opt_m": ("Position batterie optimale", "m", 3),
 }
 
 
