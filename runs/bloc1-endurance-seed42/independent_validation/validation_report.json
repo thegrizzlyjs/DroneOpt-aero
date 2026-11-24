@@ -760,6 +760,95 @@
     }
   ],
   "mass_breakdown_input": null,
+  "sensitivity": {
+    "baseline": {
+      "endurance_min": 130.3620158795581,
+      "v_endurance_m_s": 10.855027581701501,
+      "power_w": 23.473095129390636,
+      "static_margin_mac": 0.08757296317211058
+    },
+    "scenarios": [
+      {
+        "scenario": "traînée parasite -10%",
+        "parameter": "parasite_drag",
+        "perturbation_fraction": -0.1,
+        "endurance_min": 136.71624501644507,
+        "v_endurance_m_s": 10.855027589029357,
+        "power_w": 22.38212437469976,
+        "endurance_change_percent": 4.8742949347742925,
+        "v_endurance_change_percent": 6.750655590082033e-08,
+        "static_margin_mac": 0.08757296317211058,
+        "static_margin_change_percentage_points": 0.0
+      },
+      {
+        "scenario": "traînée parasite +10%",
+        "parameter": "parasite_drag",
+        "perturbation_fraction": 0.1,
+        "endurance_min": 124.57221107272903,
+        "v_endurance_m_s": 10.855027575704005,
+        "power_w": 24.564065883148523,
+        "endurance_change_percent": -4.441328072264772,
+        "v_endurance_change_percent": -5.525085944313446e-08,
+        "static_margin_mac": 0.08757296317211058,
+        "static_margin_change_percentage_points": 0.0
+      },
+      {
+        "scenario": "masse totale -10%",
+        "parameter": "mass",
+        "perturbation_fraction": -0.1,
+        "endurance_min": 146.48777806926472,
+        "v_endurance_m_s": 10.297980561620788,
+        "power_w": 20.88911471203503,
+        "endurance_change_percent": 12.369985291271712,
+        "v_endurance_change_percent": -5.1316960356667884,
+        "static_margin_mac": 0.0971984445664722,
+        "static_margin_change_percentage_points": 0.9625481394361618
+      },
+      {
+        "scenario": "masse totale +10%",
+        "parameter": "mass",
+        "perturbation_fraction": 0.1,
+        "endurance_min": 116.91762233271436,
+        "v_endurance_m_s": 11.384848328137437,
+        "power_w": 26.172273596978467,
+        "endurance_change_percent": -10.313121852353879,
+        "v_endurance_change_percent": 4.880878859571602,
+        "static_margin_mac": 0.07970696567676883,
+        "static_margin_change_percentage_points": -0.7865997495341753
+      },
+      {
+        "scenario": "CG avant -5% CMA",
+        "parameter": "cg",
+        "perturbation_fraction": -0.05,
+        "endurance_min": 130.3620158795581,
+        "v_endurance_m_s": 10.855027581701501,
+        "power_w": 23.473095129390636,
+        "endurance_change_percent": 0.0,
+        "v_endurance_change_percent": 0.0,
+        "static_margin_mac": 0.1375729631721106,
+        "static_margin_change_percentage_points": 5.000000000000002
+      },
+      {
+        "scenario": "CG arrière +5% CMA",
+        "parameter": "cg",
+        "perturbation_fraction": 0.05,
+        "endurance_min": 130.3620158795581,
+        "v_endurance_m_s": 10.855027581701501,
+        "power_w": 23.473095129390636,
+        "endurance_change_percent": 0.0,
+        "v_endurance_change_percent": 0.0,
+        "static_margin_mac": 0.03757296317211058,
+        "static_margin_change_percentage_points": -5.0
+      }
+    ],
+    "assumptions": [
+      "La traînée induite provient du CD du VLM AeroSandbox au point de croisière et est extrapolée en CL².",
+      "La traînée parasite est un modèle de frottement séparé; les facteurs ±10 % s'appliquent à toute cette composante.",
+      "La vitesse de décrochage de référence provient de l'historique d'optimisation et varie comme racine de la masse.",
+      "Le déplacement du CG change la marge statique; aucune pénalité de trim/gouverne n'est modélisée pour l'autonomie.",
+      "La marge statique des cas masse est recalculée par un re-trim local au VLM autour du point de croisière."
+    ]
+  },
   "source": {
     "run_dir": "runs/bloc1-endurance-seed42",
     "criterion": "endurance",

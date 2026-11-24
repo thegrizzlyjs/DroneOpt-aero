@@ -305,7 +305,126 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     }
 
 
-def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray, float]:
+def _static_margin_at_mass(airplane, job: JobConfig, plan: dict, x_ref: float,
+                           mass_kg: float, baseline: dict) -> float:
+    """Re-trim locally around the baseline VLM cruise point for a mass change."""
+    import aerosandbox as asb
+
+    rho = float(asb.Atmosphere(altitude=job.mission.altitude_m).density())
+    speed = float(job.mission.v_cruise)
+    cl_required = mass_kg * job.mission.g / (
+        0.5 * rho * speed**2 * float(plan["S"])
+    )
+    base_cl = float(baseline["cruise"]["cl_required"])
+    base_alpha = float(baseline["cruise"]["alpha_deg"])
+    cla = float(baseline["stability"]["cl_alpha_per_rad"])
+    alpha = base_alpha + np.degrees((cl_required - base_cl) / cla)
+    cruise = _vlm(airplane, job, speed, alpha, 0.0)
+    step = 0.5
+    lower = _vlm(airplane, job, speed, alpha - step, 0.0)
+    upper = _vlm(airplane, job, speed, alpha + step, 0.0)
+    cla_new = (upper["CL"] - lower["CL"]) / np.radians(2 * step)
+    cma_new = (upper["Cm"] - lower["Cm"]) / np.radians(2 * step)
+    x_np = x_ref - cma_new / cla_new * float(plan["mac"])
+    x_cg = x_ref - cruise["Cm"] / cl_required * float(plan["mac"])
+    return float((x_np - x_cg) / float(plan["mac"]))
+
+
+def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_ms: float,
+                         baseline: dict) -> dict:
+    """Evaluate endurance robustness to parasite drag, mass, and CG perturbations."""
+    from scipy.optimize import minimize_scalar
+    import aerosandbox as asb
+
+    airplane, _, plan, x_ref = build_native_airplane(np.asarray(x, dtype=float), job)
+    rho = float(asb.Atmosphere(altitude=job.mission.altitude_m).density())
+    speed_cruise = float(job.mission.v_cruise)
+    q_cruise = 0.5 * rho * speed_cruise**2
+    cl_cruise = float(baseline["cruise"]["cl_required"])
+    cd_i_factor = float(baseline["cruise"]["cd_vlm"]) / cl_cruise**2
+    mac = float(plan["mac"])
+    static_margin_base = float(baseline["stability"]["static_margin_mac"])
+
+    def performance(mass: float, parasite_scale: float) -> dict:
+        def power(speed: float) -> float:
+            q = 0.5 * rho * speed**2
+            cl = mass * job.mission.g / (q * float(plan["S"]))
+            cd_i = cd_i_factor * cl**2
+            cd0 = _parasite_cd0(plan, job, speed) * parasite_scale
+            drag = q * float(plan["S"]) * (cd_i + cd0)
+            return float(drag * speed / job.mission.eta_total + job.mission.p_avionics_w)
+
+        stall_speed = vstall_ms * np.sqrt(mass / mass_kg)
+        lower = max(job.constraints.stall_margin * stall_speed, 1.0)
+        upper = 90.0
+        if lower >= upper:
+            raise ValueError(f"Aucune plage de vitesse d'endurance pour la masse {mass:.4g} kg.")
+        optimized = minimize_scalar(power, bounds=(lower, upper), method="bounded")
+        if not optimized.success or not np.isfinite(optimized.fun):
+            raise RuntimeError(f"Échec du calcul de sensibilité en vitesse : {optimized.message}")
+        v_endurance = float(optimized.x)
+        p_endurance = float(optimized.fun)
+        if speed_cruise >= lower and power(speed_cruise) <= p_endurance:
+            v_endurance = speed_cruise
+            p_endurance = power(speed_cruise)
+        endurance = (
+            60.0 * job.mission.battery_wh * job.mission.battery_usable / p_endurance
+        )
+        return {
+            "endurance_min": float(endurance),
+            "v_endurance_m_s": v_endurance,
+            "power_w": p_endurance,
+        }
+
+    baseline_perf = performance(mass_kg, 1.0)
+    scenarios = []
+    for label, parameter, amount, mass, parasite_scale, cg_delta in (
+        ("traînée parasite -10%", "parasite_drag", -0.10, mass_kg, 0.90, 0.0),
+        ("traînée parasite +10%", "parasite_drag", 0.10, mass_kg, 1.10, 0.0),
+        ("masse totale -10%", "mass", -0.10, mass_kg * 0.90, 1.0, 0.0),
+        ("masse totale +10%", "mass", 0.10, mass_kg * 1.10, 1.0, 0.0),
+        ("CG avant -5% CMA", "cg", -0.05, mass_kg, 1.0, -0.05 * mac),
+        ("CG arrière +5% CMA", "cg", 0.05, mass_kg, 1.0, 0.05 * mac),
+    ):
+        perf = performance(mass, parasite_scale)
+        if parameter == "mass":
+            static_margin = _static_margin_at_mass(
+                airplane, job, plan, x_ref, mass, baseline
+            )
+        else:
+            static_margin = static_margin_base - cg_delta / mac
+        scenarios.append(
+            {
+                "scenario": label,
+                "parameter": parameter,
+                "perturbation_fraction": amount,
+                **perf,
+                "endurance_change_percent": 100.0
+                * (perf["endurance_min"] / baseline_perf["endurance_min"] - 1.0),
+                "v_endurance_change_percent": 100.0
+                * (perf["v_endurance_m_s"] / baseline_perf["v_endurance_m_s"] - 1.0),
+                "static_margin_mac": float(static_margin),
+                "static_margin_change_percentage_points": 100.0
+                * (static_margin - static_margin_base),
+            }
+        )
+    return {
+        "baseline": {
+            **baseline_perf,
+            "static_margin_mac": static_margin_base,
+        },
+        "scenarios": scenarios,
+        "assumptions": [
+            "La traînée induite provient du CD du VLM AeroSandbox au point de croisière et est extrapolée en CL².",
+            "La traînée parasite est un modèle de frottement séparé; les facteurs ±10 % s'appliquent à toute cette composante.",
+            "La vitesse de décrochage de référence provient de l'historique d'optimisation et varie comme racine de la masse.",
+            "Le déplacement du CG change la marge statique; aucune pénalité de trim/gouverne n'est modélisée pour l'autonomie.",
+            "La marge statique des cas masse est recalculée par un re-trim local au VLM autour du point de croisière.",
+        ],
+    }
+
+
+def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray, float, float]:
     import pandas as pd
 
     job = JobConfig.from_json(str(run_dir / "job.json"))
@@ -318,7 +437,7 @@ def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray
     metric = {"endurance": "endurance_min", "vmax": "vmax_ms"}[criterion]
     row = candidates.sort_values(metric, ascending=False).iloc[0]
     x = np.array([row[key] for key in keys_for(job.param_mode)], dtype=float)
-    return job, x, float(row["mass_kg"])
+    return job, x, float(row["mass_kg"]), float(row["vstall_ms"])
 
 
 def _write_outputs(report: dict, output_dir: Path) -> None:
@@ -333,6 +452,26 @@ def _write_outputs(report: dict, output_dir: Path) -> None:
         writer = csv.DictWriter(file, fieldnames=list(report["polar"][0]))
         writer.writeheader()
         writer.writerows(report["polar"])
+    scenarios = report["sensitivity"]["scenarios"]
+    fields = list(scenarios[0])
+    baseline = report["sensitivity"]["baseline"]
+    baseline_row = {
+        "scenario": "référence",
+        "parameter": "baseline",
+        "perturbation_fraction": 0.0,
+        "endurance_min": baseline["endurance_min"],
+        "v_endurance_m_s": baseline["v_endurance_m_s"],
+        "power_w": baseline["power_w"],
+        "endurance_change_percent": 0.0,
+        "v_endurance_change_percent": 0.0,
+        "static_margin_mac": baseline["static_margin_mac"],
+        "static_margin_change_percentage_points": 0.0,
+    }
+    with (output_dir / "sensitivity.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerow(baseline_row)
+        writer.writerows(scenarios)
 
     polar = report["polar"]
     fig, ax = plt.subplots(figsize=(7.5, 5.0))
@@ -378,12 +517,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--mass-breakdown", type=Path)
     args = parser.parse_args(argv)
-    job, x, mass_kg = _select_design(args.run_dir, args.criterion)
+    job, x, mass_kg, vstall_ms = _select_design(args.run_dir, args.criterion)
     breakdown = (
         json.loads(args.mass_breakdown.read_text(encoding="utf-8"))
         if args.mass_breakdown else None
     )
     report = validate_design(x, job, mass_kg, breakdown)
+    report["sensitivity"] = sensitivity_analysis(x, job, mass_kg, vstall_ms, report)
     report["source"] = {
         "run_dir": str(args.run_dir),
         "criterion": args.criterion,

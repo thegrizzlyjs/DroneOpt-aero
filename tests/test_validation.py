@@ -7,7 +7,12 @@ import pytest
 pytest.importorskip("aerosandbox")
 
 from droneopt.config import JobConfig, default_vector
-from droneopt.validation import build_native_airplane, directional_stability, validate_design
+from droneopt.validation import (
+    build_native_airplane,
+    directional_stability,
+    sensitivity_analysis,
+    validate_design,
+)
 
 
 def test_native_aerosandbox_unswept_wing_has_usable_cnb_and_warning():
@@ -35,3 +40,19 @@ def test_independent_validation_returns_real_vlm_polar_and_derivatives():
     assert np.isfinite(report["stability"]["cn_beta_per_rad"])
     assert abs(report["cruise"]["cm_about_required_cg"]) < 1e-8
     assert report["cg_mass_balance"]["status"] == "not_verifiable"
+
+
+def test_sensitivity_reports_requested_performance_changes():
+    """All six real-VLM ±10%/±5% scenarios report the requested output metrics."""
+    job = JobConfig(param_mode="smooth")
+    x = default_vector("smooth")
+    baseline = validate_design(x, job, mass_kg=1.8, alpha_step_deg=2.0)
+    result = sensitivity_analysis(x, job, 1.8, vstall_ms=8.0, baseline=baseline)
+
+    assert len(result["scenarios"]) == 6
+    for scenario in result["scenarios"]:
+        assert np.isfinite(scenario["endurance_min"])
+        assert np.isfinite(scenario["v_endurance_m_s"])
+        assert np.isfinite(scenario["static_margin_mac"])
+    cg_scenarios = [s for s in result["scenarios"] if s["parameter"] == "cg"]
+    assert {round(s["static_margin_change_percentage_points"], 6) for s in cg_scenarios} == {-5.0, 5.0}
