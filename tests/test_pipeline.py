@@ -1,11 +1,10 @@
-"""Tests de plomberie (sans AeroSandbox réel) : python -m pytest tests -q   ou   python tests/test_pipeline.py"""
+"""Pipeline and AeroSandbox integration tests: python -m pytest tests -q."""
 import os, sys, tempfile
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
-import fake_asb; fake_asb.install()
 
 from droneopt.config import JobConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
 from droneopt.structure import converge_mass
