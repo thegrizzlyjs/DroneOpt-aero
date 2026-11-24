@@ -360,7 +360,7 @@ class WingletConfig:
     height_m: float = 0.08
     cant_angle_deg: float = 80.0
     taper_ratio: float = 0.75
-    toe_in_deg: float = 0.0
+    toe_in_deg: float = 10.0
     surface_density_kg_m2: float = 0.12
     root_reinforcement_mass_kg: float = 0.015
     cnb_min: float = 0.001
@@ -373,8 +373,8 @@ class WingletConfig:
             raise ValueError("Le cant du winglet doit être compris entre 75° et 90°.")
         if not 0.5 <= self.taper_ratio <= 1.0:
             raise ValueError("Le taper du winglet doit être compris entre 0,5 et 1.")
-        if self.toe_in_deg != 0.0:
-            raise ValueError("Le toe-in n'est pas encore modélisé; utilisez 0°.")
+        if not 0.0 <= self.toe_in_deg <= 10.0:
+            raise ValueError("Le toe-in doit être compris entre 0° et 10°.")
         if (
             self.surface_density_kg_m2 <= 0
             or self.root_reinforcement_mass_kg < 0

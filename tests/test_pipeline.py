@@ -178,11 +178,14 @@ def test_winglet_configuration_round_trips_and_legacy_default_is_unchanged():
     assert not old_job.winglets.enabled
 
     job = JobConfig(param_mode="smooth")
-    job.winglets = WingletConfig(enabled=True, height_m=0.1, cant_angle_deg=82.0)
+    job.winglets = WingletConfig(
+        enabled=True, height_m=0.1, cant_angle_deg=82.0, toe_in_deg=6.0
+    )
     restored = JobConfig.from_dict(job.to_dict())
     assert restored.winglets.enabled
     assert restored.winglets.height_m == 0.1
     assert restored.winglets.cant_angle_deg == 82.0
+    assert restored.winglets.toe_in_deg == 6.0
     assert restored.constraints.check_directional
     assert restored.constraints.cnb_min >= restored.winglets.cnb_min
 

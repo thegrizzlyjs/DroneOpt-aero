@@ -16,6 +16,7 @@ def test_mass_and_winglet_controls_render_and_enable():
         "Hauteur du winglet (m)",
         "Cant depuis l'horizontale (°)",
         "Rapport de corde au sommet",
+        "Toe-in (°)",
     }
 
     app.checkbox(key="MassBreakdown.enabled").set_value(True).run()

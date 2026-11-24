@@ -388,6 +388,14 @@ with tab_proj:
                     step=0.05,
                     key="winglets.taper_ratio",
                 )
+                job.winglets.toe_in_deg = st.slider(
+                    "Toe-in (°)",
+                    min_value=0.0,
+                    max_value=10.0,
+                    value=float(job.winglets.toe_in_deg),
+                    step=1.0,
+                    key="winglets.toe_in_deg",
+                )
                 st.caption(
                     f"Seuil smooth actif : Cn_beta ≥ {job.winglets.cnb_min:.3f}/rad. "
                     "Masse et dimensions des renforts : estimation provisoire."
@@ -692,6 +700,7 @@ with tab_comp:
                 if rjob.winglets.enabled:
                     st.caption(
                         f"Winglets : {rjob.winglets.height_m:.3f} m de haut, "
+                        f"toe-in={rjob.winglets.toe_in_deg:.1f}°, "
                         f"Cn_beta={recomputed['cnb']:.4f}/rad, "
                         f"masse estimée={recomputed['winglet_mass_kg']:.3f} kg "
                         "[HYPOTHÈSE PROVISOIRE]."

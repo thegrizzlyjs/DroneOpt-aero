@@ -63,6 +63,7 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
                 asb.WingXSec(
                     xyz_le=[float(plan["x_le"][-1]), float(plan["span"]) / 2.0, 0.0],
                     chord=float(plan["c"][-1]),
+                    twist=job.winglets.toe_in_deg,
                     airfoil=winglet_airfoil,
                 ),
                 asb.WingXSec(
@@ -72,6 +73,7 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
                         height,
                     ],
                     chord=float(plan["c"][-1]) * job.winglets.taper_ratio,
+                    twist=job.winglets.toe_in_deg,
                     airfoil=winglet_airfoil,
                 ),
             ],
@@ -374,6 +376,7 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
             "height_m": float(job.winglets.height_m) if job.winglets.enabled else 0.0,
             "cant_angle_deg": float(job.winglets.cant_angle_deg) if job.winglets.enabled else 0.0,
             "taper_ratio": float(job.winglets.taper_ratio) if job.winglets.enabled else 0.0,
+            "toe_in_deg": float(job.winglets.toe_in_deg) if job.winglets.enabled else 0.0,
             "estimated_mass_kg": (
                 float(job.winglets.mass_properties(
                     float(plan["c"][-1]), float(plan["x_le"][-1])
@@ -634,7 +637,8 @@ def _markdown_report(report: dict) -> str:
         f"({'alerte : inférieur à 0,001/rad' if stability['cn_beta_warning'] else 'au-dessus du seuil 0,001/rad'}).",
         (
             f"- Deux winglets AeroSandbox sont inclus (hauteur {winglets['height_m']:.3f} m, "
-            f"cant {winglets['cant_angle_deg']:.1f}°, taper {winglets['taper_ratio']:.2f}); "
+            f"cant {winglets['cant_angle_deg']:.1f}°, toe-in {winglets['toe_in_deg']:.1f}°, "
+            f"taper {winglets['taper_ratio']:.2f}); "
             f"leur masse estimée est {winglets['estimated_mass_kg']:.3f} kg "
             "[HYPOTHÈSE PROVISOIRE]. Le modèle ne comprend toujours ni fuselage ni empennage séparé."
             if winglets.get("enabled") else

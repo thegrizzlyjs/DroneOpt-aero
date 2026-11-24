@@ -44,6 +44,7 @@ def test_independent_native_validation_includes_real_winglet_surfaces():
     report = validate_design(default_vector("smooth"), job, mass_kg=1.8, alpha_step_deg=2.0)
     assert report["winglets"]["enabled"]
     assert report["winglets"]["height_m"] == job.winglets.height_m
+    assert report["winglets"]["toe_in_deg"] == job.winglets.toe_in_deg
     assert report["stability"]["cn_beta_per_rad"] >= job.winglets.cnb_min
 
 

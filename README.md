@@ -59,7 +59,8 @@ Les tests aérodynamiques utilisent AeroSandbox réel. Avant de lancer un long c
   Les valeurs initiales et la masse des winglets sont des `[HYPOTHÈSE PROVISOIRE]`; elles ne prouvent pas que la batterie
   ou l'avionique peuvent être installées à ces positions. N'activez la contrainte de CG physique qu'avec un inventaire mesuré.
 - **Winglets** : optionnels et désactivés par défaut pour préserver les anciens jobs. En mode smooth, leur activation ajoute
-  deux surfaces VLM et active le seuil `Cn_beta >= 0,001/rad`; le modèle ne comprend toujours ni fuselage ni empennage séparé.
+  deux surfaces VLM (hauteur, cant, taper et toe-in) et active le seuil `Cn_beta >= 0,001/rad`; le modèle ne comprend
+  toujours ni fuselage ni empennage séparé.
 - **Vitesse max** : aile seule, gouvernes supposées compensant le moment, sans traînée de braquage.
 - Les formes que l'optimiseur trouve exploitent le modèle : validez toujours les 3 à 5 finalistes avec un autre outil (XFoil/AVL, puis SU2).
 

@@ -83,6 +83,7 @@ def build_airplane(
                 asb.WingXSec(
                     xyz_le=[tip_x_le, half_span, 0.0],
                     chord=tip_chord,
+                    twist=winglets.toe_in_deg,
                     airfoil=winglet_airfoil,
                 ),
                 asb.WingXSec(
@@ -92,6 +93,7 @@ def build_airplane(
                         height,
                     ],
                     chord=tip_chord * winglets.taper_ratio,
+                    twist=winglets.toe_in_deg,
                     airfoil=winglet_airfoil,
                 ),
             ],
