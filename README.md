@@ -64,10 +64,3 @@ Les tests aérodynamiques utilisent AeroSandbox réel. Avant de lancer un long c
 - **Vitesse max** : aile seule, gouvernes supposées compensant le moment, sans traînée de braquage.
 - Les formes que l'optimiseur trouve exploitent le modèle : validez toujours les 3 à 5 finalistes avec un autre outil (XFoil/AVL, puis SU2).
 
-## Étapes suivantes recommandées
-
-1. La configuration initiale est étalonnée sur l'aile MH 60 fournie : masse hors aile, épaisseur du profil,
-   masse surfacique et majoration des longerons. Les écarts entre les données déclarées sont signalés par
-   `droneopt/calibration.py` avant toute validation à 10 %.
-2. Valider 3 finalistes en CFD (SU2) pour établir l'écart avec le VLM.
-3. Ajouter un fuselage ou une bosse centrale si votre « carlingue » en a une (le VLM ne le voit pas).
