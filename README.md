@@ -8,7 +8,7 @@ avec modèle de masse structurale, trim par position du CG et interface graphiqu
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python tests/test_pipeline.py        # tests de plomberie (utilisent un faux solveur, sans AeroSandbox)
+python -m pytest tests -v            # tests d'intégration AeroSandbox réel et UI Streamlit
 streamlit run app.py
 ```
 
@@ -21,9 +21,9 @@ python run_desktop.py
 
 Cette commande lance Streamlit comme serveur local invisible et ouvre l'application dans une fenêtre macOS native.
 
-## Première chose à faire sur votre Mac : valider le solveur réel
+## Vérifier AeroSandbox et les tests
 
-Les tests fournis n'utilisent PAS AeroSandbox. Avant de lancer un long calcul :
+Les tests aérodynamiques utilisent AeroSandbox réel. Avant de lancer un long calcul :
 
 1. Onglet Projet, bouton « Évaluer le design de départ » : doit retourner des valeurs plausibles
    (CL de croisière 0,2 à 0,5 ; finesse 10 à 25 ; marge statique de quelques %).
@@ -37,11 +37,11 @@ Les tests fournis n'utilisent PAS AeroSandbox. Avant de lancer un long calcul :
 
 | Fichier | Rôle |
 |---|---|
-| `droneopt/config.py` | 16 variables, mission, contraintes, objectifs, (dé)sérialisation |
-| `droneopt/geometry.py` | profil paramétrique, objet AeroSandbox, maillage STL |
+| `droneopt/config.py` | 11 variables smooth / 16 legacy, mission, contraintes, inventaire de masses, winglets |
+| `droneopt/geometry.py` | profil paramétrique, géométrie AeroSandbox, surfaces optionnelles de winglets, maillage STL |
 | `droneopt/structure.py` | masse : peau + semelles de longeron (résistance et rigidité), point fixe sur la masse |
 | `droneopt/aero.py` | traînée de profil par bandes, estimation du décrochage, 3 calculs VLM et trim par CG |
-| `droneopt/evaluate.py` | métriques, contraintes (11), objectifs |
+| `droneopt/evaluate.py` | métriques, contraintes (14, nouvelles contraintes optionnelles), objectifs |
 | `droneopt/optimizer.py` | NSGA-II parallèle, historique complet, arrêt propre |
 | `droneopt/selection.py` | front de Pareto, filtres, classement selon vos priorités |
 | `app.py` | interface : Projet, Optimisation, Compromis, Export |
@@ -55,6 +55,11 @@ Les tests fournis n'utilisent PAS AeroSandbox. Avant de lancer un long calcul :
   validez les finalistes par CFD ou soufflerie.
 - **Structure** : modèle simplifié, à étalonner sur vos matériaux (`Mission` : masse surfacique, contrainte, module, majoration).
   Sans cet étalonnage, l'optimiseur favorisera des envergures trop grandes.
+- **Masses et centrage** : le panneau « Bilan de masse & centrage » permet de saisir les composants et leurs coordonnées.
+  Les valeurs initiales et la masse des winglets sont des `[HYPOTHÈSE PROVISOIRE]`; elles ne prouvent pas que la batterie
+  ou l'avionique peuvent être installées à ces positions. N'activez la contrainte de CG physique qu'avec un inventaire mesuré.
+- **Winglets** : optionnels et désactivés par défaut pour préserver les anciens jobs. En mode smooth, leur activation ajoute
+  deux surfaces VLM et active le seuil `Cn_beta >= 0,001/rad`; le modèle ne comprend toujours ni fuselage ni empennage séparé.
 - **Vitesse max** : aile seule, gouvernes supposées compensant le moment, sans traînée de braquage.
 - Les formes que l'optimiseur trouve exploitent le modèle : validez toujours les 3 à 5 finalistes avec un autre outil (XFoil/AVL, puis SU2).
 
