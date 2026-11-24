@@ -21,17 +21,6 @@ python run_desktop.py
 
 Cette commande lance Streamlit comme serveur local invisible et ouvre l'application dans une fenêtre macOS native.
 
-## Première chose à faire sur votre Mac : valider le solveur réel
-
-Les tests fournis n'utilisent PAS AeroSandbox. Avant de lancer un long calcul :
-
-1. Onglet Projet, bouton « Évaluer le design de départ » : doit retourner des valeurs plausibles
-   (CL de croisière 0,2 à 0,5 ; finesse 10 à 25 ; marge statique de quelques %).
-2. Si une erreur apparaît, elle est affichée telle quelle. Les points les plus probables : noms de clés
-   renvoyées par `VortexLatticeMethod.run()` (`aero.py`, fonction `_vlm`) et signature des constructeurs
-   selon votre version d'AeroSandbox.
-3. Vérifiez le signe de Cm / de la marge statique sur un cas connu (aile à flèche positive et vrillage négatif :
-   marge statique positive attendue).
 
 ## Architecture
 
