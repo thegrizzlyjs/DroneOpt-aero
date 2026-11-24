@@ -10,6 +10,7 @@ from droneopt.config import JobConfig, default_vector
 from droneopt.validation import (
     build_native_airplane,
     directional_stability,
+    _markdown_report,
     sensitivity_analysis,
     validate_design,
 )
@@ -40,6 +41,14 @@ def test_independent_validation_returns_real_vlm_polar_and_derivatives():
     assert np.isfinite(report["stability"]["cn_beta_per_rad"])
     assert abs(report["cruise"]["cm_about_required_cg"]) < 1e-8
     assert report["cg_mass_balance"]["status"] == "not_verifiable"
+    markdown = _markdown_report({
+        **report,
+        "source": {"run_dir": "test-run", "criterion": "endurance"},
+        "sensitivity": sensitivity_analysis(
+            default_vector("smooth"), job, 1.8, vstall_ms=8.0, baseline=report
+        ),
+    })
+    assert "Cn_beta" in markdown and "Indéterminé" in markdown
 
 
 def test_sensitivity_reports_requested_performance_changes():

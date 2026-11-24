@@ -440,12 +440,120 @@ def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray
     return job, x, float(row["mass_kg"]), float(row["vstall_ms"])
 
 
+def _markdown_report(report: dict) -> str:
+    stability = report["stability"]
+    cruise = report["cruise"]
+    summary = report["polar_summary"]
+    cg = report["cg_mass_balance"]
+    sensitivity = report["sensitivity"]
+    cn_beta = stability["cn_beta_per_rad"]
+    is_fragile = bool(
+        stability["cn_beta_warning"]
+        or max(
+            abs(row["endurance_change_percent"])
+            for row in sensitivity["scenarios"]
+            if row["parameter"] in {"mass", "parasite_drag"}
+        ) > 5.0
+    )
+    if cg["status"] == "not_verifiable":
+        cg_result = (
+            "**Indéterminé :** aucun inventaire réel des masses et positions n'a été fourni. "
+            "Le CG aérodynamique requis est calculé, mais la faisabilité du placement de la "
+            "batterie et du CG réel ne peut pas être conclue."
+        )
+    elif cg["status"] == "mass_mismatch":
+        cg_result = (
+            "**Non validé :** la somme des masses renseignées ne correspond pas à la masse "
+            "du design à ±1 %."
+        )
+    elif cg.get("battery_position_feasible"):
+        cg_result = "**Compatible selon le bilan saisi :** le CG calculé est dans la plage déclarée."
+    else:
+        cg_result = "**Incompatible selon le bilan saisi :** le CG ou le composant mobile sort de la plage."
+
+    lines = [
+        "# Rapport de validation et de robustesse",
+        "",
+        f"- **Moteur :** {report['engine']}",
+        f"- **Run :** `{report['source']['run_dir']}` (critère `{report['source']['criterion']}`)",
+        f"- **Aile :** envergure {report['design']['span_m']:.3f} m, "
+        f"surface {report['design']['area_m2']:.3f} m², "
+        f"CMA {report['design']['mac_m']:.3f} m, "
+        f"masse {report['design']['mass_kg']:.3f} kg",
+        "",
+        "## Validation aérodynamique indépendante",
+        "",
+        f"- Au point de croisière (V={cruise['speed_m_s']:.1f} m/s), "
+        f"CL={cruise['cl_required']:.4f}, α={cruise['alpha_deg']:.3f}°.",
+        f"- Cm au repère aérodynamique : {cruise['cm_about_aerodynamic_reference']:.6f}; "
+        f"Cm transféré au CG d'équilibre : {cruise['cm_about_required_cg']:.3g}.",
+        f"- Cm_alpha au CG requis : {stability['cm_alpha_per_rad']:.6f}/rad; "
+        f"marge statique : {100 * stability['static_margin_mac']:.2f} % CMA.",
+        f"- Cn_beta : **{cn_beta:.7f}/rad** "
+        f"({'alerte : inférieur à 0,001/rad' if stability['cn_beta_warning'] else 'au-dessus du seuil 0,001/rad'}).",
+        "- Le VLM d'une aile seule ne comprend ni dérive ni fuselage : cette faible valeur "
+        "positive confirme une stabilité directionnelle marginale dans le modèle analysé.",
+        f"- Finesse maximale de la polaire : {summary['max_cl_cd']:.2f} à "
+        f"α={summary['alpha_at_max_cl_cd_deg']:.2f}°. Le Cx total additionne le CD du VLM "
+        f"et une estimation séparée de traînée parasite (CD0={cruise['cd0_model']:.5f}); "
+        "ce n'est pas une polaire visqueuse CFD.",
+        "",
+        "## Faisabilité du centrage",
+        "",
+        f"- CG aérodynamique requis : x={stability['required_cg_x_m']:.5f} m.",
+        f"- Plage indicative de 15–30 % CMA : "
+        f"[{summary['stable_cg_range_m'][0]:.5f}, {summary['stable_cg_range_m'][1]:.5f}] m.",
+        f"- {cg_result}",
+        "- Pour vérifier le montage réel, fournir `--mass-breakdown` avec les masses et "
+        "positions longitudinales des composants; le composant mobile (par exemple la batterie) "
+        "peut préciser `x_bounds_m`.",
+        "",
+        "## Sensibilité",
+        "",
+        "| Perturbation | Autonomie (min) | Δ autonomie | V endurance (m/s) | Δ V | Marge statique (% CMA) |",
+        "|---|---:|---:|---:|---:|---:|",
+        f"| Référence | {sensitivity['baseline']['endurance_min']:.2f} | — | "
+        f"{sensitivity['baseline']['v_endurance_m_s']:.2f} | — | "
+        f"{100 * sensitivity['baseline']['static_margin_mac']:.2f} |",
+    ]
+    for row in sensitivity["scenarios"]:
+        lines.append(
+            f"| {row['scenario']} | {row['endurance_min']:.2f} | "
+            f"{row['endurance_change_percent']:+.2f} % | "
+            f"{row['v_endurance_m_s']:.2f} | {row['v_endurance_change_percent']:+.2f} % | "
+            f"{100 * row['static_margin_mac']:.2f} |"
+        )
+    lines.extend([
+        "",
+        "Les variations de CG ne modifient pas l'autonomie dans ce modèle sans gouvernes ni "
+        "traînée de compensation; elles ne font que déplacer la marge statique.",
+        "",
+        f"## Bilan",
+        "",
+        f"**Design {'fragile' if is_fragile else 'robuste dans les perturbations testées'}** : "
+        + (
+            "Cn_beta est sous le seuil d'alerte et les perturbations de masse/traînée produisent "
+            "des variations d'autonomie significatives."
+            if is_fragile else
+            "les sensibilités testées restent contenues et Cn_beta dépasse le seuil d'alerte."
+        ),
+        "Cette conclusion est limitée au modèle VLM et aux estimations de traînée/masse décrites "
+        "ci-dessus; elle ne remplace ni une validation physique du centrage, ni un essai en vol.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def _write_outputs(report: dict, output_dir: Path) -> None:
     import matplotlib.pyplot as plt
 
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "validation_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False),
+        encoding="utf-8",
+    )
+    (output_dir / "validation_report.md").write_text(
+        _markdown_report(report),
         encoding="utf-8",
     )
     with (output_dir / "polar.csv").open("w", newline="", encoding="utf-8") as file:
