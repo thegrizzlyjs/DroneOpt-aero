@@ -32,6 +32,7 @@ from droneopt.service import (
     apply_bounds_rows,
     apply_mass_inventory_rows,
     bounds_table_rows,
+    evaluate_start_design,
     import_job_config_bytes,
     load_run_analysis,
     parse_progress_metrics,
@@ -139,6 +140,11 @@ def test_decode_and_planform_return_typed_dataclasses_with_mapping_compat():
 def test_service_layer_helpers_and_compromise_export(tmp_path: Path):
     """Service layer handles bounds, mass inventory, progress, compromise, and export."""
     job = JobConfig()
+    start_res = evaluate_start_design(job)
+    assert start_res["valid"]
+    assert isinstance(start_res["violated_constraints"], list)
+    assert all(isinstance(name, str) for name in start_res["violated_constraints"])
+
     rows = bounds_table_rows(job)
     assert len(rows) == 11
     assert apply_bounds_rows(job, rows) == []

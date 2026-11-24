@@ -43,24 +43,6 @@ def _nan_metrics() -> dict:
     return {k: float("nan") for k in METRIC_KEYS}
 
 
-def violated_constraints(g: np.ndarray, tol: float = 1e-9) -> list[tuple[str, float]]:
-    """Return constraint names and normalized violations exceeding tol."""
-    return [
-        (name, float(val))
-        for name, val in zip(CONSTRAINT_NAMES, g)
-        if np.isfinite(val) and float(val) > tol
-    ]
-
-
-def active_constraints(g: np.ndarray, tol: float = 0.02) -> list[str]:
-    """Return names of constraints whose normalized value is within tol of zero."""
-    return [
-        name
-        for name, val in zip(CONSTRAINT_NAMES, g)
-        if np.isfinite(val) and abs(float(val)) < tol
-    ]
-
-
 def min_power_speed(design: dict, job: JobConfig) -> float:
     """Find the minimum-power endurance speed within stall-margin bounds.
 

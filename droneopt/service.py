@@ -76,9 +76,7 @@ def evaluate_start_design(job: JobConfig) -> dict[str, Any]:
     x_start = job.start()
     result = evaluate_design(x_start, job)
     result["violated_constraints"] = (
-        [name for name, _ in violated_constraints(result["g"])]
-        if result.get("valid")
-        else []
+        violated_constraints(result["g"]) if result.get("valid") else []
     )
     return result
 
