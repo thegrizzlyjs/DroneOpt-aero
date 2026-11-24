@@ -269,7 +269,6 @@ def evaluate_design(x, job: JobConfig) -> dict:
             CLa_per_rad=a["CLa"], x_np_m=a["x_np"], x_cg_m=a["x_cg"],
             x_cg_frac_root=a["x_cg"] / float(d["chords"][0]),
             static_margin_pct=100.0 * a["static_margin"], CD0=CD0, CDi=CDi, CD=CD,
-            oswald=CL_endurance**2 / (np.pi * plan["AR"] * CDi) if CDi > 0 else float("nan"),
             finesse=CL_endurance / CD, drag_N=drag, power_W=power, endurance_min=endurance,
             v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
             cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
