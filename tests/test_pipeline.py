@@ -55,6 +55,7 @@ def test_evaluate_and_constraints_shapes():
     assert len(r["g"]) == N_CONS and len(r["F"]) == len(job.objectives)
     assert r["endurance_min"] > 0 and r["vstall_ms"] > 0
     assert r["v_endurance_ms"] == job.mission.v_cruise
+    assert np.isfinite(r["oswald"]) and r["oswald"] > 0
 
 
 def test_explicit_trim_metric_is_zero_by_construction():

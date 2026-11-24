@@ -1,0 +1,37 @@
+"""True AeroSandbox integration tests for independent post-optimization validation."""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+pytest.importorskip("aerosandbox")
+
+from droneopt.config import JobConfig, default_vector
+from droneopt.validation import build_native_airplane, directional_stability, validate_design
+
+
+def test_native_aerosandbox_unswept_wing_has_usable_cnb_and_warning():
+    """A no-sweep, no-fin wing is evaluated by AeroSandbox and flags weak Cn_beta."""
+    job = JobConfig(param_mode="smooth")
+    x = default_vector("smooth")
+    x[6:8] = 0.0
+    airplane, _, _, _ = build_native_airplane(x, job)
+
+    result = directional_stability(airplane, job, speed=16.0, alpha=4.0)
+    assert np.isfinite(result["cnb_per_rad"])
+    assert isinstance(result["warning"], bool)
+    if result["cnb_per_rad"] < 0.001:
+        assert result["warning"]
+
+
+def test_independent_validation_returns_real_vlm_polar_and_derivatives():
+    """Validation computes finite cruise trim and stability outputs with native VLM."""
+    job = JobConfig(param_mode="smooth")
+    report = validate_design(default_vector("smooth"), job, mass_kg=1.8, alpha_step_deg=2.0)
+
+    assert report["engine"] == "AeroSandbox VortexLatticeMethod"
+    assert len(report["polar"]) > 10
+    assert np.isfinite(report["stability"]["cm_alpha_per_rad"])
+    assert np.isfinite(report["stability"]["cn_beta_per_rad"])
+    assert abs(report["cruise"]["cm_about_required_cg"]) < 1e-8
+    assert report["cg_mass_balance"]["status"] == "not_verifiable"

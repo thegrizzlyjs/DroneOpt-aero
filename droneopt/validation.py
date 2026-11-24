@@ -1,0 +1,399 @@
+"""Independent post-optimization validation using native AeroSandbox VLM objects."""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+
+from .config import ETA, JobConfig, decode, keys_for, planform
+
+CN_BETA_WARNING_THRESHOLD = 0.001
+
+
+def _airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 80) -> np.ndarray:
+    """Build the design's cambered/reflexed section coordinates for AeroSandbox."""
+    beta = np.linspace(0.0, np.pi, n)
+    x = 0.5 * (1.0 - np.cos(beta))
+    yt = 5.0 * thickness * (
+        0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4
+    )
+    yc = 4.0 * camber * x * (1.0 - x) - 6.75 * reflex * x**2 * (1.0 - x)
+    dyc = 4.0 * camber * (1.0 - 2.0 * x) - 6.75 * reflex * (2.0 * x - 3.0 * x**2)
+    theta = np.arctan(dyc)
+    xu, yu = x - yt * np.sin(theta), yc + yt * np.cos(theta)
+    xl, yl = x + yt * np.sin(theta), yc - yt * np.cos(theta)
+    return np.column_stack((np.r_[xu[::-1], xl[1:]], np.r_[yu[::-1], yl[1:]]))
+
+
+def build_native_airplane(x: np.ndarray, job: JobConfig):
+    """Construct an AeroSandbox airplane directly from the decoded design."""
+    import aerosandbox as asb
+
+    design = decode(x, job.param_mode)
+    plan = planform(design)
+    airfoil = asb.Airfoil(
+        name="independent-validation-section",
+        coordinates=_airfoil_coordinates(
+            design["camber"], design["reflex"], job.mission.thickness_ratio
+        ),
+    )
+    sections = [
+        asb.WingXSec(
+            xyz_le=[float(plan["x_le"][i]), float(plan["y"][i]), 0.0],
+            chord=float(plan["c"][i]),
+            twist=float(design["twists"][i]),
+            airfoil=airfoil,
+        )
+        for i in range(len(ETA))
+    ]
+    wing = asb.Wing(name="Validation wing", symmetric=True, xsecs=sections)
+    x_ref = float(plan["x_mac_le"] + 0.25 * plan["mac"])
+    airplane = asb.Airplane(
+        name="Independent validation",
+        wings=[wing],
+        xyz_ref=[x_ref, 0.0, 0.0],
+    )
+    return airplane, design, plan, x_ref
+
+
+def _vlm(airplane, job: JobConfig, speed: float, alpha: float, beta: float) -> dict[str, float]:
+    """Run the real AeroSandbox VLM and extract scalar coefficients."""
+    import aerosandbox as asb
+
+    op_point = asb.OperatingPoint(
+        atmosphere=asb.Atmosphere(altitude=job.mission.altitude_m),
+        velocity=float(speed),
+        alpha=float(alpha),
+        beta=float(beta),
+    )
+    result = asb.VortexLatticeMethod(
+        airplane=airplane,
+        op_point=op_point,
+        spanwise_resolution=max(12, job.resolution.spanwise),
+        chordwise_resolution=max(8, job.resolution.chordwise),
+    ).run()
+    return {
+        key: float(np.asarray(result[key]).reshape(-1)[0])
+        for key in ("CL", "CD", "Cm", "Cn")
+    }
+
+
+def _parasite_cd0(plan: dict, job: JobConfig, speed: float) -> float:
+    """Estimate viscous and external parasite drag separately from the VLM."""
+    import aerosandbox as asb
+
+    atmosphere = asb.Atmosphere(altitude=job.mission.altitude_m)
+    rho = float(atmosphere.density())
+    mu = float(atmosphere.dynamic_viscosity())
+    y = np.linspace(0.0, plan["span"] / 2.0, 81)
+    chord = np.interp(y, plan["y"], plan["c"])
+    thickness = job.mission.thickness_ratio
+    form_factor = 1.0 + 2.0 * thickness + 60.0 * thickness**4
+    reynolds = np.clip(rho * speed * chord / mu, 2e4, None)
+    cf_laminar = 1.328 / np.sqrt(reynolds)
+    cf_turbulent = 0.455 / np.log10(reynolds) ** 2.58
+    cf = (
+        job.mission.laminar_fraction * cf_laminar
+        + (1.0 - job.mission.laminar_fraction) * cf_turbulent
+    )
+    wet_area_integral = 4.0 * (1.0 + 0.25 * thickness) * np.trapezoid(cf * chord, y)
+    return float(
+        form_factor * job.mission.excess_drag * wet_area_integral / plan["S"]
+        + job.mission.extra_cda_m2 / plan["S"]
+    )
+
+
+def directional_stability(airplane, job: JobConfig, speed: float, alpha: float,
+                          beta_step_deg: float = 1.0) -> dict:
+    """Estimate Cn_beta by a central finite difference of real VLM solutions."""
+    minus = _vlm(airplane, job, speed, alpha, -beta_step_deg)["Cn"]
+    plus = _vlm(airplane, job, speed, alpha, beta_step_deg)["Cn"]
+    cnb = (plus - minus) / np.radians(2.0 * beta_step_deg)
+    return {
+        "cnb_per_rad": float(cnb),
+        "warning": bool(cnb < CN_BETA_WARNING_THRESHOLD),
+        "warning_threshold_per_rad": CN_BETA_WARNING_THRESHOLD,
+    }
+
+
+def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: list[float],
+                  mass_breakdown: dict | None) -> dict:
+    if not mass_breakdown:
+        return {
+            "status": "not_verifiable",
+            "reason": "Aucun bilan de masses/positions des composants fourni.",
+            "battery_position_feasible": None,
+        }
+
+    components = mass_breakdown.get("components")
+    if not isinstance(components, list) or not components:
+        raise ValueError("Le bilan de masses doit contenir une liste non vide 'components'.")
+    total = sum(float(component["mass_kg"]) for component in components)
+    if total <= 0 or any(float(component["mass_kg"]) <= 0 for component in components):
+        raise ValueError("Toutes les masses de composants doivent être positives.")
+    mass_matches = abs(total - design_mass_kg) <= max(0.001, 0.01 * design_mass_kg)
+    movable = [component for component in components if "x_bounds_m" in component]
+    if len(movable) > 1:
+        raise ValueError("Un seul composant mobile est pris en charge pour le bilan de CG.")
+
+    result = {
+        "status": "mass_mismatch" if not mass_matches else "evaluated",
+        "component_mass_kg": float(total),
+        "design_mass_kg": float(design_mass_kg),
+        "mass_matches_design": bool(mass_matches),
+        "target_cg_m": float(target_cg_m),
+        "stable_cg_range_m": [float(v) for v in stable_range_m],
+        "battery_position_feasible": None,
+    }
+    if movable:
+        mobile = movable[0]
+        mobile_mass = float(mobile["mass_kg"])
+        fixed_moment = sum(
+            float(component["mass_kg"]) * float(component["x_m"])
+            for component in components if component is not mobile
+        )
+        required_x = (target_cg_m * total - fixed_moment) / mobile_mass
+        lower, upper = map(float, mobile["x_bounds_m"])
+        feasible = lower <= required_x <= upper
+        result.update(
+            movable_component=mobile.get("name", "composant mobile"),
+            required_movable_x_m=float(required_x),
+            movable_x_bounds_m=[lower, upper],
+            battery_position_feasible=bool(feasible),
+            achieved_cg_m=float((fixed_moment + mobile_mass * np.clip(required_x, lower, upper)) / total),
+        )
+    else:
+        if any("x_m" not in component for component in components):
+            raise ValueError("Chaque composant fixe doit définir sa position 'x_m'.")
+        x_cg = sum(
+            float(component["mass_kg"]) * float(component["x_m"])
+            for component in components
+        ) / total
+        result.update(
+            achieved_cg_m=float(x_cg),
+            battery_position_feasible=bool(stable_range_m[0] <= x_cg <= stable_range_m[1]),
+        )
+    result["achieved_cg_in_stable_range"] = bool(
+        stable_range_m[0] <= result["achieved_cg_m"] <= stable_range_m[1]
+    )
+    return result
+
+
+def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
+                    mass_breakdown: dict | None = None, alpha_range_deg: tuple[float, float] = (-8, 18),
+                    alpha_step_deg: float = 0.5) -> dict:
+    """Create an independent VLM polar, stability derivatives, and CG check."""
+    if not np.isfinite(mass_kg) or mass_kg <= 0:
+        raise ValueError("La masse du design doit être positive et finie.")
+    airplane, design, plan, x_ref = build_native_airplane(np.asarray(x, dtype=float), job)
+    rho = float(__import__("aerosandbox").Atmosphere(altitude=job.mission.altitude_m).density())
+    speed = float(job.mission.v_cruise)
+    q = 0.5 * rho * speed**2
+    cl_required = mass_kg * job.mission.g / (q * float(plan["S"]))
+    cd0_model = _parasite_cd0(plan, job, speed)
+    alphas = np.arange(alpha_range_deg[0], alpha_range_deg[1] + alpha_step_deg / 2, alpha_step_deg)
+    polar = [_vlm(airplane, job, speed, alpha, 0.0) for alpha in alphas]
+    cls = np.array([point["CL"] for point in polar])
+    cds_vlm = np.array([point["CD"] for point in polar])
+    cds = cds_vlm + cd0_model
+    cms = np.array([point["Cm"] for point in polar])
+    if cl_required < np.min(cls) or cl_required > np.max(cls):
+        raise ValueError(
+            f"CL de croisière requis ({cl_required:.4g}) hors de la polaire "
+            f"[{np.min(cls):.4g}, {np.max(cls):.4g}]."
+        )
+    alpha_trim = float(np.interp(cl_required, cls, alphas))
+    cruise_ref = _vlm(airplane, job, speed, alpha_trim, 0.0)
+    derivative_step_deg = 0.5
+    lower = _vlm(airplane, job, speed, alpha_trim - derivative_step_deg, 0.0)
+    upper = _vlm(airplane, job, speed, alpha_trim + derivative_step_deg, 0.0)
+    cla = (upper["CL"] - lower["CL"]) / np.radians(2 * derivative_step_deg)
+    cma = (upper["Cm"] - lower["Cm"]) / np.radians(2 * derivative_step_deg)
+    if cla <= 0:
+        raise ValueError(f"Pente CL_alpha non physique : {cla:.6g} par radian.")
+    x_np = x_ref - cma / cla * float(plan["mac"])
+    x_cg_required = x_ref - cruise_ref["Cm"] / cl_required * float(plan["mac"])
+    cma_about_required_cg = cma + cla * (x_cg_required - x_ref) / float(plan["mac"])
+    static_margin = (x_np - x_cg_required) / float(plan["mac"])
+    cnb = directional_stability(airplane, job, speed, alpha_trim)
+    beta_values = np.arange(-5.0, 5.01, 1.0)
+    beta_curve = [
+        {"beta_deg": float(beta), "Cn": _vlm(airplane, job, speed, alpha_trim, beta)["Cn"]}
+        for beta in beta_values
+    ]
+    positive = (cls > 0) & (cds > 0)
+    ld = np.divide(cls, cds, out=np.full_like(cls, np.nan), where=positive)
+    max_ld_idx = int(np.nanargmax(ld))
+    stable_range = [
+        float(plan["x_mac_le"] + 0.15 * plan["mac"]),
+        float(plan["x_mac_le"] + 0.30 * plan["mac"]),
+    ]
+    if mass_breakdown is None:
+        mass_breakdown = None
+
+    return {
+        "engine": "AeroSandbox VortexLatticeMethod",
+        "design": {
+            "span_m": float(plan["span"]),
+            "area_m2": float(plan["S"]),
+            "mac_m": float(plan["mac"]),
+            "aspect_ratio": float(plan["AR"]),
+            "mass_kg": float(mass_kg),
+        },
+        "cruise": {
+            "speed_m_s": speed,
+            "cl_required": float(cl_required),
+            "alpha_deg": alpha_trim,
+            "cm_about_aerodynamic_reference": float(cruise_ref["Cm"]),
+            "cm_about_required_cg": float(
+                cruise_ref["Cm"] + cl_required * (x_cg_required - x_ref) / plan["mac"]
+            ),
+            "cd0_model": cd0_model,
+            "cd_vlm": float(cruise_ref["CD"]),
+            "cd_total_model": float(cruise_ref["CD"] + cd0_model),
+        },
+        "stability": {
+            "cl_alpha_per_rad": float(cla),
+            "cm_alpha_about_reference_per_rad": float(cma),
+            "cm_alpha_per_rad": float(cma_about_required_cg),
+            "cn_beta_per_rad": cnb["cnb_per_rad"],
+            "cn_beta_warning": cnb["warning"],
+            "cn_beta_warning_threshold_per_rad": cnb["warning_threshold_per_rad"],
+            "neutral_point_x_m": float(x_np),
+            "required_cg_x_m": float(x_cg_required),
+            "static_margin_mac": float(static_margin),
+        },
+        "cg_mass_balance": _mass_balance(
+            float(mass_kg), float(x_cg_required), stable_range, mass_breakdown
+        ),
+        "polar_summary": {
+            "max_cl_cd": float(ld[max_ld_idx]),
+            "alpha_at_max_cl_cd_deg": float(alphas[max_ld_idx]),
+            "cl_at_max_cl_cd": float(cls[max_ld_idx]),
+            "cd_at_max_cl_cd": float(cds[max_ld_idx]),
+            "stable_cg_range_m": stable_range,
+        },
+        "polar": [
+            {
+                "alpha_deg": float(alpha),
+                "Cz": float(point["CL"]),
+                "Cx": float(cds[i]),
+                "CL": float(point["CL"]),
+                "CD": float(cds[i]),
+                "CD_VLM": float(cds_vlm[i]),
+                "CD0_model": cd0_model,
+                "Cm": float(point["Cm"]),
+                "Cn": float(point["Cn"]),
+                "CL_CD": float(ld[i]) if np.isfinite(ld[i]) else None,
+            }
+            for i, (alpha, point) in enumerate(zip(alphas, polar))
+        ],
+        "cn_beta_curve": beta_curve,
+        "geometry_stations": [
+            {
+                "y_m": float(plan["y"][i]),
+                "x_le_m": float(plan["x_le"][i]),
+                "chord_m": float(plan["c"][i]),
+                "twist_deg": float(design["twists"][i]),
+            }
+            for i in range(len(ETA))
+        ],
+        "mass_breakdown_input": mass_breakdown,
+    }
+
+
+def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray, float]:
+    import pandas as pd
+
+    job = JobConfig.from_json(str(run_dir / "job.json"))
+    history = pd.read_csv(run_dir / "history.csv")
+    candidates = history[history["valid"].astype(bool)]
+    if "feasible" in candidates:
+        feasible = candidates[candidates["feasible"].astype(bool)]
+        if not feasible.empty:
+            candidates = feasible
+    metric = {"endurance": "endurance_min", "vmax": "vmax_ms"}[criterion]
+    row = candidates.sort_values(metric, ascending=False).iloc[0]
+    x = np.array([row[key] for key in keys_for(job.param_mode)], dtype=float)
+    return job, x, float(row["mass_kg"])
+
+
+def _write_outputs(report: dict, output_dir: Path) -> None:
+    import matplotlib.pyplot as plt
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "validation_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False),
+        encoding="utf-8",
+    )
+    with (output_dir / "polar.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(report["polar"][0]))
+        writer.writeheader()
+        writer.writerows(report["polar"])
+
+    polar = report["polar"]
+    fig, ax = plt.subplots(figsize=(7.5, 5.0))
+    ax.plot([p["Cx"] for p in polar], [p["Cz"] for p in polar], color="#2540d9")
+    ax.set_xlabel("Cx / CD")
+    ax.set_ylabel("Cz / CL")
+    ax.set_title("Polaire indépendante AeroSandbox")
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(output_dir / "polar.png", dpi=180)
+    plt.close(fig)
+
+    stability = report["stability"]
+    beta_curve = report["cn_beta_curve"]
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4.5))
+    axes[0].plot(
+        [p["alpha_deg"] for p in polar],
+        [p["Cm"] for p in polar],
+        color="#2540d9",
+    )
+    axes[0].set(xlabel="Alpha (deg)", ylabel="Cm", title="Cm selon alpha")
+    axes[1].plot(
+        [p["beta_deg"] for p in beta_curve],
+        [p["Cn"] for p in beta_curve],
+        color="#0e8f7e",
+    )
+    axes[1].set(xlabel="Beta (deg)", ylabel="Cn", title="Cn selon beta")
+    fig.suptitle(
+        f"Cm_alpha={stability['cm_alpha_per_rad']:.4g}/rad · "
+        f"Cn_beta={stability['cn_beta_per_rad']:.4g}/rad"
+    )
+    for ax in axes:
+        ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(output_dir / "moments.png", dpi=180)
+    plt.close(fig)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--criterion", choices=("endurance", "vmax"), default="endurance")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--mass-breakdown", type=Path)
+    args = parser.parse_args(argv)
+    job, x, mass_kg = _select_design(args.run_dir, args.criterion)
+    breakdown = (
+        json.loads(args.mass_breakdown.read_text(encoding="utf-8"))
+        if args.mass_breakdown else None
+    )
+    report = validate_design(x, job, mass_kg, breakdown)
+    report["source"] = {
+        "run_dir": str(args.run_dir),
+        "criterion": args.criterion,
+        "selected_design_variables": dict(zip(keys_for(job.param_mode), map(float, x))),
+    }
+    output_dir = args.output_dir or args.run_dir / "independent_validation"
+    _write_outputs(report, output_dir)
+    print(json.dumps({key: value for key, value in report.items() if key != "polar"}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
