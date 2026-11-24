@@ -5,7 +5,7 @@ import struct
 
 import numpy as np
 
-from .config import decode, planform, ETA, WingletConfig
+from .config import AirfoilProfile, decode, planform, ETA, WingletConfig
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -20,16 +20,13 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     Returns:
         An (N, 2) array ordered from upper trailing edge to lower trailing edge.
     """
-    assert 0 <= camber <= 1
-    assert 0 <= reflex <= 1
-    assert thickness > 0
-    assert n >= 3
-    beta = np.linspace(0.0, np.pi, n)
+    profile = AirfoilProfile(camber=camber, reflex=reflex, thickness_ratio=thickness, n_points=n)
+    beta = np.linspace(0.0, np.pi, profile.n_points)
     x = 0.5 * (1.0 - np.cos(beta))
-    yt = 5.0 * thickness * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2
-                            + 0.2843 * x**3 - 0.1036 * x**4)
-    yc = 4.0 * camber * x * (1.0 - x) - 6.75 * reflex * x**2 * (1.0 - x)
-    dyc = 4.0 * camber * (1.0 - 2.0 * x) - 6.75 * reflex * (2.0 * x - 3.0 * x**2)
+    yt = 5.0 * profile.thickness_ratio * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2
+                                          + 0.2843 * x**3 - 0.1036 * x**4)
+    yc = 4.0 * profile.camber * x * (1.0 - x) - 6.75 * profile.reflex * x**2 * (1.0 - x)
+    dyc = 4.0 * profile.camber * (1.0 - 2.0 * x) - 6.75 * profile.reflex * (2.0 * x - 3.0 * x**2)
     th = np.arctan(dyc)
     xu, yu = x - yt * np.sin(th), yc + yt * np.cos(th)
     xl, yl = x + yt * np.sin(th), yc - yt * np.cos(th)
@@ -177,6 +174,21 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
             j2 = (j + 1) % N
             tris.append([ctr, ring[j2], ring[j]] if flip else [ctr, ring[j], ring[j2]])
     return np.array(tris)
+
+
+def planform_outline(x_vec, param_mode: str = "smooth") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build mirrored spanwise, leading-edge, and trailing-edge coordinates for a planform."""
+    p = planform(decode(x_vec, param_mode))
+    y = np.concatenate([-p.y[::-1], p.y[1:]])
+    le = np.concatenate([p.x_le[::-1], p.x_le[1:]])
+    te = le + np.concatenate([p.c[::-1], p.c[1:]])
+    return y, le, te
+
+
+def export_wing_stl(path: str, x_vec, mission, param_mode: str = "smooth") -> None:
+    """Generate and write a binary STL mesh for the given design vector."""
+    tris = wing_triangles(x_vec, mission, param_mode=param_mode)
+    write_stl(path, tris)
 
 
 def write_stl(path: str, tris: np.ndarray, scale: float = 1000.0) -> None:

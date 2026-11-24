@@ -1,0 +1,385 @@
+"""Service layer orchestrating configuration, evaluation, compromise analysis, and export.
+
+Keeps all numerical calculations, aerodynamic evaluations, mass-balance accounting,
+and file-system run orchestration out of the Streamlit UI layer (`app.py`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .config import (
+    EFFORT_PRESETS,
+    JobConfig,
+    OBJECTIVES,
+    infer_param_mode,
+    keys_for,
+    update_bounds_from_rows,
+    variables_for,
+    variables_near_bounds,
+)
+from .evaluate import active_constraints, evaluate_design, violated_constraints
+from .geometry import sections_table, wing_triangles, write_stl
+from .plots import METRIC_LABELS
+from .selection import apply_filters, pareto_front, rank_designs
+
+
+# --------------------------------------------------------------------------- #
+# Configuration & inventaire massique
+# --------------------------------------------------------------------------- #
+def import_job_config_bytes(raw_bytes: bytes) -> JobConfig:
+    """Decode UTF-8 JSON bytes and return a strictly validated JobConfig."""
+    import_data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(import_data, dict):
+        raise ValueError("Le fichier JSON doit contenir un objet de configuration.")
+    return JobConfig.from_dict(import_data)
+
+
+def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
+    """Build display rows for the design-variable bounds editor."""
+    rows: list[dict[str, Any]] = []
+    for v in variables_for(job.param_mode):
+        lo, hi, x0, fr = job.bounds_for(v.key)
+        rows.append(
+            dict(Variable=v.label, Unité=v.unit, Min=lo, Départ=x0, Max=hi, Figé=fr)
+        )
+    return rows
+
+
+def apply_bounds_rows(job: JobConfig, rows: list[dict[str, Any]]) -> list[str]:
+    """Validate and apply edited variable-bounds rows to job."""
+    return update_bounds_from_rows(job, rows)
+
+
+def apply_mass_inventory_rows(job: JobConfig, rows: list[dict[str, Any]]) -> str | None:
+    """Validate and apply edited component-inventory rows; return error message or None."""
+    try:
+        job.mass_breakdown.update_from_rows(rows)
+    except (KeyError, TypeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Évaluation du design de départ & gestion des runs
+# --------------------------------------------------------------------------- #
+def evaluate_start_design(job: JobConfig) -> dict[str, Any]:
+    """Evaluate the starting design vector and attach violated constraint names."""
+    x_start = job.start()
+    result = evaluate_design(x_start, job)
+    result["violated_constraints"] = (
+        [name for name, _ in violated_constraints(result["g"])]
+        if result.get("valid")
+        else []
+    )
+    return result
+
+
+def list_run_dirs(runs_root: Path) -> list[Path]:
+    """List optimization-run directories in reverse-creation order."""
+    if not runs_root.exists():
+        return []
+    return sorted(
+        [p for p in runs_root.iterdir() if p.is_dir() and (p / "job.json").exists()],
+        reverse=True,
+    )
+
+
+def list_completed_runs(runs_root: Path) -> list[Path]:
+    """List run directories that have produced an optimization history CSV."""
+    return [d for d in list_run_dirs(runs_root) if (d / "history.csv").exists()]
+
+
+def read_progress(run_dir: Path) -> dict[str, Any] | None:
+    """Read a run's progress JSON if it exists and is valid."""
+    f = run_dir / "progress.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def read_run_log_tail(run_dir: Path, max_chars: int = 1500) -> str:
+    """Return the trailing characters of a run's log.txt if present."""
+    log = run_dir / "log.txt"
+    if not log.exists():
+        return ""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-max_chars:] if text.strip() else ""
+
+
+def parse_progress_metrics(progress: dict[str, Any]) -> dict[str, Any]:
+    """Compute display-ready progress metrics from raw progress.json content."""
+    gen = int(progress.get("gen", 0))
+    n_gen = max(1, int(progress.get("n_gen", 1)))
+    status = str(progress.get("status", ""))
+    detail = status.split(":", 1)[1].strip() if ":" in status else status
+    return {
+        "gen": gen,
+        "n_gen": n_gen,
+        "fraction": min(1.0, gen / n_gen),
+        "evals": int(progress.get("evals", 0)),
+        "n_valid": int(progress.get("n_valid", 0)),
+        "n_feasible": int(progress.get("n_feasible", 0)),
+        "elapsed_min": float(progress.get("elapsed_s", 0.0)) / 60.0,
+        "status": status,
+        "detail": detail,
+    }
+
+
+def launch_optimization_run(
+    job: JobConfig,
+    effort_name: str,
+    runs_root: Path,
+    project_root: Path,
+) -> str:
+    """Apply effort preset, persist job.json, and spawn the background optimizer."""
+    if effort_name in EFFORT_PRESETS:
+        job.apply_effort_preset(effort_name)
+    slug = "".join(ch for ch in job.name.lower() if ch.isalnum())[:20] or "projet"
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    run_dir = runs_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    job.to_json(str(run_dir / "job.json"))
+    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", PYTHONPATH=str(project_root))
+    with open(run_dir / "log.txt", "w", encoding="utf-8") as log_file:
+        subprocess.Popen(
+            [sys.executable, "-m", "droneopt.run", str(run_dir / "job.json"), str(run_dir)],
+            cwd=str(project_root),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return run_id
+
+
+def request_stop_run(run_dir: Path) -> None:
+    """Write the STOP sentinel file to gracefully stop an active run."""
+    (run_dir / "STOP").write_text("stop", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Analyse des compromis (Pareto, sélection, ré-évaluation)
+# --------------------------------------------------------------------------- #
+SLIDER_METRICS = (
+    "endurance_min",
+    "vstall_ms",
+    "vmax_ms",
+    "mass_kg",
+    "span_m",
+    "static_margin_pct",
+)
+
+
+def load_run_analysis(run_dir: Path, hist: pd.DataFrame) -> dict[str, Any]:
+    """Prepare Pareto front, baseline design, and infeasible diagnostics for a run."""
+    rjob = JobConfig.from_json(str(run_dir / "job.json"))
+    history_param_mode = infer_param_mode(hist.columns, rjob.param_mode)
+    if history_param_mode != rjob.param_mode:
+        rjob.param_mode = history_param_mode
+    run_var_keys = keys_for(history_param_mode)
+    base_row = hist.iloc[0].to_dict() if len(hist) else None
+    base_valid = bool(base_row and base_row.get("valid"))
+    base_x = (
+        np.array([base_row[k] for k in run_var_keys], dtype=float)
+        if base_row and all(k in base_row for k in run_var_keys)
+        else None
+    )
+
+    feasible = hist[hist["feasible"]]
+    infeasible_info: dict[str, Any] = {"best_gmax": None, "top_errors": []}
+    if feasible.empty:
+        if "gmax" in hist and len(hist):
+            valid = hist[hist["valid"]]
+            if len(valid):
+                best_row = valid.sort_values("gmax").iloc[0]
+                infeasible_info["best_gmax"] = round(float(best_row["gmax"]), 3)
+            errs = hist[~hist["valid"]]["error"].dropna().value_counts().head(3)
+            infeasible_info["top_errors"] = [(str(e), int(n)) for e, n in errs.items()]
+        return {
+            "run_dir": run_dir,
+            "job": rjob,
+            "hist": hist,
+            "run_var_keys": run_var_keys,
+            "base_row": base_row,
+            "base_valid": base_valid,
+            "base_x": base_x,
+            "feasible": feasible,
+            "front": pd.DataFrame(),
+            "infeasible_info": infeasible_info,
+            "slider_ranges": [],
+        }
+
+    front = pareto_front(hist, rjob.objectives)
+    slider_ranges: list[dict[str, Any]] = []
+    for key in SLIDER_METRICS:
+        lab, unit, _ = METRIC_LABELS.get(key, (key, "", 2))
+        lo_all, hi_all = float(front[key].min()), float(front[key].max())
+        if hi_all - lo_all < 1e-9:
+            continue
+        slider_ranges.append(
+            {
+                "key": key,
+                "label": f"{lab} ({unit})" if unit else lab,
+                "lo": lo_all,
+                "hi": hi_all,
+            }
+        )
+
+    return {
+        "run_dir": run_dir,
+        "job": rjob,
+        "hist": hist,
+        "run_var_keys": run_var_keys,
+        "base_row": base_row,
+        "base_valid": base_valid,
+        "base_x": base_x,
+        "feasible": feasible,
+        "front": front,
+        "infeasible_info": infeasible_info,
+        "slider_ranges": slider_ranges,
+    }
+
+
+def select_compromise(
+    analysis: dict[str, Any],
+    weights: dict[str, float],
+    method: str,
+    limits: dict[str, tuple[float, float]],
+) -> dict[str, Any] | None:
+    """Filter Pareto front, rank designs, recompute VLM/mass balance, and format outputs."""
+    front: pd.DataFrame = analysis["front"]
+    sel = apply_filters(front, limits)
+    if sel.empty:
+        return None
+
+    rjob: JobConfig = analysis["job"]
+    objs = rjob.objectives
+    run_var_keys: list[str] = analysis["run_var_keys"]
+    base_row = analysis["base_row"]
+    base_valid: bool = analysis["base_valid"]
+    feasible: pd.DataFrame = analysis["feasible"]
+
+    ranked = rank_designs(sel, objs, weights, method)
+    best = ranked.iloc[0].to_dict()
+    chosen_x = np.array([best[k] for k in run_var_keys], dtype=float)
+    recomputed = evaluate_design(chosen_x, rjob)
+
+    endurance_delta_pct: float | None = None
+    if base_valid and base_row and base_row.get("endurance_min"):
+        endurance_delta_pct = (
+            float(best["endurance_min"]) / float(base_row["endurance_min"]) - 1.0
+        ) * 100.0
+
+    mass_inventory_rows: list[dict[str, Any]] = []
+    if rjob.mass_breakdown.enabled:
+        mass_inventory_rows = rjob.mass_breakdown.to_rows()
+        if rjob.winglets.enabled:
+            mass_inventory_rows.append(
+                {
+                    "Composant": "Winglets (estimation provisoire)",
+                    "Masse (kg)": recomputed["winglet_mass_kg"],
+                    "X (m)": np.nan,
+                    "Y (m)": 0.0,
+                    "Z (m)": np.nan,
+                }
+            )
+
+    near_bounds = variables_near_bounds(rjob, chosen_x)
+    active = active_constraints(recomputed["g"])
+    degrades_endurance = bool(
+        base_valid
+        and base_row is not None
+        and float(best["endurance_min"]) < float(base_row["endurance_min"])
+    )
+
+    axes = [OBJECTIVES[k]["metric"] for k in objs]
+    ax_opts = list(METRIC_LABELS)
+    feasible_sample = feasible.sample(min(1500, len(feasible)), random_state=0)
+
+    top = ranked.head(5)
+    show = ["rang"] + [OBJECTIVES[k]["metric"] for k in objs] + [
+        "mass_kg",
+        "span_m",
+        "area_m2",
+        "aspect_ratio",
+    ]
+    show = list(dict.fromkeys(show))
+    top_df = top[show].rename(
+        columns={k: METRIC_LABELS[k][0] if k in METRIC_LABELS else k for k in show}
+    ).round(2)
+
+    return {
+        "sel": sel,
+        "ranked": ranked,
+        "best": best,
+        "chosen_x": chosen_x,
+        "chosen_state": {
+            "best": best,
+            "run": analysis["run_dir"].name,
+            "x": [float(v) for v in chosen_x],
+            "job": rjob.to_dict(),
+        },
+        "recomputed": recomputed,
+        "endurance_delta_pct": endurance_delta_pct,
+        "mass_inventory_rows": mass_inventory_rows,
+        "near_bounds": near_bounds,
+        "active_constraints": active,
+        "degrades_endurance": degrades_endurance,
+        "default_axes": {
+            "opts": ax_opts,
+            "x_idx": ax_opts.index(axes[0]),
+            "y_idx": ax_opts.index(axes[1]),
+            "c_idx": ax_opts.index(axes[min(2, len(axes) - 1)]),
+        },
+        "feasible_sample": feasible_sample,
+        "top_df": top_df,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Préparation de l'export (JSON, CSV, STL)
+# --------------------------------------------------------------------------- #
+def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, Any]:
+    """Generate JSON, CAD section CSV, and STL mesh bytes for the selected design."""
+    x = np.array(chosen["x"], dtype=float)
+    rjob = JobConfig.from_dict(chosen["job"])
+    best = chosen["best"]
+
+    design_json = json.dumps(
+        {
+            "variables": {k: float(v) for k, v in zip(keys_for(rjob.param_mode), x)},
+            "metriques": {
+                k: (None if (isinstance(v, float) and not np.isfinite(v)) else v)
+                for k, v in best.items()
+                if k in METRIC_LABELS or k in ("static_margin_pct", "x_cg_m", "x_np_m")
+            },
+            "mission": rjob.mission.__dict__,
+            "contraintes": rjob.constraints.__dict__,
+        },
+        indent=2,
+        ensure_ascii=False,
+        default=float,
+    )
+    secs_df = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
+    stl_path = runs_root / chosen["run"] / "aile.stl"
+    write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
+    return {
+        "design_json": design_json,
+        "sections_df": secs_df,
+        "sections_csv": secs_df.to_csv(index=False),
+        "stl_bytes": stl_path.read_bytes(),
+        "cg_mm": float(best["x_cg_m"]) * 1000.0,
+    }

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, asdict, fields, field
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -11,6 +12,173 @@ import numpy as np
 ETA = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
 
 trapz = getattr(np, "trapezoid", None) or np.trapz
+
+ParamMode = Literal["smooth", "legacy"]
+EnduranceSpeedMode = Literal["fixed", "optimal"]
+StructureMode = Literal["estimated", "manual"]
+
+
+def _require_finite(value: float, name: str) -> float:
+    """Validate that a numeric value is finite and return it as float."""
+    val = float(value)
+    if not np.isfinite(val):
+        raise ValueError(f"{name} doit être un nombre fini.")
+    return val
+
+
+def _require_positive(value: float, name: str) -> float:
+    """Validate that a numeric value is strictly positive and finite."""
+    val = _require_finite(value, name)
+    if val <= 0.0:
+        raise ValueError(f"{name} doit être strictement positif.")
+    return val
+
+
+def _require_non_negative(value: float, name: str) -> float:
+    """Validate that a numeric value is non-negative and finite."""
+    val = _require_finite(value, name)
+    if val < 0.0:
+        raise ValueError(f"{name} doit être positif ou nul.")
+    return val
+
+
+def _require_range(
+    value: float,
+    lo: float,
+    hi: float,
+    name: str,
+    *,
+    inclusive_lo: bool = True,
+    inclusive_hi: bool = True,
+) -> float:
+    """Validate that a finite numeric value lies within [lo, hi] (or open bounds)."""
+    val = _require_finite(value, name)
+    ok_lo = val >= lo if inclusive_lo else val > lo
+    ok_hi = val <= hi if inclusive_hi else val < hi
+    if not (ok_lo and ok_hi):
+        left = "[" if inclusive_lo else "]"
+        right = "]" if inclusive_hi else "["
+        raise ValueError(f"{name} doit être dans {left}{lo}, {hi}{right}.")
+    return val
+
+
+class _MappingDataclassMixin(Mapping[str, Any]):
+    """Read-only mapping interface over dataclass fields for backward compatibility."""
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.__dataclass_fields__:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.__dataclass_fields__)
+
+    def __len__(self) -> int:
+        return len(self.__dataclass_fields__)
+
+
+class _DictAccessMixin:
+    """Provide read-only mapping-style access on typed dataclasses for compatibility."""
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and hasattr(self, key)
+
+
+@dataclass(frozen=True)
+class AirfoilProfile(_DictAccessMixin):
+    """Strict specification for a cambered reflex airfoil section."""
+
+    camber: float
+    reflex: float
+    thickness_ratio: float = 0.1008
+    n_points: int = 60
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.camber) or not 0.0 <= self.camber <= 1.0:
+            raise ValueError(f"La cambrure du profil doit être comprise entre 0 et 1 (reçu {self.camber}).")
+        if not np.isfinite(self.reflex) or not 0.0 <= self.reflex <= 1.0:
+            raise ValueError(f"Le réflexe du profil doit être compris entre 0 et 1 (reçu {self.reflex}).")
+        if not np.isfinite(self.thickness_ratio) or not 0.0 < self.thickness_ratio < 1.0:
+            raise ValueError(f"L'épaisseur relative doit être dans ]0, 1[ (reçu {self.thickness_ratio}).")
+        if not isinstance(self.n_points, (int, np.integer)) or int(self.n_points) < 3:
+            raise ValueError(f"Le nombre de points du profil doit être >= 3 (reçu {self.n_points}).")
+        object.__setattr__(self, "camber", float(self.camber))
+        object.__setattr__(self, "reflex", float(self.reflex))
+        object.__setattr__(self, "thickness_ratio", float(self.thickness_ratio))
+        object.__setattr__(self, "n_points", int(self.n_points))
+
+
+@dataclass(frozen=True)
+class WingDesign(_DictAccessMixin):
+    """Strict decoded wing geometry and airfoil section parameters."""
+
+    span: float
+    chords: np.ndarray
+    sweeps: np.ndarray
+    twists: np.ndarray
+    camber: float
+    reflex: float
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.span) or self.span <= 0.0:
+            raise ValueError(f"L'envergure doit être strictement positive et finie (reçu {self.span}).")
+        chords = np.asarray(self.chords, dtype=float)
+        sweeps = np.asarray(self.sweeps, dtype=float)
+        twists = np.asarray(self.twists, dtype=float)
+        if chords.shape != (5,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
+            raise ValueError("Les 5 cordes doivent être strictement positives et finies.")
+        if sweeps.shape != (4,) or not np.all(np.isfinite(sweeps)) or not np.all((-89.0 < sweeps) & (sweeps < 89.0)):
+            raise ValueError("Les 4 flèches doivent être finies et comprises dans ]-89°, 89°[.")
+        if twists.shape != (5,) or not np.all(np.isfinite(twists)) or not np.all((-45.0 <= twists) & (twists <= 45.0)):
+            raise ValueError("Les 5 vrillages doivent être finis et compris entre -45° et 45°.")
+        AirfoilProfile(camber=float(self.camber), reflex=float(self.reflex))
+        object.__setattr__(self, "span", float(self.span))
+        object.__setattr__(self, "chords", chords)
+        object.__setattr__(self, "sweeps", sweeps)
+        object.__setattr__(self, "twists", twists)
+        object.__setattr__(self, "camber", float(self.camber))
+        object.__setattr__(self, "reflex", float(self.reflex))
+
+
+@dataclass(frozen=True)
+class Planform(_DictAccessMixin):
+    """Derived wing planform coordinates and aerodynamic reference quantities."""
+
+    y: np.ndarray
+    c: np.ndarray
+    x_le: np.ndarray
+    S: float
+    mac: float
+    x_mac_le: float
+    span: float
+    AR: float
+    taper: float
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("S", self.S),
+            ("mac", self.mac),
+            ("span", self.span),
+            ("AR", self.AR),
+            ("taper", self.taper),
+        ):
+            if not np.isfinite(val) or val <= 0.0:
+                raise ValueError(f"La grandeur géométrique {name} doit être strictement positive et finie.")
+        if not np.isfinite(self.x_mac_le):
+            raise ValueError("x_mac_le doit être fini.")
+        for name in ("y", "c", "x_le"):
+            arr = np.asarray(getattr(self, name), dtype=float)
+            if arr.ndim != 1 or len(arr) != len(ETA) or not np.all(np.isfinite(arr)):
+                raise ValueError(f"Le tableau {name} de la géométrie en plan est invalide.")
+            object.__setattr__(self, name, arr)
+        if not np.all(self.c > 0.0):
+            raise ValueError("Toutes les cordes du planform doivent être strictement positives.")
 
 
 # --------------------------------------------------------------------------- #
@@ -37,6 +205,139 @@ class Variable:
     hi: float
     default: float
     group: str
+
+    def __post_init__(self) -> None:
+        if not self.key:
+            raise ValueError("La clé d'une variable ne peut pas être vide.")
+        lo = _require_finite(self.lo, f"{self.key}.lo")
+        hi = _require_finite(self.hi, f"{self.key}.hi")
+        default = _require_finite(self.default, f"{self.key}.default")
+        if not (lo <= default <= hi):
+            raise ValueError(f"{self.key} : default ({default}) doit être entre {lo} et {hi}.")
+
+
+@dataclass(frozen=True)
+class AirfoilProfile:
+    """Strictly typed aerodynamic profile parameters."""
+
+    camber: float = 0.015
+    reflex: float = 0.010
+    thickness_ratio: float = 0.1008
+    cl_max_section: float = 1.12
+    laminar_fraction: float = 0.20
+    n_points: int = 60
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "camber", _require_range(self.camber, 0.0, 1.0, "camber"))
+        object.__setattr__(self, "reflex", _require_range(self.reflex, 0.0, 1.0, "reflex"))
+        object.__setattr__(
+            self,
+            "thickness_ratio",
+            _require_range(self.thickness_ratio, 0.0, 0.5, "thickness_ratio", inclusive_lo=False),
+        )
+        object.__setattr__(
+            self,
+            "cl_max_section",
+            _require_positive(self.cl_max_section, "cl_max_section"),
+        )
+        object.__setattr__(
+            self,
+            "laminar_fraction",
+            _require_range(self.laminar_fraction, 0.0, 1.0, "laminar_fraction"),
+        )
+        n_pts = int(self.n_points)
+        if n_pts < 3:
+            raise ValueError("n_points doit être >= 3.")
+        object.__setattr__(self, "n_points", n_pts)
+
+
+@dataclass(frozen=True)
+class WingDesign(_MappingDataclassMixin):
+    """Strictly typed decoded wing geometry and profile parameters."""
+
+    span: float
+    chords: np.ndarray
+    sweeps: np.ndarray
+    twists: np.ndarray
+    camber: float
+    reflex: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "span", _require_positive(self.span, "span"))
+        chords = np.asarray(self.chords, dtype=float)
+        if chords.shape != (5,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
+            raise ValueError("Les 5 cordes doivent être strictement positives et finies.")
+        sweeps = np.asarray(self.sweeps, dtype=float)
+        if sweeps.shape != (4,) or not np.all(np.isfinite(sweeps)) or not np.all((sweeps > -89.0) & (sweeps < 89.0)):
+            raise ValueError("Les 4 angles de flèche doivent être finis et compris entre -89° et 89°.")
+        twists = np.asarray(self.twists, dtype=float)
+        if twists.shape != (5,) or not np.all(np.isfinite(twists)) or not np.all((twists >= -45.0) & (twists <= 45.0)):
+            raise ValueError("Les 5 angles de vrillage doivent être finis et compris entre -45° et 45°.")
+        object.__setattr__(self, "chords", chords)
+        object.__setattr__(self, "sweeps", sweeps)
+        object.__setattr__(self, "twists", twists)
+        object.__setattr__(self, "camber", _require_range(self.camber, 0.0, 1.0, "camber"))
+        object.__setattr__(self, "reflex", _require_range(self.reflex, 0.0, 1.0, "reflex"))
+
+
+@dataclass(frozen=True)
+class Planform(_MappingDataclassMixin):
+    """Strictly typed planform coordinates and aerodynamic reference quantities."""
+
+    y: np.ndarray
+    c: np.ndarray
+    x_le: np.ndarray
+    S: float
+    mac: float
+    x_mac_le: float
+    span: float
+    AR: float
+    taper: float
+
+    def __post_init__(self) -> None:
+        y = np.asarray(self.y, dtype=float)
+        c = np.asarray(self.c, dtype=float)
+        x_le = np.asarray(self.x_le, dtype=float)
+        if y.shape != (5,) or c.shape != (5,) or x_le.shape != (5,):
+            raise ValueError("Les tableaux de stations de planform doivent avoir une longueur de 5.")
+        if not (np.all(np.isfinite(y)) and np.all(np.isfinite(c)) and np.all(np.isfinite(x_le))):
+            raise ValueError("Les coordonnées de planform doivent être finies.")
+        if not np.all(c > 0.0):
+            raise ValueError("Toutes les cordes du planform doivent être strictement positives.")
+        object.__setattr__(self, "y", y)
+        object.__setattr__(self, "c", c)
+        object.__setattr__(self, "x_le", x_le)
+        object.__setattr__(self, "S", _require_positive(self.S, "S"))
+        object.__setattr__(self, "mac", _require_positive(self.mac, "mac"))
+        object.__setattr__(self, "x_mac_le", _require_finite(self.x_mac_le, "x_mac_le"))
+        object.__setattr__(self, "span", _require_positive(self.span, "span"))
+        object.__setattr__(self, "AR", _require_positive(self.AR, "AR"))
+        object.__setattr__(self, "taper", _require_positive(self.taper, "taper"))
+
+
+@dataclass(frozen=True)
+class BoundSpec:
+    """Validated optimization bound specification for a single design variable."""
+
+    lo: float
+    hi: float
+    start: float
+    frozen: bool = False
+
+    def __post_init__(self) -> None:
+        lo = _require_finite(self.lo, "lo")
+        hi = _require_finite(self.hi, "hi")
+        start = _require_finite(self.start, "start")
+        if not (lo <= start <= hi):
+            raise ValueError(f"Plage de borne invalide : {lo} <= {start} <= {hi} non respecté.")
+        object.__setattr__(self, "lo", lo)
+        object.__setattr__(self, "hi", hi)
+        object.__setattr__(self, "start", start)
+        object.__setattr__(self, "frozen", bool(self.frozen))
+
+    def to_list(self) -> list[float | bool]:
+        """Convert to the [min, max, start, frozen] list format."""
+        return [self.lo, self.hi, self.start, self.frozen]
 
 
 def _build_legacy_variables() -> list[Variable]:
@@ -132,35 +433,40 @@ def default_vector(param_mode: str = "smooth") -> np.ndarray:
     return np.array([v.default for v in variables_for(param_mode)], dtype=float)
 
 
-def decode(x, param_mode: str = "smooth") -> dict:
-    """Decode an optimization vector into named geometric quantities.
+def decode(x, param_mode: str = "smooth") -> WingDesign:
+    """Decode an optimization vector into a validated WingDesign instance.
 
     Args:
         x: Sequence containing one value for each variable in VAR_KEYS.
+        param_mode: "smooth" or "legacy".
 
     Returns:
-        A dictionary describing span, chords, sweeps, twists, camber, and reflex.
+        A WingDesign describing span, chords, sweeps, twists, camber, and reflex.
 
     Raises:
-        AssertionError: If x does not contain exactly N_VAR values.
+        ValueError: If param_mode, vector length, or decoded geometry is invalid.
     """
-    assert param_mode in {"smooth", "legacy"}
+    if param_mode not in {"smooth", "legacy"}:
+        raise ValueError(f"Mode de paramétrisation invalide : {param_mode!r}")
     keys = keys_for(param_mode)
-    assert len(x) == len(keys), f"Expected {len(keys)} design variables, got {len(x)}"
+    if len(x) != len(keys):
+        raise ValueError(f"Expected {len(keys)} design variables, got {len(x)}")
     d = dict(zip(keys, (float(a) for a in x)))
     if param_mode == "smooth":
         c0 = d["c0"]
         ratios = np.array([d["r1"], d["r2"], d["r3"], d["r4"]], dtype=float)
-        assert np.all((ratios >= 0.65) & (ratios <= 1.0))
+        if not np.all(np.isfinite(ratios)) or not np.all((ratios >= 0.65) & (ratios <= 1.0)):
+            raise ValueError("Les rapports de corde doivent être finis et compris entre 0,65 et 1,0.")
         chords = np.empty(5, dtype=float)
         chords[0] = c0
         for i, ratio in enumerate(ratios, start=1):
             chords[i] = chords[i - 1] * ratio
-        assert np.all(np.diff(chords) <= 0.0)
+        if np.any(np.diff(chords) > 0.0):
+            raise ValueError("Les cordes doivent être décroissantes en mode lisse.")
         sweeps = np.linspace(d["sweep_inner"], d["sweep_outer"], 4)
         eta = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
         twists = d["tw_tip"] * eta**1.5
-        return dict(
+        return WingDesign(
             span=d["span"],
             chords=chords,
             sweeps=sweeps,
@@ -168,7 +474,7 @@ def decode(x, param_mode: str = "smooth") -> dict:
             camber=d["camber"] / 100.0,
             reflex=d["reflex"] / 100.0,
         )
-    return dict(
+    return WingDesign(
         span=d["span"],
         chords=np.array([d[f"c{i}"] for i in range(5)]),
         sweeps=np.array([d[f"sw{i}"] for i in range(1, 5)]),
@@ -178,33 +484,38 @@ def decode(x, param_mode: str = "smooth") -> dict:
     )
 
 
-def planform(design: dict) -> dict:
+def planform(design: WingDesign | dict) -> Planform:
     """Calculate planform area and aerodynamic reference quantities.
 
     Args:
-        design: Decoded geometry dictionary.
+        design: Decoded geometry dataclass or dictionary.
 
     Returns:
         Planform coordinates and derived span, area, MAC, sweep, and taper values.
     """
-    assert np.isfinite(design["span"]) and design["span"] > 0
-    assert len(design["chords"]) == 5
-    assert np.all(np.asarray(design["chords"]) > 0)
-    assert len(design["sweeps"]) == 4
-    h = design["span"] / 2.0
+    if isinstance(design, dict):
+        design = WingDesign(
+            span=design["span"],
+            chords=design["chords"],
+            sweeps=design["sweeps"],
+            twists=design.get("twists", np.zeros(5)),
+            camber=design.get("camber", 0.0),
+            reflex=design.get("reflex", 0.0),
+        )
+    h = design.span / 2.0
     y = ETA * h
-    c = design["chords"]
-    x_le = np.concatenate([[0.0], np.cumsum(np.tan(np.radians(design["sweeps"])) * np.diff(y))])
+    c = design.chords
+    x_le = np.concatenate([[0.0], np.cumsum(np.tan(np.radians(design.sweeps)) * np.diff(y))])
     yy = np.linspace(0.0, h, 201)
     cc = np.interp(yy, y, c)
     xx = np.interp(yy, y, x_le)
-    S = 2.0 * trapz(cc, yy)
-    mac = 2.0 / S * trapz(cc**2, yy)          # CMA = (1/S) * int_{-b/2}^{b/2} c^2 dy
-    x_mac_le = 2.0 / S * trapz(xx * cc, yy)
-    return dict(
+    S = float(2.0 * trapz(cc, yy))
+    mac = float(2.0 / S * trapz(cc**2, yy))          # CMA = (1/S) * int_{-b/2}^{b/2} c^2 dy
+    x_mac_le = float(2.0 / S * trapz(xx * cc, yy))
+    return Planform(
         y=y, c=c, x_le=x_le, S=S, mac=mac, x_mac_le=x_mac_le,
-        span=design["span"], AR=design["span"] ** 2 / S,
-        taper=c[-1] / c[0],
+        span=design.span, AR=float(design.span ** 2 / S),
+        taper=float(c[-1] / c[0]),
     )
 
 
@@ -243,6 +554,57 @@ class Mission:
     web_fraction: float = 0.25
     misc_fraction: float = 0.15
 
+    def __post_init__(self) -> None:
+        numeric_fields = (
+            self.fixed_mass_kg, self.battery_wh, self.battery_usable, self.v_cruise,
+            self.altitude_m, self.g, self.eta_total, self.p_avionics_w, self.p_max_elec_w,
+            self.thickness_ratio, self.laminar_fraction, self.excess_drag, self.extra_cda_m2,
+            self.cl_max_section, self.oswald_efficiency, self.ultimate_load_factor,
+            self.relief_factor, self.skin_density_kg_m2, self.cap_density, self.cap_sigma_pa,
+            self.cap_E_pa, self.cap_min_area_m2, self.max_tip_deflection, self.spar_knockdown,
+            self.web_fraction, self.misc_fraction,
+        )
+        if not all(np.isfinite(v) for v in numeric_fields):
+            raise ValueError("Tous les paramètres numériques de Mission doivent être finis.")
+        if self.fixed_mass_kg <= 0.0 or self.battery_wh <= 0.0 or not 0.0 < self.battery_usable <= 1.0:
+            raise ValueError("Masse fixe, capacité et fraction utile de batterie doivent être valides.")
+        if self.v_cruise <= 0.0 or self.endurance_speed_mode not in {"fixed", "optimal"}:
+            raise ValueError("Vitesse de croisière ou mode d'endurance invalide.")
+        if not 0.0 <= self.altitude_m < 44000.0 or self.g <= 0.0:
+            raise ValueError("Altitude ou gravité invalide.")
+        if not 0.0 < self.eta_total <= 1.0 or self.p_avionics_w < 0.0 or self.p_max_elec_w <= 0.0:
+            raise ValueError("Paramètres de propulsion invalides.")
+        if not 0.0 < self.thickness_ratio < 1.0 or not 0.0 <= self.laminar_fraction <= 1.0:
+            raise ValueError("Paramètres de profil (épaisseur / laminarité) invalides.")
+        if self.excess_drag <= 0.0 or self.extra_cda_m2 < 0.0 or self.cl_max_section <= 0.0:
+            raise ValueError("Paramètres aérodynamiques de mission invalides.")
+        if not 0.0 < self.oswald_efficiency <= 1.0:
+            raise ValueError("Le facteur d'Oswald doit être dans ]0, 1].")
+        if (
+            self.ultimate_load_factor <= 0.0
+            or not 0.0 <= self.relief_factor < 1.0
+            or self.skin_density_kg_m2 <= 0.0
+            or self.cap_density <= 0.0
+            or self.cap_sigma_pa <= 0.0
+            or self.cap_E_pa <= 0.0
+            or self.cap_min_area_m2 < 0.0
+            or self.max_tip_deflection <= 0.0
+            or self.spar_knockdown <= 0.0
+            or self.web_fraction < 0.0
+            or self.misc_fraction < 0.0
+        ):
+            raise ValueError("Paramètres structurels de mission invalides.")
+
+    def to_profile(self, camber: float = 0.0, reflex: float = 0.0) -> AirfoilProfile:
+        """Build a validated AirfoilProfile from mission aerodynamic properties."""
+        return AirfoilProfile(
+            camber=camber,
+            reflex=reflex,
+            thickness_ratio=self.thickness_ratio,
+            cl_max_section=self.cl_max_section,
+            laminar_fraction=self.laminar_fraction,
+        )
+
 
 @dataclass
 class MassComponent:
@@ -261,6 +623,17 @@ class MassComponent:
         values = (self.mass_kg, self.x_m, self.y_m, self.z_m)
         if not all(np.isfinite(value) for value in values) or self.mass_kg <= 0:
             raise ValueError("La masse doit être positive et toutes les coordonnées finies.")
+
+    def update(self, *, mass_kg: float, x_m: float, y_m: float, z_m: float) -> None:
+        """Update mass and coordinates with strict validation."""
+        new_mass = _require_positive(mass_kg, f"{self.name}.mass_kg")
+        new_x = _require_finite(x_m, f"{self.name}.x_m")
+        new_y = _require_finite(y_m, f"{self.name}.y_m")
+        new_z = _require_finite(z_m, f"{self.name}.z_m")
+        self.mass_kg = new_mass
+        self.x_m = new_x
+        self.y_m = new_y
+        self.z_m = new_z
 
 
 @dataclass
@@ -285,6 +658,8 @@ class BatteryComponent(MassComponent):
             raise ValueError("Les dimensions de la batterie doivent être positives et finies.")
         if not np.isfinite(self.x_min_m) or not np.isfinite(self.x_max_m):
             raise ValueError("Les limites de position batterie doivent être finies.")
+        if self.x_min_m < 0.0:
+            raise ValueError("La position minimale de la batterie ne peut pas être négative.")
         if self.x_min_m > self.x_max_m or not self.x_min_m <= self.x_m <= self.x_max_m:
             raise ValueError("Le centre de batterie doit respecter ses limites longitudinales.")
 
@@ -322,23 +697,61 @@ class MassBreakdown:
     manual_wing_structure_cg_z_m: float = 0.0
 
     def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validate inventory structure, component types, and battery/structure bounds."""
+        if not isinstance(self.battery, BatteryComponent):
+            raise ValueError("La batterie doit être une instance de BatteryComponent.")
+        for comp in (self.motor, self.esc, self.receiver, self.other, *self.servos):
+            if not isinstance(comp, MassComponent):
+                raise ValueError("Chaque composant de l'inventaire doit être un MassComponent.")
         if self.structure_mode not in {"estimated", "manual"}:
             raise ValueError("structure_mode doit être 'estimated' ou 'manual'.")
-        if self.structure_mode == "manual" and (
-            not np.isfinite(self.manual_wing_structure_mass_kg)
-            or self.manual_wing_structure_mass_kg <= 0
-        ):
-            raise ValueError("La masse structurelle manuelle doit être positive et finie.")
+        if not np.isfinite(self.manual_wing_structure_mass_kg) or self.manual_wing_structure_mass_kg < 0:
+            raise ValueError("La masse structurelle manuelle ne peut pas être négative ou non finie.")
+        if self.structure_mode == "manual" and self.manual_wing_structure_mass_kg <= 0:
+            raise ValueError("La masse structurelle manuelle doit être strictement positive en mode manuel.")
         if not all(np.isfinite(value) for value in (
             self.manual_wing_structure_cg_x_m,
             self.manual_wing_structure_cg_y_m,
             self.manual_wing_structure_cg_z_m,
         )):
             raise ValueError("Le CG structurel manuel doit être fini.")
+        if not np.isfinite(self.battery.x_min_m) or not np.isfinite(self.battery.x_max_m):
+            raise ValueError("Les limites de position batterie doivent être finies.")
+        if self.battery.x_min_m < 0.0 or self.battery.x_min_m > self.battery.x_max_m:
+            raise ValueError("La plage longitudinale de la batterie est invalide (x_min > x_max ou < 0).")
 
     def components(self) -> list[MassComponent]:
         """Return all non-structural components."""
         return [self.battery, self.motor, self.esc, self.receiver, *self.servos, self.other]
+
+    def to_rows(self) -> list[dict[str, Any]]:
+        """Serialize non-structural components into tabular rows for display or editing."""
+        return [
+            {
+                "Composant": component.name,
+                "Masse (kg)": component.mass_kg,
+                "X (m)": component.x_m,
+                "Y (m)": component.y_m,
+                "Z (m)": component.z_m,
+            }
+            for component in self.components()
+        ]
+
+    def update_from_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Validate and apply edited tabular rows to the non-structural components."""
+        comps = self.components()
+        if len(rows) != len(comps):
+            raise ValueError(f"Attendu {len(comps)} composants, reçu {len(rows)}.")
+        for component, row in zip(comps, rows):
+            component.update(
+                mass_kg=float(row["Masse (kg)"]),
+                x_m=float(row["X (m)"]),
+                y_m=float(row["Y (m)"]),
+                z_m=float(row["Z (m)"]),
+            )
 
     def fixed_mass_kg(self) -> float:
         return float(sum(component.mass_kg for component in self.components()))
@@ -367,6 +780,12 @@ class WingletConfig:
     source_is_provisional: bool = True
 
     def __post_init__(self) -> None:
+        numeric = (
+            self.height_m, self.cant_angle_deg, self.taper_ratio, self.toe_in_deg,
+            self.surface_density_kg_m2, self.root_reinforcement_mass_kg, self.cnb_min,
+        )
+        if not all(np.isfinite(v) for v in numeric):
+            raise ValueError("Tous les paramètres numériques des winglets doivent être finis.")
         if not 0.04 <= self.height_m <= 0.15:
             raise ValueError("La hauteur de winglet doit être comprise entre 0,04 et 0,15 m.")
         if not 75.0 <= self.cant_angle_deg <= 90.0:
@@ -423,6 +842,35 @@ class Constraints:
     cg_tolerance_mac: float = 0.015   # écart CG physique / trim toléré, fraction CMA
     check_physical_cg: bool = False   # activé seulement avec un inventaire déclaré
 
+    def __post_init__(self) -> None:
+        numeric = (
+            self.sm_min, self.sm_max, self.cg_min_frac, self.cg_max_frac,
+            self.alpha_min_deg, self.alpha_max_deg, self.stall_ratio_min,
+            self.stall_margin, self.cl_ratio_cruise_max, self.vmax_ratio_min,
+            self.wing_loading_max, self.mass_max_kg, self.cm_trim_tol,
+            self.cnb_min, self.ar_min, self.cg_tolerance_mac,
+        )
+        if not all(np.isfinite(v) for v in numeric):
+            raise ValueError("Toutes les bornes de contraintes doivent être finies.")
+        if self.sm_min > self.sm_max:
+            raise ValueError("La marge statique min doit être <= max.")
+        if not 0.0 <= self.cg_min_frac <= self.cg_max_frac <= 1.0:
+            raise ValueError("La plage de CG doit être dans [0, 1] avec min <= max.")
+        if self.alpha_min_deg > self.alpha_max_deg:
+            raise ValueError("L'incidence de trim min doit être <= max.")
+        if (
+            self.stall_ratio_min <= 0.0
+            or self.stall_margin <= 1.0
+            or self.cl_ratio_cruise_max <= 0.0
+            or self.vmax_ratio_min <= 0.0
+            or self.wing_loading_max <= 0.0
+            or self.mass_max_kg < 0.0
+            or self.cm_trim_tol < 0.0
+            or self.ar_min < 1.0
+            or self.cg_tolerance_mac <= 0.0
+        ):
+            raise ValueError("Certaines contraintes de conception ont des valeurs non physiques.")
+
 
 @dataclass
 class Resolution:
@@ -430,6 +878,10 @@ class Resolution:
 
     spanwise: int = 8                  # panneaux par tronçon et par demi-aile
     chordwise: int = 6
+
+    def __post_init__(self) -> None:
+        if self.spanwise < 1 or self.chordwise < 1:
+            raise ValueError("La résolution VLM doit être >= 1 en envergure et en corde.")
 
 
 @dataclass
@@ -441,6 +893,12 @@ class Algo:
     seed: int = 1
     n_workers: int = 0                 # 0 = automatique
     time_limit_min: float = 0.0        # 0 = illimité
+
+    def __post_init__(self) -> None:
+        if self.pop_size < 2 or self.n_gen < 1 or self.seed < 0 or self.n_workers < 0:
+            raise ValueError("Les paramètres entiers de l'algorithme sont invalides.")
+        if not np.isfinite(self.time_limit_min) or self.time_limit_min < 0.0:
+            raise ValueError("La durée maximale doit être >= 0 et finie.")
 
 
 @dataclass
@@ -460,13 +918,64 @@ class JobConfig:
     param_mode: str = "smooth"
 
     def __post_init__(self) -> None:
-        """Disable new guardrails for legacy parameterizations."""
+        """Validate configuration fields and enforce mode-specific guardrails."""
+        if self.param_mode not in {"smooth", "legacy"}:
+            raise ValueError(f"Mode de paramétrisation invalide : {self.param_mode!r}")
+        if not self.objectives or any(obj not in OBJECTIVES for obj in self.objectives):
+            raise ValueError("La liste des objectifs contient au moins un identifiant invalide.")
         if self.param_mode == "legacy":
             self.constraints.check_directional = False
             self.constraints.check_ar = False
         if self.param_mode == "smooth" and self.winglets.enabled:
             self.constraints.check_directional = True
             self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+        self.validate_bounds()
+
+    def validate_bounds(self) -> None:
+        """Ensure every configured bound entry has finite values with lo <= x0 <= hi."""
+        valid_keys = set(keys_for(self.param_mode))
+        for key, entry in self.bounds.items():
+            if key not in valid_keys:
+                raise ValueError(f"Variable inconnue dans bounds pour le mode {self.param_mode} : {key!r}")
+            if len(entry) != 4:
+                raise ValueError(f"La borne de {key} doit contenir 4 éléments [min, max, départ, figé].")
+            lo, hi, x0, frozen = entry
+            spec = BoundSpec(lo=lo, hi=hi, start=x0, frozen=frozen)
+            if key in {"span", "c0", "c1", "c2", "c3", "c4"} and spec.lo <= 0.0:
+                raise ValueError(f"La borne minimale de {key} doit être strictement positive.")
+            if key in {"r1", "r2", "r3", "r4"} and (spec.lo < 0.65 or spec.hi > 1.0):
+                raise ValueError(f"Les bornes de {key} doivent être comprises entre 0,65 et 1,0.")
+            if key in {"camber", "reflex"} and spec.lo < 0.0:
+                raise ValueError(f"La borne minimale de {key} ne peut pas être négative.")
+
+    def set_param_mode(self, param_mode: str) -> None:
+        """Switch geometry parameterization mode and reset mode-dependent constraints/bounds."""
+        if param_mode not in {"smooth", "legacy"}:
+            raise ValueError(f"Mode de paramétrisation invalide : {param_mode!r}")
+        if param_mode == self.param_mode:
+            return
+        self.param_mode = param_mode
+        self.bounds = {}
+        if param_mode == "legacy":
+            self.constraints.check_directional = False
+            self.constraints.check_ar = False
+        else:
+            self.constraints.check_directional = True
+            self.constraints.check_ar = True
+            if self.winglets.enabled:
+                self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+
+    def apply_effort_preset(self, effort_name: str) -> None:
+        """Apply a named exploration effort preset to algorithm and resolution settings."""
+        preset = EFFORT_PRESETS[effort_name]
+        self.algo.pop_size = int(preset["pop_size"])
+        self.algo.n_gen = int(preset["n_gen"])
+        self.resolution.spanwise = int(preset["spanwise"])
+        self.resolution.chordwise = int(preset["chordwise"])
+
+    def total_evaluations_estimate(self) -> int:
+        """Return the nominal number of evaluations for the current population and generations."""
+        return int(self.algo.pop_size) * int(self.algo.n_gen)
 
     # -- bornes ----------------------------------------------------------- #
     def bounds_for(self, key: str) -> tuple[float, float, float, bool]:
@@ -596,3 +1105,41 @@ OBJECTIVES: dict[str, dict[str, Any]] = {
     "vstall": dict(label="Vitesse de décrochage", unit="m/s", metric="vstall_ms", maximize=False),
     "mass": dict(label="Masse totale", unit="kg", metric="mass_kg", maximize=False),
 }
+
+EFFORT_PRESETS: dict[str, dict[str, int]] = {
+    "Aperçu (quelques minutes)": dict(pop_size=60, n_gen=40, spanwise=6, chordwise=4),
+    "Standard": dict(pop_size=120, n_gen=150, spanwise=8, chordwise=6),
+    "Approfondi (plusieurs heures)": dict(pop_size=200, n_gen=400, spanwise=12, chordwise=8),
+}
+
+
+def variables_near_bounds(job: JobConfig, x: np.ndarray) -> list[tuple[str, str]]:
+    """Return French variable names and the touched bound for values within 2 percent."""
+    near: list[tuple[str, str]] = []
+    variables = variables_for(job.param_mode)
+    for v, value in zip(variables, x):
+        lo, hi, _, _ = job.bounds_for(v.key)
+        span = hi - lo
+        if span <= 0:
+            continue
+        fraction = (float(value) - lo) / span
+        if fraction <= 0.02:
+            near.append((v.label, f"borne minimale ({lo:g} {v.unit})"))
+        elif fraction >= 0.98:
+            near.append((v.label, f"borne maximale ({hi:g} {v.unit})"))
+    return near
+
+
+def update_bounds_from_rows(job: JobConfig, rows: list[dict[str, Any]]) -> list[str]:
+    """Validate edited variable-bounds rows and apply them to job.bounds."""
+    errors: list[str] = []
+    mode_variables = variables_for(job.param_mode)
+    for v, row in zip(mode_variables, rows):
+        lo = float(row["Min"])
+        x0 = float(row["Départ"])
+        hi = float(row["Max"])
+        frozen = bool(row["Figé"])
+        if not all(np.isfinite(val) for val in (lo, x0, hi)) or not (lo <= x0 <= hi):
+            errors.append(f"{v.label} : le départ doit être compris entre Min et Max.")
+        job.bounds[v.key] = [lo, hi, x0, frozen]
+    return errors

@@ -43,6 +43,24 @@ def _nan_metrics() -> dict:
     return {k: float("nan") for k in METRIC_KEYS}
 
 
+def violated_constraints(g: np.ndarray, tol: float = 1e-9) -> list[tuple[str, float]]:
+    """Return constraint names and normalized violations exceeding tol."""
+    return [
+        (name, float(val))
+        for name, val in zip(CONSTRAINT_NAMES, g)
+        if np.isfinite(val) and float(val) > tol
+    ]
+
+
+def active_constraints(g: np.ndarray, tol: float = 0.02) -> list[str]:
+    """Return names of constraints whose normalized value is within tol of zero."""
+    return [
+        name
+        for name, val in zip(CONSTRAINT_NAMES, g)
+        if np.isfinite(val) and abs(float(val)) < tol
+    ]
+
+
 def min_power_speed(design: dict, job: JobConfig) -> float:
     """Find the minimum-power endurance speed within stall-margin bounds.
 
@@ -397,3 +415,16 @@ def evaluate_design(x, job: JobConfig) -> dict:
     m["F"] = F
     m["feasible"] = bool(m["valid"] and np.all(g <= 1e-9))
     return m
+
+
+def violated_constraints(g: np.ndarray, tol: float = 1e-9) -> list[str]:
+    """Return human-readable names of constraints violated beyond tolerance."""
+    return [name for name, val in zip(CONSTRAINT_NAMES, g) if np.isfinite(val) and float(val) > tol]
+
+
+def active_constraints(g: np.ndarray, tol: float = 0.02) -> list[str]:
+    """Return human-readable names of constraints within normalized tolerance of zero."""
+    return [
+        name for name, val in zip(CONSTRAINT_NAMES, g)
+        if np.isfinite(val) and abs(float(val)) < tol
+    ]

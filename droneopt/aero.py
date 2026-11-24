@@ -107,6 +107,17 @@ def spanwise_cl(stall: dict, CL: float) -> np.ndarray:
     return CL * stall["s"] + stall["cl_base"]
 
 
+def spanwise_lift_distribution(x_vec, job, cl_cruise: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute spanwise stations, local cruise cl, and Reynolds-adjusted clmax."""
+    from .config import decode, planform
+
+    d = decode(x_vec, job.param_mode)
+    p = planform(d)
+    st = stall_estimate(d, p, job.mission)
+    cl = spanwise_cl(st, cl_cruise)
+    return st["y"], cl, st["clmax_loc"]
+
+
 # --------------------------------------------------------------------------- #
 # VLM
 # --------------------------------------------------------------------------- #
