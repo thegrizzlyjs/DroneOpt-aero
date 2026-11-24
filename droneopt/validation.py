@@ -50,10 +50,36 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
         for i in range(len(ETA))
     ]
     wing = asb.Wing(name="Validation wing", symmetric=True, xsecs=sections)
+    wings = [wing]
+    if job.winglets.enabled:
+        height = job.winglets.height_m
+        cant = np.radians(job.winglets.cant_angle_deg)
+        winglet_airfoil = asb.Airfoil(name="naca0009")
+        winglets = asb.Wing(
+            name="Validation winglets",
+            symmetric=True,
+            xsecs=[
+                asb.WingXSec(
+                    xyz_le=[float(plan["x_le"][-1]), float(plan["span"]) / 2.0, 0.0],
+                    chord=float(plan["c"][-1]),
+                    airfoil=winglet_airfoil,
+                ),
+                asb.WingXSec(
+                    xyz_le=[
+                        float(plan["x_le"][-1]),
+                        float(plan["span"]) / 2.0 + height / np.tan(cant),
+                        height,
+                    ],
+                    chord=float(plan["c"][-1]) * job.winglets.taper_ratio,
+                    airfoil=winglet_airfoil,
+                ),
+            ],
+        )
+        wings.append(winglets)
     x_ref = float(plan["x_mac_le"] + 0.25 * plan["mac"])
     airplane = asb.Airplane(
         name="Independent validation",
-        wings=[wing],
+        wings=wings,
         xyz_ref=[x_ref, 0.0, 0.0],
     )
     return airplane, design, plan, x_ref
@@ -242,6 +268,18 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
             "mac_m": float(plan["mac"]),
             "aspect_ratio": float(plan["AR"]),
             "mass_kg": float(mass_kg),
+        },
+        "winglets": {
+            "enabled": bool(job.winglets.enabled),
+            "height_m": float(job.winglets.height_m) if job.winglets.enabled else 0.0,
+            "cant_angle_deg": float(job.winglets.cant_angle_deg) if job.winglets.enabled else 0.0,
+            "taper_ratio": float(job.winglets.taper_ratio) if job.winglets.enabled else 0.0,
+            "estimated_mass_kg": (
+                float(job.winglets.mass_properties(
+                    float(plan["c"][-1]), float(plan["x_le"][-1])
+                )[0]) if job.winglets.enabled else 0.0
+            ),
+            "mass_data_provisional": bool(job.winglets.source_is_provisional),
         },
         "cruise": {
             "speed_m_s": speed,

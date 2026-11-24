@@ -34,6 +34,7 @@ METRIC_KEYS = [
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
     "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+    "winglet_mass_kg",
 ]
 
 
@@ -149,9 +150,15 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     g[8] = (m["wing_loading_Npm2"] - c.wing_loading_max) / c.wing_loading_max
     if c.mass_max_kg > 0:
         g[9] = (m["mass_kg"] - c.mass_max_kg) / c.mass_max_kg
-    if c.check_directional:
+    check_directional = c.check_directional or (
+        job.param_mode == "smooth" and job.winglets.enabled
+    )
+    cnb_min = max(c.cnb_min, job.winglets.cnb_min) if (
+        job.param_mode == "smooth" and job.winglets.enabled
+    ) else c.cnb_min
+    if check_directional:
         if np.isfinite(m["cnb"]):
-            g[10] = (c.cnb_min - m["cnb"]) / max(abs(c.cnb_min), 0.02)
+            g[10] = (cnb_min - m["cnb"]) / max(abs(cnb_min), 0.02)
         else:
             g[10] = PENALTY
     g[11] = (
@@ -210,8 +217,14 @@ def evaluate_design(x, job: JobConfig) -> dict:
         plan = planform(d)
         mass_breakdown = job.mass_breakdown
         mass_inventory_enabled = mass_breakdown.enabled
+        winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
+        if job.winglets.enabled:
+            winglet_mass, winglet_x, winglet_y, winglet_z = job.winglets.mass_properties(
+                float(plan["c"][-1]), float(plan["x_le"][-1])
+            )
         if mass_inventory_enabled:
-            fixed_mass = mass_breakdown.fixed_mass_kg()
+            inventory_mass = mass_breakdown.fixed_mass_kg()
+            fixed_mass = inventory_mass + winglet_mass
             structure_override = (
                 mass_breakdown.manual_wing_structure_mass_kg
                 if mass_breakdown.structure_mode == "manual" else None
@@ -225,7 +238,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 if mass_breakdown.structure_mode == "manual" else None
             )
         else:
-            fixed_mass = mission.fixed_mass_kg
+            inventory_mass = mission.fixed_mass_kg
+            fixed_mass = inventory_mass + winglet_mass
             structure_override = None
             structure_cg = None
         mass, st = converge_mass(
@@ -242,8 +256,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
         S = plan["S"]
         CL_req = W / (q * S)
 
-        airplane, _, _ = build_airplane(x, mission, job.param_mode)
-        a = vlm_trim(airplane, mission, job.resolution, CL_req, job.constraints.check_directional)
+        airplane, _, _ = build_airplane(
+            x, mission, job.param_mode, winglets=job.winglets
+        )
+        check_directional = job.constraints.check_directional or (
+            job.param_mode == "smooth" and job.winglets.enabled
+        )
+        a = vlm_trim(airplane, mission, job.resolution, CL_req, check_directional)
 
         stall = stall_estimate(d, plan, mission)
         vstall = float(np.sqrt(2.0 * W / (rho * S * stall["CLmax"])))
@@ -256,6 +275,15 @@ def evaluate_design(x, job: JobConfig) -> dict:
         physical_cg_x = physical_cg_y = physical_cg_z = cg_error_mac = float("nan")
         if mass_inventory_enabled:
             fixed_cg_x, fixed_cg_y, fixed_cg_z = mass_breakdown.fixed_cg()
+            fixed_cg_x = (
+                inventory_mass * fixed_cg_x + winglet_mass * winglet_x
+            ) / fixed_mass
+            fixed_cg_y = (
+                inventory_mass * fixed_cg_y + winglet_mass * winglet_y
+            ) / fixed_mass
+            fixed_cg_z = (
+                inventory_mass * fixed_cg_z + winglet_mass * winglet_z
+            ) / fixed_mass
             fixed_moment = fixed_mass
             structure_mass = float(st["total"])
             physical_cg_x = (
@@ -329,8 +357,9 @@ def evaluate_design(x, job: JobConfig) -> dict:
             physical_cg_y_m=physical_cg_y,
             physical_cg_z_m=physical_cg_z,
             cg_error_mac=cg_error_mac,
+            winglet_mass_kg=winglet_mass,
         )
-        if job.constraints.check_directional and not np.isfinite(m["cnb"]):
+        if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
         optional_metrics = {"cnb"}
         if not mass_inventory_enabled:

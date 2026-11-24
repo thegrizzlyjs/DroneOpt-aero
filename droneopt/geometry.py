@@ -5,7 +5,7 @@ import struct
 
 import numpy as np
 
-from .config import decode, planform, ETA
+from .config import decode, planform, ETA, WingletConfig
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -38,13 +38,19 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     return np.column_stack([X, Y])
 
 
-def build_airplane(x_vec, mission, param_mode: str = "smooth"):
+def build_airplane(
+    x_vec,
+    mission,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | None = None,
+):
     """Build an AeroSandbox airplane model and return its planform and design.
 
     Args:
         x_vec: Optimization vector in the selected parameterization.
         mission: Mission configuration used for wing thickness.
         param_mode: "smooth" or "legacy" geometry encoding.
+        winglets: Optional winglet geometry; omitted to preserve the original airplane.
 
     Returns:
         A tuple of (AeroSandbox airplane, planform dictionary, decoded design).
@@ -62,7 +68,36 @@ def build_airplane(x_vec, mission, param_mode: str = "smooth"):
     ]
     wing = asb.Wing(name="Aile", symmetric=True, xsecs=xsecs)
     x_ref = 0.30 * float(p["c"][0])
-    return asb.Airplane(name="aile_volante", wings=[wing], xyz_ref=[x_ref, 0.0, 0.0]), p, d
+    wings = [wing]
+    if winglets is not None and winglets.enabled:
+        height = winglets.height_m
+        cant = np.radians(winglets.cant_angle_deg)
+        half_span = float(p["span"]) / 2.0
+        tip_chord = float(p["c"][-1])
+        tip_x_le = float(p["x_le"][-1])
+        winglet_airfoil = asb.Airfoil(name="naca0009")
+        winglet = asb.Wing(
+            name="Winglets",
+            symmetric=True,
+            xsecs=[
+                asb.WingXSec(
+                    xyz_le=[tip_x_le, half_span, 0.0],
+                    chord=tip_chord,
+                    airfoil=winglet_airfoil,
+                ),
+                asb.WingXSec(
+                    xyz_le=[
+                        tip_x_le,
+                        half_span + height / np.tan(cant),
+                        height,
+                    ],
+                    chord=tip_chord * winglets.taper_ratio,
+                    airfoil=winglet_airfoil,
+                ),
+            ],
+        )
+        wings.append(winglet)
+    return asb.Airplane(name="aile_volante", wings=wings, xyz_ref=[x_ref, 0.0, 0.0]), p, d
 
 
 def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:

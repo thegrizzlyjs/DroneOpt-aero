@@ -353,6 +353,52 @@ class MassBreakdown:
 
 
 @dataclass
+class WingletConfig:
+    """Optional provisional winglet geometry and mass properties."""
+
+    enabled: bool = False
+    height_m: float = 0.08
+    cant_angle_deg: float = 80.0
+    taper_ratio: float = 0.75
+    toe_in_deg: float = 0.0
+    surface_density_kg_m2: float = 0.12
+    root_reinforcement_mass_kg: float = 0.015
+    cnb_min: float = 0.001
+    source_is_provisional: bool = True
+
+    def __post_init__(self) -> None:
+        if not 0.04 <= self.height_m <= 0.15:
+            raise ValueError("La hauteur de winglet doit être comprise entre 0,04 et 0,15 m.")
+        if not 75.0 <= self.cant_angle_deg <= 90.0:
+            raise ValueError("Le cant du winglet doit être compris entre 75° et 90°.")
+        if not 0.5 <= self.taper_ratio <= 1.0:
+            raise ValueError("Le taper du winglet doit être compris entre 0,5 et 1.")
+        if self.toe_in_deg != 0.0:
+            raise ValueError("Le toe-in n'est pas encore modélisé; utilisez 0°.")
+        if (
+            self.surface_density_kg_m2 <= 0
+            or self.root_reinforcement_mass_kg < 0
+            or self.cnb_min <= 0
+        ):
+            raise ValueError("Les paramètres de masse et le seuil Cn_beta doivent être valides.")
+
+    def mass_properties(self, tip_chord_m: float, x_le_m: float) -> tuple[float, float, float, float]:
+        """Return total mass and centroid for the symmetric pair of winglets."""
+        span_length = self.height_m / np.sin(np.radians(self.cant_angle_deg))
+        root_chord = float(tip_chord_m)
+        tip_chord = root_chord * self.taper_ratio
+        planform_area_one = 0.5 * (root_chord + tip_chord) * span_length
+        exposed_area_pair = 4.0 * planform_area_one
+        total_mass = (
+            self.surface_density_kg_m2 * exposed_area_pair
+            + 2.0 * self.root_reinforcement_mass_kg
+        )
+        x_cg = float(x_le_m + 0.4 * 0.5 * (root_chord + tip_chord))
+        z_cg = 0.5 * self.height_m
+        return float(total_mass), x_cg, 0.0, z_cg
+
+
+@dataclass
 class Constraints:
     """Store design constraints and optional directional-stability criteria."""
 
@@ -404,6 +450,7 @@ class JobConfig:
     mission: Mission = field(default_factory=Mission)
     constraints: Constraints = field(default_factory=Constraints)
     mass_breakdown: MassBreakdown = field(default_factory=MassBreakdown)
+    winglets: WingletConfig = field(default_factory=WingletConfig)
     resolution: Resolution = field(default_factory=Resolution)
     algo: Algo = field(default_factory=Algo)
     objectives: list[str] = field(default_factory=lambda: ["endurance", "stability", "vmax", "vstall"])
@@ -417,6 +464,9 @@ class JobConfig:
         if self.param_mode == "legacy":
             self.constraints.check_directional = False
             self.constraints.check_ar = False
+        if self.param_mode == "smooth" and self.winglets.enabled:
+            self.constraints.check_directional = True
+            self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
 
     # -- bornes ----------------------------------------------------------- #
     def bounds_for(self, key: str) -> tuple[float, float, float, bool]:
@@ -512,6 +562,7 @@ class JobConfig:
             mission=build(Mission, d.get("mission")),
             constraints=build(Constraints, d.get("constraints")),
             mass_breakdown=build_mass_breakdown(d.get("mass_breakdown")),
+            winglets=build(WingletConfig, d.get("winglets")),
             resolution=build(Resolution, d.get("resolution")),
             algo=build(Algo, d.get("algo")),
             objectives=list(d.get("objectives", ["endurance", "stability", "vmax", "vstall"])),

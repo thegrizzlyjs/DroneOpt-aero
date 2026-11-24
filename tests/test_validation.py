@@ -30,6 +30,18 @@ def test_native_aerosandbox_unswept_wing_has_usable_cnb_and_warning():
         assert result["warning"]
 
 
+def test_independent_native_validation_includes_real_winglet_surfaces():
+    """The independent native-AeroSandbox path includes active winglets in its VLM."""
+    job = JobConfig(param_mode="smooth")
+    job.winglets.enabled = True
+    airplane, _, _, _ = build_native_airplane(default_vector("smooth"), job)
+
+    assert len(airplane.wings) == 2
+    result = directional_stability(airplane, job, speed=16.0, alpha=5.0)
+    assert result["cnb_per_rad"] >= job.winglets.cnb_min
+    assert not result["warning"]
+
+
 def test_independent_validation_returns_real_vlm_polar_and_derivatives():
     """Validation computes finite cruise trim and stability outputs with native VLM."""
     job = JobConfig(param_mode="smooth")

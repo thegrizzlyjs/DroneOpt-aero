@@ -6,7 +6,7 @@ import pandas as pd
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from droneopt.config import JobConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
+from droneopt.config import JobConfig, WingletConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
 from droneopt.structure import converge_mass
 from droneopt.aero import profile_cd0, stall_estimate, isa
 from droneopt.evaluate import evaluate_design, min_power_speed, N_CONS, constraint_vector
@@ -140,6 +140,41 @@ def test_mass_breakdown_centroid_constraint_and_legacy_default():
     rear_battery = evaluate_design(x, job)
     assert rear_battery["valid"], rear_battery["error"]
     assert rear_battery["g"][13] < front_battery["g"][13]
+
+
+def test_real_vlm_winglets_improve_directional_stability_and_add_mass():
+    """Optional AeroSandbox winglets raise Cn_beta and activate their safety threshold."""
+    x = default_vector("smooth")
+    without_winglets = evaluate_design(x, JobConfig(param_mode="smooth"))
+
+    job = JobConfig(param_mode="smooth")
+    job.winglets.enabled = True
+    job.mass_breakdown.enabled = True
+    with_winglets = evaluate_design(x, job)
+
+    assert without_winglets["valid"], without_winglets["error"]
+    assert with_winglets["valid"], with_winglets["error"]
+    assert with_winglets["winglet_mass_kg"] > 0
+    assert with_winglets["mass_kg"] > without_winglets["mass_kg"]
+    assert np.isfinite(with_winglets["physical_cg_x_m"])
+    assert with_winglets["cnb"] >= job.winglets.cnb_min
+    assert with_winglets["g"][10] <= 0.0
+    assert with_winglets["cnb"] > without_winglets["cnb"]
+
+
+def test_winglet_configuration_round_trips_and_legacy_default_is_unchanged():
+    """Old job dictionaries remain winglet-free; configured winglets survive serialization."""
+    old_job = JobConfig.from_dict({"param_mode": "smooth"})
+    assert not old_job.winglets.enabled
+
+    job = JobConfig(param_mode="smooth")
+    job.winglets = WingletConfig(enabled=True, height_m=0.1, cant_angle_deg=82.0)
+    restored = JobConfig.from_dict(job.to_dict())
+    assert restored.winglets.enabled
+    assert restored.winglets.height_m == 0.1
+    assert restored.winglets.cant_angle_deg == 82.0
+    assert restored.constraints.check_directional
+    assert restored.constraints.cnb_min >= restored.winglets.cnb_min
 
 
 def test_smooth_random_vectors_are_valid_and_monotone():
