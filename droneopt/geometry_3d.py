@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -365,14 +365,56 @@ def _validate_finite_positive(value: float, name: str) -> float:
     return val
 
 
+def _is_dataclass_named(obj: Any, cls: type) -> bool:
+    """Return True if obj is an instance of cls or a reloaded dataclass copy with the same name and module."""
+    if isinstance(obj, cls):
+        return True
+    return (
+        is_dataclass(obj)
+        and not isinstance(obj, type)
+        and type(obj).__name__ == cls.__name__
+        and type(obj).__module__ == cls.__module__
+    )
+
+
+def _coerce_mission(raw_mission: Mission | Mapping[str, Any] | None) -> Mission | None:
+    """Normalize a Mission dataclass (including reloaded copies) or mapping into Mission."""
+    if raw_mission is None:
+        return None
+    if isinstance(raw_mission, Mission):
+        return raw_mission
+    if _is_dataclass_named(raw_mission, Mission):
+        return Mission(**asdict(raw_mission))
+    if isinstance(raw_mission, Mapping):
+        return Mission(**dict(raw_mission))
+    raise ValueError(
+        f"mission doit être une instance de Mission, un dict ou None (reçu {type(raw_mission).__name__})."
+    )
+
+
+def _coerce_job_config(raw_job: Any) -> JobConfig:
+    """Normalize a JobConfig dataclass (including reloaded copies) or mapping into JobConfig."""
+    if isinstance(raw_job, JobConfig):
+        return raw_job
+    if _is_dataclass_named(raw_job, JobConfig):
+        return JobConfig.from_dict(raw_job.to_dict())
+    if isinstance(raw_job, Mapping):
+        return JobConfig.from_dict(dict(raw_job))
+    raise ValueError(
+        f"job doit être une instance de JobConfig ou un dict (reçu {type(raw_job).__name__})."
+    )
+
+
 def _resolve_winglet_config(
     raw_winglets: WingletConfig | Mapping[str, Any] | None,
 ) -> WingletConfig | None:
-    """Normalize an optional WingletConfig or mapping into a validated WingletConfig."""
+    """Normalize an optional WingletConfig (including reloaded copies) or mapping into WingletConfig."""
     if raw_winglets is None:
         return None
     if isinstance(raw_winglets, WingletConfig):
         return raw_winglets
+    if _is_dataclass_named(raw_winglets, WingletConfig):
+        return WingletConfig(**asdict(raw_winglets))
     if isinstance(raw_winglets, Mapping):
         return WingletConfig(**dict(raw_winglets))
     raise ValueError(
@@ -389,23 +431,32 @@ def _normalize_design_inputs(
     dihedral_deg: float | None = None,
 ) -> tuple[WingDesign, float, WingletConfig | None, float]:
     """Normalize supported design inputs into (WingDesign, thickness_ratio, WingletConfig | None, dihedral_deg)."""
-    resolved_mission = mission
+    resolved_mission = _coerce_mission(mission)
     resolved_winglets = _resolve_winglet_config(winglets)
     resolved_dihedral = 0.0 if dihedral_deg is None else float(dihedral_deg)
     thickness_override: float | None = None
 
     if isinstance(design, WingDesign):
         wing_design = design
-    elif isinstance(design, JobConfig):
+    elif _is_dataclass_named(design, WingDesign):
+        wing_design = WingDesign(
+            span=float(design.span),
+            chords=np.asarray(design.chords, dtype=float),
+            sweeps=np.asarray(design.sweeps, dtype=float),
+            twists=np.asarray(design.twists, dtype=float),
+            camber=float(design.camber),
+            reflex=float(design.reflex),
+        )
+    elif _is_dataclass_named(design, JobConfig):
+        job_cfg = _coerce_job_config(design)
         if resolved_mission is None:
-            resolved_mission = design.mission
+            resolved_mission = _coerce_mission(job_cfg.mission)
         if resolved_winglets is None:
-            resolved_winglets = design.winglets
-        wing_design = decode(design.start(), design.param_mode)
+            resolved_winglets = _resolve_winglet_config(job_cfg.winglets)
+        wing_design = decode(job_cfg.start(), job_cfg.param_mode)
     elif isinstance(design, Mapping):
         if "mission" in design and resolved_mission is None and design["mission"] is not None:
-            raw_m = design["mission"]
-            resolved_mission = raw_m if isinstance(raw_m, Mission) else Mission(**dict(raw_m))
+            resolved_mission = _coerce_mission(design["mission"])
         if "winglets" in design and resolved_winglets is None and design["winglets"] is not None:
             resolved_winglets = _resolve_winglet_config(design["winglets"])
         if dihedral_deg is None and "dihedral_deg" in design and design["dihedral_deg"] is not None:
@@ -415,17 +466,12 @@ def _normalize_design_inputs(
 
         if "x" in design:
             raw_job = design.get("job")
-            if isinstance(raw_job, JobConfig):
-                job_cfg = raw_job
-            elif isinstance(raw_job, Mapping):
-                job_cfg = JobConfig.from_dict(dict(raw_job))
-            else:
-                job_cfg = None
-            if job_cfg is not None:
+            if raw_job is not None and (_is_dataclass_named(raw_job, JobConfig) or isinstance(raw_job, Mapping)):
+                job_cfg = _coerce_job_config(raw_job)
                 if resolved_mission is None:
-                    resolved_mission = job_cfg.mission
+                    resolved_mission = _coerce_mission(job_cfg.mission)
                 if resolved_winglets is None:
-                    resolved_winglets = job_cfg.winglets
+                    resolved_winglets = _resolve_winglet_config(job_cfg.winglets)
                 mode = str(design.get("param_mode", job_cfg.param_mode))
             else:
                 mode = str(design.get("param_mode", param_mode))

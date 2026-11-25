@@ -410,3 +410,45 @@ def test_su2_orientation_fixer_reorients_inverted_tets_and_faces(tmp_path: Path)
     assert after["n_zero_volume_tets"] == 0
     assert after["min_tet_volume"] > 0.0
     assert after["n_misoriented_boundary_faces"] == 0
+
+
+def test_build_wing_mesh_accepts_reloaded_dataclass_instances():
+    """build_wing_mesh accepts stale reloaded WingletConfig and Mission dataclass copies from session_state."""
+    from dataclasses import make_dataclass
+
+    StaleWingletConfig = make_dataclass(
+        "WingletConfig",
+        [
+            ("enabled", bool, True),
+            ("height_m", float, 0.08),
+            ("cant_angle_deg", float, 80.0),
+            ("taper_ratio", float, 0.75),
+            ("toe_in_deg", float, 6.0),
+            ("surface_density_kg_m2", float, 0.12),
+            ("root_reinforcement_mass_kg", float, 0.015),
+            ("cnb_min", float, 0.001),
+            ("source_is_provisional", bool, True),
+        ],
+    )
+    StaleWingletConfig.__module__ = "droneopt.config"
+
+    StaleMission = make_dataclass(
+        "Mission",
+        [("thickness_ratio", float, Mission().thickness_ratio)],
+    )
+    StaleMission.__module__ = "droneopt.config"
+
+    stale_wl = StaleWingletConfig()
+    stale_mission = StaleMission()
+    assert not isinstance(stale_wl, WingletConfig)
+    assert not isinstance(stale_mission, Mission)
+
+    mesh = build_wing_mesh(
+        default_vector("smooth"),
+        mission=stale_mission,
+        winglets=stale_wl,
+    )
+    rep = validate_mesh(mesh)
+    assert rep["is_manifold"] is True
+    assert rep["n_open_edges"] == 0
+    assert rep["n_connected_components"] == 1
