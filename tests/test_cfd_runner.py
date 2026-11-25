@@ -28,7 +28,7 @@ from droneopt.cfd_runner import (
     stop_cfd_case,
 )
 from droneopt.config import JobConfig, WingletConfig, default_vector
-from droneopt.geometry_3d import validate_mesh
+from droneopt.geometry_3d import inspect_su2_mesh, validate_mesh
 from droneopt.service import (
     detect_available_cfd_solvers,
     get_cfd_simulation_results,
@@ -148,6 +148,8 @@ def test_prepare_cfd_case_generates_complete_directory_tree_and_valid_scripts(tm
     su2_txt = (case_dir / "0" / "su2_config.cfg").read_text(encoding="utf-8")
     assert "SOLVER= RANS" in su2_txt
     assert "KIND_TURB_MODEL= SST" in su2_txt
+    assert "MARKER_HEATFLUX= ( WALL, 0.0 )" in su2_txt
+    assert "MARKER_FAR= ( FARFIELD )" in su2_txt
 
     # Verify run_cfd.sh is executable and syntactically valid POSIX shell
     sh_path = case_dir / "run_cfd.sh"
@@ -247,7 +249,7 @@ print("End", flush=True)
     )
     os.chmod(mock_solver, 0o755)
 
-    search_path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    search_path = str(bin_dir)
     avail = detect_cfd_solvers(search_path=search_path)
     assert avail.simple_foam == str(mock_solver)
     assert avail.preferred_solver == "openfoam"
@@ -324,3 +326,62 @@ def test_service_layer_cfd_facades(tmp_path: Path):
     assert res is not None
     assert res["summary"]["CL"] is not None
     stop_cfd_simulation(info["case_dir"])
+
+
+def test_su2_native_worker_generates_and_verifies_volume_mesh_before_launch(tmp_path: Path):
+    """SU2 worker generates geometry/volume_mesh.su2 with WALL/FARFIELD markers before invoking SU2_CFD."""
+    bin_dir = tmp_path / "mock_su2_bin"
+    bin_dir.mkdir()
+    mock_su2 = bin_dir / "SU2_CFD"
+    mock_su2.write_text(
+        f"""#!{sys.executable}
+import sys
+from pathlib import Path
+mesh_path = Path("geometry/volume_mesh.su2")
+assert mesh_path.exists() and mesh_path.stat().st_size > 0, "Missing SU2 volume mesh!"
+txt = mesh_path.read_text(encoding="utf-8", errors="replace")
+assert "MARKER_TAG= WALL" in txt and "MARKER_TAG= FARFIELD" in txt, "Missing markers!"
+print("|     1 | -1.200 | Cl = 0.2500, Cd = 0.02400, Cm = -0.0050", flush=True)
+print("|    20 | -4.800 | Cl = 0.3120, Cd = 0.01950, Cm = -0.0040", flush=True)
+print("Exit Success", flush=True)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(mock_su2, 0o755)
+
+    search_path = str(bin_dir)
+    avail = detect_cfd_solvers(search_path=search_path)
+    assert avail.su2_cfd == str(mock_su2)
+    assert avail.preferred_solver == "su2"
+
+    cfg = CFDConfig(
+        design_id="mock_su2_case",
+        max_iterations=20,
+        preferred_solver="su2",
+        minimum_te_thickness=0.004,
+        farfield_radius=10.0,
+    )
+    launch_info = launch_cfd_case(
+        default_vector("smooth"),
+        cfg,
+        cases_root=tmp_path / "cases",
+        solver_search_path=search_path,
+    )
+    assert launch_info["mode"] == "su2"
+
+    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=30.0)
+    assert final_status["status"] == "done", final_status
+
+    su2_mesh = launch_info["case_dir"] / "geometry" / "volume_mesh.su2"
+    assert su2_mesh.exists() and su2_mesh.stat().st_size > 0
+    su2_info = inspect_su2_mesh(su2_mesh)
+    assert su2_info["markers"]["WALL"] > 0
+    assert su2_info["markers"]["FARFIELD"] > 0
+
+    log_txt = read_solver_log_tail(launch_info["case_dir"])
+    assert "volume_mesh.su2" in log_txt or "maillage volumique" in log_txt.lower()
+
+    results = load_cfd_results(launch_info["case_dir"])
+    assert results is not None
+    assert results["summary"]["CL"] == pytest.approx(0.312)
+    assert results["summary"]["CD"] == pytest.approx(0.0195)

@@ -27,6 +27,8 @@ from .geometry_3d import (
     build_wing_mesh,
     export_stl,
     generate_synthetic_cfd_vtu,
+    generate_volume_mesh,
+    inspect_su2_mesh,
 )
 
 SolverMode = Literal["auto", "su2", "openfoam", "openfoam_docker", "openfoam_wsl", "fallback"]
@@ -159,6 +161,7 @@ class CFDConfig:
     max_iterations: int = 400
     minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS
     dihedral_deg: float = 0.0
+    farfield_radius: float = 10.0
     preferred_solver: SolverMode = "auto"
     n_procs: int = 0
 
@@ -196,6 +199,11 @@ class CFDConfig:
         if not np.isfinite(dih) or not (-45.0 < dih < 45.0):
             raise ValueError(f"dihedral_deg doit être dans ]-45, 45[ (reçu {self.dihedral_deg!r}).")
         object.__setattr__(self, "dihedral_deg", dih)
+
+        ff_rad = float(self.farfield_radius)
+        if not np.isfinite(ff_rad) or ff_rad <= 1.0:
+            raise ValueError(f"farfield_radius doit être fini et > 1.0 (reçu {self.farfield_radius!r}).")
+        object.__setattr__(self, "farfield_radius", ff_rad)
 
         if self.preferred_solver not in {"auto", "su2", "openfoam", "openfoam_docker", "openfoam_wsl", "fallback"}:
             raise ValueError(f"preferred_solver invalide : {self.preferred_solver!r}.")
@@ -1012,10 +1020,10 @@ REF_ORIGIN_MOMENT_Z= 0.0
 REF_LENGTH= {c_ref:.6f}
 REF_AREA= {s_ref:.6f}
 
-MARKER_HEATFLUX= ( wing, 0.0 )
-MARKER_FAR= ( farfield, inlet, outlet )
-MARKER_PLOTTING= ( wing )
-MARKER_MONITORING= ( wing )
+MARKER_HEATFLUX= ( WALL, 0.0 )
+MARKER_FAR= ( FARFIELD )
+MARKER_PLOTTING= ( WALL )
+MARKER_MONITORING= ( WALL )
 
 NUM_METHOD_GRAD= WEIGHTED_LEAST_SQUARES
 CFL_NUMBER= 5.0
@@ -1041,6 +1049,10 @@ CASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$CASE_DIR"
 
 if command -v SU2_CFD >/dev/null 2>&1; then
+    if [ ! -s geometry/volume_mesh.su2 ]; then
+        echo "[CFD] Erreur : geometry/volume_mesh.su2 manquant ou vide." | tee solver.log
+        exit 1
+    fi
     echo "[CFD] Lancement SU2_CFD (RANS k-omega SST)..." | tee solver.log
     SU2_CFD 0/su2_config.cfg >> solver.log 2>&1
 elif command -v simpleFoam >/dev/null 2>&1; then
@@ -1070,6 +1082,10 @@ fi
 cd /d "%~dp0"
 where SU2_CFD >nul 2>nul
 if %ERRORLEVEL%==0 (
+    if not exist "geometry\\volume_mesh.su2" (
+        echo [CFD] Erreur : geometry\\volume_mesh.su2 manquant ou vide. > solver.log
+        exit /b 1
+    )
     echo [CFD] Lancement SU2_CFD... > solver.log
     SU2_CFD 0\\su2_config.cfg >> solver.log 2>&1
     exit /b %ERRORLEVEL%
@@ -1116,6 +1132,7 @@ def prepare_cfd_case(
     param_mode: str = "smooth",
     winglets: WingletConfig | Mapping[str, Any] | None = None,
     x_cg_m: float | None = None,
+    generate_su2_mesh: bool = False,
 ) -> Path:
     """Create a complete RANS k-omega SST CFD case directory ready for execution or export."""
     cfg = config or CFDConfig()
@@ -1157,6 +1174,12 @@ def prepare_cfd_case(
         stl_path,
         minimum_TE_thickness=cfg.minimum_te_thickness,
     )
+    if generate_su2_mesh:
+        generate_volume_mesh(
+            stl_path,
+            geom_dir / "volume_mesh.su2",
+            farfield_radius=cfg.farfield_radius,
+        )
 
     xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in wing_mesh.bounds)
     pad = max(1.0, 5.0 * span_m)
@@ -1563,6 +1586,26 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
     max_iters = int(cfg["max_iterations"])
     stop_path = case_dir / "STOP"
     t0 = time.time()
+
+    if mode == "su2":
+        su2_mesh_path = case_dir / "geometry" / "volume_mesh.su2"
+        stl_path = case_dir / "geometry" / "geometry.stl"
+        if not su2_mesh_path.exists() or su2_mesh_path.stat().st_size == 0:
+            print("[CFD] Génération du maillage volumique SU2 (gmsh)...", flush=True)
+            generate_volume_mesh(
+                stl_path,
+                su2_mesh_path,
+                farfield_radius=float(cfg.get("farfield_radius", 10.0)),
+            )
+        if not su2_mesh_path.exists() or su2_mesh_path.stat().st_size == 0:
+            raise RuntimeError(
+                "Le fichier geometry/volume_mesh.su2 est manquant ou vide avant le lancement de SU2_CFD."
+            )
+        su2_info = inspect_su2_mesh(su2_mesh_path)
+        if su2_info["nelem"] <= 0 or "WALL" not in su2_info["markers"] or "FARFIELD" not in su2_info["markers"]:
+            raise RuntimeError(
+                f"Maillage SU2 invalide avant lancement SU2_CFD : {su2_info['markers']} (nelem={su2_info['nelem']})."
+            )
 
     cmd = build_solver_command(
         mode,

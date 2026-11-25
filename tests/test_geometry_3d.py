@@ -28,6 +28,8 @@ from droneopt.geometry_3d import (
     build_wing_mesh,
     enforce_minimum_te_thickness,
     export_stl,
+    generate_volume_mesh,
+    inspect_su2_mesh,
     validate_mesh,
 )
 
@@ -317,3 +319,47 @@ def test_excessive_te_thickness_is_rejected_without_crushing_mesh():
             winglets=WingletConfig(enabled=True),
             minimum_airfoil_TE_thickness=0.09,
         )
+
+
+def test_generate_volume_mesh_creates_valid_su2_with_wall_and_farfield_markers(tmp_path: Path):
+    """generate_volume_mesh converts a watertight STL into a .su2 volume mesh with WALL and FARFIELD markers."""
+    design = decode(default_vector("smooth"), "smooth")
+    stl_path = tmp_path / "geometry" / "wing_light.stl"
+    su2_path = tmp_path / "geometry" / "volume_mesh.su2"
+
+    export_stl(
+        design,
+        stl_path,
+        minimum_TE_thickness=0.004,
+        mission=Mission(),
+        winglets=WingletConfig(enabled=True),
+        n_airfoil_points=30,
+    )
+
+    out = generate_volume_mesh(
+        stl_path,
+        su2_path,
+        farfield_radius=10.0,
+        wall_mesh_size=0.025,
+        farfield_mesh_size=6.0,
+    )
+    assert out == su2_path
+    assert su2_path.exists()
+    assert su2_path.stat().st_size > 0
+
+    raw_text = su2_path.read_text(encoding="utf-8", errors="replace")
+    assert "NDIME= 3" in raw_text
+    assert "MARKER_TAG= WALL" in raw_text
+    assert "MARKER_TAG= FARFIELD" in raw_text
+
+    info = inspect_su2_mesh(su2_path)
+    assert info["ndime"] == 3
+    assert info["nelem"] > 0
+    assert info["npoin"] > 0
+    assert info["markers"]["WALL"] > 0
+    assert info["markers"]["FARFIELD"] > 0
+
+    with pytest.raises(FileNotFoundError):
+        generate_volume_mesh(tmp_path / "missing.stl", su2_path)
+    with pytest.raises(ValueError):
+        generate_volume_mesh(stl_path, su2_path, farfield_radius=0.8)

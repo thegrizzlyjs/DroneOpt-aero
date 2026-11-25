@@ -488,6 +488,14 @@ def enforce_minimum_te_thickness(
             f"à 80 % de l'épaisseur maximale du profil ({0.8 * max_th:.4f}) pour éviter toute inversion de faces."
         )
     if min_te > 0.0 and float(airfoil.TE_thickness()) < min_te:
+        coords = np.asarray(airfoil.coordinates, dtype=float)
+        if coords.ndim == 2 and coords.shape[0] >= 3 and coords[0, 1] <= coords[-1, 1]:
+            # Avoid numerical sign inversion at sharp TE (e.g. +/-1e-17) causing set_TE_thickness() to cross surfaces.
+            coords = coords.copy()
+            te_mid = 0.5 * (coords[0, 1] + coords[-1, 1])
+            coords[0, 1] = te_mid + 1e-12
+            coords[-1, 1] = te_mid - 1e-12
+            airfoil = asb.Airfoil(name=airfoil.name, coordinates=coords)
         return airfoil.set_TE_thickness(thickness=min_te)
     return airfoil
 
@@ -1571,3 +1579,226 @@ def generate_synthetic_cfd_vtu(
         out.parent.mkdir(parents=True, exist_ok=True)
         combined.save(str(out), binary=True)
     return combined
+
+
+def inspect_su2_mesh(su2_path: str | Path) -> dict[str, Any]:
+    """Parse an ASCII SU2 mesh header and return element, point, and physical marker counts."""
+    path = Path(su2_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Maillage SU2 introuvable : {path}")
+    file_size = int(path.stat().st_size)
+    if file_size <= 0:
+        raise ValueError(f"Le maillage SU2 est vide (0 octet) : {path}")
+
+    ndime = 0
+    nelem = 0
+    npoin = 0
+    nmark = 0
+    markers: dict[str, int] = {}
+    current_tag: str | None = None
+
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("%"):
+                continue
+            if line.startswith("NDIME="):
+                ndime = int(line.split("=", 1)[1].strip())
+            elif line.startswith("NELEM="):
+                nelem = int(line.split("=", 1)[1].strip().split()[0])
+            elif line.startswith("NPOIN="):
+                npoin = int(line.split("=", 1)[1].strip().split()[0])
+            elif line.startswith("NMARK="):
+                nmark = int(line.split("=", 1)[1].strip().split()[0])
+            elif line.startswith("MARKER_TAG="):
+                current_tag = line.split("=", 1)[1].strip()
+                markers.setdefault(current_tag, 0)
+            elif line.startswith("MARKER_ELEMS=") and current_tag is not None:
+                markers[current_tag] = int(line.split("=", 1)[1].strip().split()[0])
+                current_tag = None
+
+    return {
+        "path": str(path),
+        "file_size_bytes": file_size,
+        "ndime": ndime,
+        "nelem": nelem,
+        "npoin": npoin,
+        "nmark": nmark,
+        "markers": markers,
+    }
+
+
+def _add_farfield_box_geo(
+    gmsh_mod: Any,
+    center: tuple[float, float, float],
+    radius: float,
+    far_size: float,
+) -> list[int]:
+    """Create the six planar faces of the outer fluid farfield box in gmsh.model.geo."""
+    cx, cy, cz = center
+    x0, x1 = cx - radius, cx + radius
+    y0, y1 = cy - radius, cy + radius
+    z0, z1 = cz - radius, cz + radius
+
+    pts = [
+        gmsh_mod.model.geo.addPoint(x, y, z, far_size)
+        for z in (z0, z1)
+        for y in (y0, y1)
+        for x in (x0, x1)
+    ]
+    edges = [
+        gmsh_mod.model.geo.addLine(pts[0], pts[1]),
+        gmsh_mod.model.geo.addLine(pts[1], pts[3]),
+        gmsh_mod.model.geo.addLine(pts[3], pts[2]),
+        gmsh_mod.model.geo.addLine(pts[2], pts[0]),
+        gmsh_mod.model.geo.addLine(pts[4], pts[5]),
+        gmsh_mod.model.geo.addLine(pts[5], pts[7]),
+        gmsh_mod.model.geo.addLine(pts[7], pts[6]),
+        gmsh_mod.model.geo.addLine(pts[6], pts[4]),
+        gmsh_mod.model.geo.addLine(pts[0], pts[4]),
+        gmsh_mod.model.geo.addLine(pts[1], pts[5]),
+        gmsh_mod.model.geo.addLine(pts[3], pts[7]),
+        gmsh_mod.model.geo.addLine(pts[2], pts[6]),
+    ]
+    loops = [
+        [-edges[0], -edges[3], -edges[2], -edges[1]],
+        [edges[4], edges[5], edges[6], edges[7]],
+        [edges[0], edges[9], -edges[4], -edges[8]],
+        [edges[1], edges[10], -edges[5], -edges[9]],
+        [edges[2], edges[11], -edges[6], -edges[10]],
+        [edges[3], edges[8], -edges[7], -edges[11]],
+    ]
+    return [
+        gmsh_mod.model.geo.addPlaneSurface([gmsh_mod.model.geo.addCurveLoop(loop)])
+        for loop in loops
+    ]
+
+
+def generate_volume_mesh(
+    stl_path: str | Path,
+    output_su2_path: str | Path,
+    farfield_radius: float = 10.0,
+    *,
+    wall_mesh_size: float | None = None,
+    farfield_mesh_size: float | None = None,
+    wall_marker: str = "WALL",
+    farfield_marker: str = "FARFIELD",
+    fluid_marker: str = "FLUID",
+    algorithm_3d: int = 1,
+) -> Path:
+    """Generate a 3D CFD tetrahedral fluid volume mesh (.su2) around a watertight wing STL via Gmsh."""
+    import gmsh
+
+    stl = Path(stl_path)
+    if not stl.exists():
+        raise FileNotFoundError(f"Fichier STL introuvable : {stl}")
+    if stl.stat().st_size <= 0:
+        raise ValueError(f"Le fichier STL est vide : {stl}")
+
+    far_factor = float(farfield_radius)
+    if not np.isfinite(far_factor) or far_factor <= 1.0:
+        raise ValueError(f"farfield_radius doit être fini et > 1.0 (reçu {farfield_radius!r}).")
+
+    if not wall_marker or not farfield_marker:
+        raise ValueError("Les marqueurs wall_marker et farfield_marker doivent être non vides.")
+
+    surf_probe = pv.read(str(stl))
+    if surf_probe.n_cells <= 0 or surf_probe.n_points <= 0:
+        raise ValueError(f"Le maillage STL ne contient aucune face valide : {stl}")
+    xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf_probe.bounds)
+    if not all(np.isfinite(v) for v in (xmin, xmax, ymin, ymax, zmin, zmax)):
+        raise ValueError(f"Bornes STL non finies : {stl}")
+
+    center = (0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax))
+    ref_span = max(ymax - ymin, xmax - xmin, zmax - zmin, 1e-3)
+    domain_radius = far_factor * ref_span
+
+    wall_size = (
+        _validate_finite_positive(wall_mesh_size, "wall_mesh_size")
+        if wall_mesh_size is not None
+        else max(0.012 * ref_span, 1e-4)
+    )
+    far_size = (
+        _validate_finite_positive(farfield_mesh_size, "farfield_mesh_size")
+        if farfield_mesh_size is not None
+        else max(0.35 * domain_radius, 5.0 * wall_size)
+    )
+
+    out_path = Path(output_su2_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    was_initialized = bool(gmsh.isInitialized())
+    if not was_initialized:
+        gmsh.initialize(interruptible=False)
+
+    model_name = "droneopt_cfd_volume"
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add(model_name)
+        gmsh.merge(str(stl))
+        gmsh.model.mesh.removeDuplicateNodes()
+
+        wing_surfs = [int(tag) for _dim, tag in gmsh.model.getEntities(2)]
+        if not wing_surfs:
+            raise ValueError(f"Aucune surface 2D importée depuis {stl}")
+
+        far_surfs = _add_farfield_box_geo(gmsh, center, domain_radius, far_size)
+        sl_far = gmsh.model.geo.addSurfaceLoop(far_surfs)
+        sl_wing = gmsh.model.geo.addSurfaceLoop(wing_surfs)
+        fluid_vol = gmsh.model.geo.addVolume([sl_far, sl_wing])
+        gmsh.model.geo.synchronize()
+
+        wing_nodes = sorted(
+            {
+                int(node_tag)
+                for surf_tag in wing_surfs
+                for node_tag in gmsh.model.mesh.getNodes(2, surf_tag, includeBoundary=True)[0]
+            }
+        )
+        if len(wing_nodes) > 400:
+            step = max(1, len(wing_nodes) // 400)
+            wing_nodes = wing_nodes[::step]
+
+        if wing_nodes:
+            dist_field = gmsh.model.mesh.field.add("Distance")
+            gmsh.model.mesh.field.setNumbers(dist_field, "NodesList", wing_nodes)
+            thresh_field = gmsh.model.mesh.field.add("Threshold")
+            gmsh.model.mesh.field.setNumber(thresh_field, "InField", dist_field)
+            gmsh.model.mesh.field.setNumber(thresh_field, "SizeMin", wall_size)
+            gmsh.model.mesh.field.setNumber(thresh_field, "SizeMax", far_size)
+            gmsh.model.mesh.field.setNumber(thresh_field, "DistMin", 0.05 * ref_span)
+            gmsh.model.mesh.field.setNumber(thresh_field, "DistMax", 0.65 * domain_radius)
+            gmsh.model.mesh.field.setNumber(thresh_field, "Sigmoid", 1)
+            gmsh.model.mesh.field.setAsBackgroundMesh(thresh_field)
+
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.Algorithm3D", int(algorithm_3d))
+        gmsh.option.setNumber("Mesh.SaveAll", 0)
+
+        pg_wall = gmsh.model.addPhysicalGroup(2, wing_surfs)
+        gmsh.model.setPhysicalName(2, pg_wall, wall_marker)
+        pg_far = gmsh.model.addPhysicalGroup(2, far_surfs)
+        gmsh.model.setPhysicalName(2, pg_far, farfield_marker)
+        pg_fluid = gmsh.model.addPhysicalGroup(3, [fluid_vol])
+        gmsh.model.setPhysicalName(3, pg_fluid, fluid_marker)
+
+        gmsh.model.mesh.generate(3)
+        gmsh.write(str(out_path))
+    finally:
+        try:
+            gmsh.model.remove()
+        except Exception:  # noqa: BLE001
+            pass
+        if not was_initialized and gmsh.isInitialized():
+            gmsh.finalize()
+
+    su2_info = inspect_su2_mesh(out_path)
+    if su2_info["nelem"] <= 0 or su2_info["npoin"] <= 0:
+        raise RuntimeError(f"Le maillage SU2 généré ne contient aucun élément : {out_path}")
+    if wall_marker not in su2_info["markers"] or farfield_marker not in su2_info["markers"]:
+        raise RuntimeError(
+            f"Marqueurs attendus ({wall_marker}, {farfield_marker}) absents dans {out_path} : {su2_info['markers']}"
+        )
+    return out_path
