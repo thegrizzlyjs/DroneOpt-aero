@@ -47,6 +47,7 @@ from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
+    DEFAULT_WEB_MAX_CELLS,
     CFDFieldDataset,
     Viewer3DOptions,
     build_3d_plotter,
@@ -54,6 +55,9 @@ from .geometry_3d import (
     build_wing_mesh,
     export_stl_bytes,
     ingest_cfd_vtk,
+    launch_native_cfd_viewer,
+    recommend_render_strategy,
+    select_cfd_result_file,
     select_render_backend,
     validate_mesh,
 )
@@ -498,6 +502,8 @@ def build_viewer_3d_options(
     scalar_field: str = "Cp",
     show_streamlines: bool = False,
     show_friction_vectors: bool = False,
+    cmap: str = "coolwarm",
+    show_grid: bool = True,
 ) -> Viewer3DOptions:
     """Construct validated 3D viewer rendering options."""
     return Viewer3DOptions(
@@ -511,6 +517,67 @@ def build_viewer_3d_options(
         scalar_field=scalar_field,
         show_streamlines=show_streamlines,
         show_friction_vectors=show_friction_vectors,
+        cmap=cmap,
+        show_grid=show_grid,
+    )
+
+
+def list_available_cfd_results(
+    cases_root: Path,
+    sample_vtu_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Discover CFD result files, prioritizing flow.vtu over surface_flow.vtu in each case."""
+    entries: list[dict[str, Any]] = []
+    if sample_vtu_path is not None and Path(sample_vtu_path).is_file():
+        sp = Path(sample_vtu_path)
+        entries.append(
+            {
+                "label": f"Échantillon intégré ({sp.name})",
+                "path": sp,
+                "kind": "hybrid",
+                "case_dir": None,
+                "companion_surface_path": None,
+                "file_size_bytes": int(sp.stat().st_size),
+            }
+        )
+
+    for cdir in list_cfd_cases(cases_root):
+        picked = select_cfd_result_file(cdir / "results")
+        if picked is None:
+            continue
+        kind_desc = {
+            "volume": f"Volumique 3D ({Path(picked['path']).name})",
+            "surface": f"Surface ({Path(picked['path']).name})",
+            "hybrid": Path(picked["path"]).name,
+        }.get(picked["kind"], Path(picked["path"]).name)
+        entries.append(
+            {
+                "label": f"Calcul CFD : {cdir.name} — {kind_desc}",
+                "path": Path(picked["path"]),
+                "kind": picked["kind"],
+                "case_dir": cdir,
+                "companion_surface_path": picked.get("companion_surface_path"),
+                "file_size_bytes": int(picked["file_size_bytes"]),
+            }
+        )
+    return entries
+
+
+def open_native_cfd_viewer(
+    vtu_source: Path | str,
+    *,
+    scalar_field: str = "Cp",
+    cmap: str = "coolwarm",
+    show_streamlines: bool = True,
+    show_volume_slice: bool = True,
+) -> dict[str, Any]:
+    """Launch a detached native PyVista desktop window for responsive 60 FPS CFD exploration."""
+    return launch_native_cfd_viewer(
+        vtu_source,
+        scalar_field=scalar_field,
+        cmap=cmap,
+        show_streamlines=show_streamlines,
+        show_volume_slice=show_volume_slice,
     )
 
 
@@ -769,6 +836,24 @@ def prepare_3d_viewer_context(
     )
     stl_bytes = export_stl_bytes(mesh, minimum_TE_thickness=opts.minimum_te_thickness)
 
+    active_cells = (
+        cfd_data.volume_n_cells
+        if (cfd_data is not None and cfd_data.volume_n_cells > 0)
+        else (cfd_data.surface_n_cells if cfd_data is not None else int(mesh_report["n_cells"]))
+    )
+    render_strategy = recommend_render_strategy(active_cells, threshold=DEFAULT_WEB_MAX_CELLS)
+    cfd_source_info = (
+        {
+            "source_path": cfd_data.source_path,
+            "source_kind": cfd_data.source_kind,
+            "volume_n_cells": cfd_data.volume_n_cells,
+            "surface_n_cells": cfd_data.surface_n_cells,
+            "available_scalars": list(cfd_data.available_scalars),
+        }
+        if cfd_data is not None
+        else None
+    )
+
     winglet_diagnostic: dict[str, Any] | None = None
     if rjob.winglets.enabled:
         tip_chord_m = float(pf.c[-1])
@@ -787,6 +872,8 @@ def prepare_3d_viewer_context(
         "stl_bytes": stl_bytes,
         "file_name": file_name,
         "mesh_report": mesh_report,
+        "render_strategy": render_strategy,
+        "cfd_source_info": cfd_source_info,
         "winglet_diagnostic": winglet_diagnostic,
         "design_label": design_label,
         "source_used": source_used,

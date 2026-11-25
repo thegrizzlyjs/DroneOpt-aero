@@ -29,6 +29,15 @@ from .config import (
 from .geometry import airfoil_coordinates
 
 DEFAULT_MIN_TE_THICKNESS: float = 0.002
+DEFAULT_WEB_MAX_CELLS: int = 25_000
+ALLOWED_CFD_SCALARS: tuple[str, ...] = ("Cp", "p", "Mach", "U_mag")
+ALLOWED_CFD_CMAPS: tuple[str, ...] = ("coolwarm", "jet", "turbo", "viridis", "RdBu_r")
+_SCALAR_TITLES: dict[str, str] = {
+    "Cp": "Cp",
+    "p": "p (Pa)",
+    "Mach": "Mach",
+    "U_mag": "|U| (m/s)",
+}
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,8 @@ class Viewer3DOptions:
     scalar_field: str = "Cp"
     show_streamlines: bool = False
     show_friction_vectors: bool = False
+    cmap: str = "coolwarm"
+    show_grid: bool = True
 
     def __post_init__(self) -> None:
         min_te = _validate_finite_non_negative(self.minimum_te_thickness, "minimum_te_thickness")
@@ -60,8 +71,12 @@ class Viewer3DOptions:
         width, height = int(self.window_size[0]), int(self.window_size[1])
         if width <= 0 or height <= 0:
             raise ValueError("window_size doit contenir des dimensions strictement positives.")
-        if self.scalar_field not in {"Cp", "p"}:
-            raise ValueError(f"scalar_field doit être 'Cp' ou 'p' (reçu {self.scalar_field!r}).")
+        if self.scalar_field not in ALLOWED_CFD_SCALARS:
+            raise ValueError(
+                f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {self.scalar_field!r})."
+            )
+        if self.cmap not in ALLOWED_CFD_CMAPS:
+            raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {self.cmap!r}).")
         object.__setattr__(self, "wireframe", bool(self.wireframe))
         object.__setattr__(self, "show_axes", bool(self.show_axes))
         object.__setattr__(self, "show_cg", bool(self.show_cg))
@@ -72,6 +87,7 @@ class Viewer3DOptions:
         object.__setattr__(self, "show_cp", bool(self.show_cp))
         object.__setattr__(self, "show_streamlines", bool(self.show_streamlines))
         object.__setattr__(self, "show_friction_vectors", bool(self.show_friction_vectors))
+        object.__setattr__(self, "show_grid", bool(self.show_grid))
 
 
 @dataclass
@@ -84,6 +100,10 @@ class CFDFieldDataset:
     available_scalars: list[str]
     available_vectors: list[str]
     global_metrics: dict[str, float]
+    source_path: str | None = None
+    source_kind: Literal["volume", "surface", "hybrid"] = "surface"
+    volume_n_cells: int = 0
+    surface_n_cells: int = 0
 
 
 @dataclass(frozen=True)
@@ -948,11 +968,11 @@ def build_3d_plotter(
             name="wing_mesh",
         )
     elif show_scalar_skin:
-        bar_title = "Cp" if opts.scalar_field == "Cp" else "p (Pa)"
+        bar_title = _SCALAR_TITLES.get(opts.scalar_field, opts.scalar_field)
         plotter.add_mesh(
             mesh,
             scalars=opts.scalar_field,
-            cmap="coolwarm",
+            cmap=opts.cmap,
             style="surface",
             smooth_shading=True,
             specular=0.20,
@@ -1043,6 +1063,9 @@ def build_3d_plotter(
                 name=axis_name,
             )
 
+    if opts.show_grid and mesh.n_cells > 0:
+        plotter.show_grid(color="#64748b", font_size=10)
+
     cg_pt = _valid_xyz(cg_xyz)
     if opts.show_cg and cg_pt is not None:
         plotter.add_mesh(
@@ -1078,6 +1101,7 @@ def build_3d_plotter(
 # --------------------------------------------------------------------------- #
 _SCALAR_P_ALIASES = ("p", "Pressure", "pressure", "Static_Pressure", "p_static")
 _SCALAR_CP_ALIASES = ("Cp", "Pressure_Coefficient", "cp", "C_p")
+_SCALAR_MACH_ALIASES = ("Mach", "mach", "Ma", "M")
 _VECTOR_U_ALIASES = ("U", "Velocity", "velocity")
 _VECTOR_FRICTION_ALIASES = (
     "wall_friction",
@@ -1086,6 +1110,84 @@ _VECTOR_FRICTION_ALIASES = (
     "Skin_Friction_Coefficient",
     "tau_w",
 )
+
+
+def select_cfd_result_file(results_dir: str | Path) -> dict[str, Any] | None:
+    """Locate the highest-detail CFD VTU/VTK file in a case or results directory, prioritizing flow.vtu."""
+    base = Path(results_dir)
+    if not base.exists() or not base.is_dir():
+        return None
+    target_dir = base / "results" if (base / "results").is_dir() else base
+
+    flow_path = target_dir / "flow.vtu"
+    surf_path = target_dir / "surface_flow.vtu"
+    hybrid_path = target_dir / "flow_solution.vtu"
+
+    if flow_path.is_file() and flow_path.stat().st_size > 0:
+        companion = surf_path if (surf_path.is_file() and surf_path.stat().st_size > 0) else None
+        return {
+            "path": flow_path,
+            "kind": "volume",
+            "companion_surface_path": companion,
+            "file_size_bytes": int(flow_path.stat().st_size),
+        }
+
+    if surf_path.is_file() and surf_path.stat().st_size > 0:
+        return {
+            "path": surf_path,
+            "kind": "surface",
+            "companion_surface_path": None,
+            "file_size_bytes": int(surf_path.stat().st_size),
+        }
+
+    if hybrid_path.is_file() and hybrid_path.stat().st_size > 0:
+        return {
+            "path": hybrid_path,
+            "kind": "hybrid",
+            "companion_surface_path": None,
+            "file_size_bytes": int(hybrid_path.stat().st_size),
+        }
+
+    candidates = [
+        p
+        for pattern in ("*.vtu", "*.vtk")
+        for p in target_dir.glob(pattern)
+        if p.is_file() and p.stat().st_size > 0
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda p: p.stat().st_size)
+    return {
+        "path": best,
+        "kind": "hybrid",
+        "companion_surface_path": None,
+        "file_size_bytes": int(best.stat().st_size),
+    }
+
+
+def recommend_render_strategy(
+    n_cells: int,
+    *,
+    threshold: int = DEFAULT_WEB_MAX_CELLS,
+) -> dict[str, Any]:
+    """Recommend embedded web rendering or detached native PyVista rendering based on mesh density."""
+    cells = max(0, int(n_cells))
+    limit = max(1, int(threshold))
+    use_native = cells > limit
+    mode: Literal["web", "native_recommended"] = "native_recommended" if use_native else "web"
+    reason = (
+        f"Maillage volumique dense ({cells:,} cellules > seuil {limit:,}) : "
+        "fenêtre graphique native PyVista recommandée pour 60 FPS."
+        if use_native
+        else f"Maillage léger ({cells:,} cellules ≤ {limit:,}) : affichage web intégré fluide."
+    ).replace(",", " ")
+    return {
+        "mode": mode,
+        "n_cells": cells,
+        "threshold": limit,
+        "use_native_recommended": use_native,
+        "reason": reason,
+    }
 
 
 def _pick_field_array(data_attrs: Any, aliases: tuple[str, ...]) -> np.ndarray | None:
@@ -1102,8 +1204,9 @@ def _normalize_cfd_fields(
     p_inf_pa: float,
     rho_inf_kg_m3: float,
     u_inf_ms: float,
+    a_inf_ms: float = 340.0,
 ) -> pv.DataSet:
-    """Normalize scalar (p, Cp) and vector (U, wall_friction) arrays on point_data."""
+    """Normalize scalar (p, Cp, Mach, U_mag) and vector (U, wall_friction) arrays on point_data."""
     ds = dataset.copy(deep=True)
     if ds.n_cells > 0 and ds.cell_data.keys():
         ds = ds.cell_data_to_point_data(pass_cell_data=True)
@@ -1129,6 +1232,12 @@ def _normalize_cfd_fields(
     if u_arr is not None and u_arr.ndim == 2 and u_arr.shape[1] == 3:
         ds.point_data["U"] = np.asarray(u_arr, dtype=float)
         ds.point_data["U_mag"] = np.linalg.norm(u_arr, axis=1)
+
+    mach_arr = _pick_field_array(ds.point_data, _SCALAR_MACH_ALIASES)
+    if mach_arr is None and "U_mag" in ds.point_data and float(a_inf_ms) > 1.0:
+        mach_arr = np.asarray(ds.point_data["U_mag"], dtype=float) / float(a_inf_ms)
+    if mach_arr is not None:
+        ds.point_data["Mach"] = np.asarray(mach_arr, dtype=float)
 
     tau_arr = _pick_field_array(ds.point_data, _VECTOR_FRICTION_ALIASES)
     if tau_arr is not None and tau_arr.ndim == 2 and tau_arr.shape[1] == 3:
@@ -1236,12 +1345,33 @@ def ingest_cfd_vtk(
     c_ref_m: float | None = None,
     x_cg_m: float | None = None,
     wing_mesh: pv.PolyData | None = None,
+    companion_surface_path: str | Path | None = None,
     n_streamlines: int = 24,
 ) -> CFDFieldDataset:
-    """Read a VTK/VTU CFD result file and normalize surface scalars, vectors, and streamlines."""
-    path = Path(filepath)
-    if not path.exists():
-        raise FileNotFoundError(f"Fichier CFD introuvable : {path}")
+    """Read a VTK/VTU CFD file or results directory and normalize scalars, vectors, and streamlines."""
+    raw_path = Path(filepath)
+    if not raw_path.exists():
+        raise FileNotFoundError(f"Fichier CFD introuvable : {raw_path}")
+
+    companion_path = Path(companion_surface_path) if companion_surface_path is not None else None
+    source_kind: Literal["volume", "surface", "hybrid"] = "surface"
+    if raw_path.is_dir():
+        picked = select_cfd_result_file(raw_path)
+        if picked is None:
+            raise FileNotFoundError(f"Aucun résultat CFD (.vtu / .vtk) trouvé dans : {raw_path}")
+        path = Path(picked["path"])
+        source_kind = picked["kind"]
+        if companion_path is None and picked.get("companion_surface_path") is not None:
+            companion_path = Path(picked["companion_surface_path"])
+    else:
+        path = raw_path
+        if (
+            companion_path is None
+            and path.name == "flow.vtu"
+            and (path.parent / "surface_flow.vtu").is_file()
+            and (path.parent / "surface_flow.vtu").stat().st_size > 0
+        ):
+            companion_path = path.parent / "surface_flow.vtu"
 
     raw = pv.read(str(path))
     if isinstance(raw, pv.MultiBlock):
@@ -1275,6 +1405,7 @@ def ingest_cfd_vtk(
     streamlines_mesh: pv.PolyData | None = None
 
     if "region_id" in dataset.cell_data:
+        source_kind = "hybrid"
         region_ids = np.asarray(dataset.cell_data["region_id"], dtype=int)
         skin_idx = np.where(region_ids == 1)[0]
         if skin_idx.size == 0:
@@ -1293,33 +1424,47 @@ def ingest_cfd_vtk(
             if len(cell_types) > 0:
                 has_3d_cells = bool(np.any(np.asarray(cell_types) >= 10))
         if has_3d_cells:
+            source_kind = "volume"
             norm_vol = _normalize_cfd_fields(dataset, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
             volume_mesh = norm_vol
-            if wing_mesh is not None:
+            if companion_path is not None and companion_path.is_file() and companion_path.stat().st_size > 0:
+                comp_surf = pv.read(str(companion_path)).extract_surface(algorithm="dataset_surface")
+                surface_mesh = _normalize_cfd_fields(comp_surf, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+            elif wing_mesh is not None:
                 sampled = wing_mesh.sample(norm_vol)
                 surface_mesh = _normalize_cfd_fields(sampled, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
             else:
                 surface_mesh = norm_vol.extract_surface(algorithm="dataset_surface")
 
             if "U" in norm_vol.point_data:
-                xmin, xmax, ymin, ymax, zmin, zmax = norm_vol.bounds
-                span_b = max(0.2, float(ymax - ymin))
-                x_seed = xmin + 0.1 * max(0.05, float(xmax - xmin))
-                z_mid = 0.5 * (zmin + zmax)
+                vxmin, vxmax, vymin, vymax, vzmin, vzmax = (float(v) for v in norm_vol.bounds)
+                if surface_mesh.n_cells > 0:
+                    sxmin, sxmax, symin, symax, szmin, szmax = (float(v) for v in surface_mesh.bounds)
+                else:
+                    sxmin, sxmax, symin, symax, szmin, szmax = vxmin, vxmax, vymin, vymax, vzmin, vzmax
+                wing_span = max(0.2, symax - symin)
+                wing_chord = max(0.05, sxmax - sxmin)
+                x_seed = max(vxmin + 0.05, sxmin - 0.30 * wing_chord)
+                y_lo = max(vymin + 0.05, symin - 0.05 * wing_span)
+                y_hi = min(vymax - 0.05, symax + 0.05 * wing_span)
+                if y_hi <= y_lo:
+                    y_lo, y_hi = vymin + 0.1 * (vymax - vymin), vymax - 0.1 * (vymax - vymin)
+                z_seed = float(np.clip(0.5 * (szmin + szmax) + 0.02 * wing_chord, vzmin + 0.02, vzmax - 0.02))
                 seed_line = pv.Line(
-                    (x_seed, ymin + 0.1 * span_b, z_mid),
-                    (x_seed, ymax - 0.1 * span_b, z_mid),
+                    (x_seed, y_lo, z_seed),
+                    (x_seed, y_hi, z_seed),
                     resolution=max(4, int(n_streamlines) - 1),
                 )
                 sl = norm_vol.streamlines_from_source(
                     seed_line,
                     vectors="U",
                     integration_direction="both",
-                    max_length=2.5 * max(span_b, float(xmax - xmin)),
+                    max_length=max(1.5, 4.0 * max(wing_span, wing_chord)),
                 )
                 if sl.n_cells > 0:
                     streamlines_mesh = _normalize_cfd_fields(sl, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
         else:
+            source_kind = "surface"
             surf_raw = dataset if isinstance(dataset, pv.PolyData) else dataset.extract_surface(algorithm="dataset_surface")
             surface_mesh = _normalize_cfd_fields(surf_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
 
@@ -1350,8 +1495,10 @@ def ingest_cfd_vtk(
         )
         global_metrics["p_inf_pa"] = p_inf
 
-    scalars = [k for k in ("Cp", "p", "U_mag", "tau_w_mag") if k in surface_mesh.point_data]
+    scalars = [k for k in ("Cp", "p", "Mach", "U_mag", "tau_w_mag") if k in surface_mesh.point_data]
     vectors = [k for k in ("U", "wall_friction") if k in surface_mesh.point_data]
+    vol_cells = int(volume_mesh.n_cells) if volume_mesh is not None else 0
+    surf_cells = int(surface_mesh.n_cells) if surface_mesh is not None else 0
     return CFDFieldDataset(
         surface_mesh=surface_mesh,
         streamlines_mesh=streamlines_mesh,
@@ -1359,6 +1506,10 @@ def ingest_cfd_vtk(
         available_scalars=scalars,
         available_vectors=vectors,
         global_metrics=global_metrics,
+        source_path=str(path),
+        source_kind=source_kind,
+        volume_n_cells=vol_cells,
+        surface_n_cells=surf_cells,
     )
 
 
@@ -1997,3 +2148,188 @@ def generate_volume_mesh(
             f"Marqueurs attendus ({wall_marker}, {farfield_marker}) absents dans {out_path} : {su2_info['markers']}"
         )
     return out_path
+
+
+def build_native_cfd_plotter(
+    vtu_path: str | Path,
+    *,
+    scalar_field: str = "Cp",
+    cmap: str = "coolwarm",
+    show_streamlines: bool = True,
+    show_volume_slice: bool = True,
+    show_axes: bool = True,
+    show_grid: bool = True,
+    off_screen: bool = False,
+    window_size: tuple[int, int] = (1280, 800),
+) -> pv.Plotter:
+    """Build a dedicated high-FPS native PyVista Plotter for dense volumetric CFD results."""
+    if scalar_field not in ALLOWED_CFD_SCALARS:
+        raise ValueError(f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {scalar_field!r}).")
+    if cmap not in ALLOWED_CFD_CMAPS:
+        raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {cmap!r}).")
+
+    configure_headless_vtk(force_off_screen=off_screen)
+    cfd_data = ingest_cfd_vtk(vtu_path)
+    surf = cfd_data.surface_mesh
+
+    active_field = scalar_field if scalar_field in surf.point_data else (
+        cfd_data.available_scalars[0] if cfd_data.available_scalars else None
+    )
+    bar_title = _SCALAR_TITLES.get(active_field or "", active_field or "Champ")
+
+    plotter = pv.Plotter(off_screen=off_screen, window_size=window_size)
+    plotter.set_background("#f7f9fc")
+
+    if active_field is not None:
+        plotter.add_mesh(
+            surf,
+            scalars=active_field,
+            cmap=cmap,
+            smooth_shading=True,
+            specular=0.2,
+            show_scalar_bar=True,
+            scalar_bar_args={"title": bar_title},
+            name="wing_mesh",
+        )
+    else:
+        plotter.add_mesh(surf, color="#3b82f6", smooth_shading=True, name="wing_mesh")
+
+    if (
+        show_volume_slice
+        and cfd_data.volume_mesh is not None
+        and active_field is not None
+        and active_field in cfd_data.volume_mesh.point_data
+    ):
+        xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf.bounds)
+        span = max(0.2, ymax - ymin)
+        chord = max(0.1, xmax - xmin)
+        clip_bounds = (
+            xmin - 0.5 * chord,
+            xmax + 1.5 * chord,
+            ymin - 0.25 * span,
+            ymax + 0.25 * span,
+            zmin - 0.5 * chord,
+            zmax + 0.5 * chord,
+        )
+        near_vol = cfd_data.volume_mesh.clip_box(clip_bounds, invert=False)
+        if near_vol.n_cells > 0:
+            sym_slice = near_vol.slice(normal="y", origin=(0.0, 0.0, 0.0))
+            if sym_slice.n_cells > 0:
+                plotter.add_mesh(
+                    sym_slice,
+                    scalars=active_field,
+                    cmap=cmap,
+                    opacity=0.65,
+                    show_scalar_bar=False,
+                    name="volume_slice_y0",
+                )
+
+    if (
+        show_streamlines
+        and cfd_data.streamlines_mesh is not None
+        and cfd_data.streamlines_mesh.n_cells > 0
+    ):
+        plotter.add_mesh(
+            cfd_data.streamlines_mesh,
+            color="#0284c7",
+            line_width=2.5,
+            show_scalar_bar=False,
+            name="cfd_streamlines",
+        )
+
+    if show_axes:
+        plotter.add_axes(xlabel="X", ylabel="Y", zlabel="Z")
+    if show_grid and surf.n_cells > 0:
+        plotter.show_grid(color="#64748b", font_size=10)
+
+    plotter.view_isometric()
+    plotter.reset_camera()
+    return plotter
+
+
+def launch_native_cfd_viewer(
+    vtu_path: str | Path,
+    *,
+    scalar_field: str = "Cp",
+    cmap: str = "coolwarm",
+    show_streamlines: bool = True,
+    show_volume_slice: bool = True,
+    popen_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Spawn a detached native PyVista desktop window for responsive 60 FPS CFD inspection."""
+    if scalar_field not in ALLOWED_CFD_SCALARS:
+        raise ValueError(f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {scalar_field!r}).")
+    if cmap not in ALLOWED_CFD_CMAPS:
+        raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {cmap!r}).")
+
+    target = Path(vtu_path)
+    if not target.exists():
+        raise FileNotFoundError(f"Source CFD introuvable : {target}")
+    if target.is_dir():
+        picked = select_cfd_result_file(target)
+        if picked is None:
+            raise FileNotFoundError(f"Aucun fichier VTU/VTK valide dans : {target}")
+        resolved = Path(picked["path"])
+    else:
+        resolved = target
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "droneopt.geometry_3d",
+        "--view-vtu",
+        str(resolved),
+        "--scalar",
+        scalar_field,
+        "--cmap",
+        cmap,
+    ]
+    if not show_streamlines:
+        cmd.append("--no-streamlines")
+    if not show_volume_slice:
+        cmd.append("--no-slice")
+
+    project_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYVISTA_OFF_SCREEN="false")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else str(project_root)
+
+    launcher = popen_fn or subprocess.Popen
+    detach_kw = (
+        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+        if sys.platform.startswith("win")
+        else {"start_new_session": True}
+    )
+    proc = launcher(cmd, cwd=str(project_root), env=env, **detach_kw)
+    return {
+        "pid": int(getattr(proc, "pid", 0)),
+        "vtu_path": str(resolved),
+        "command": cmd,
+    }
+
+
+def _main_cli() -> None:
+    """CLI entrypoint for launching the standalone native PyVista CFD window."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Visionneuse 3D PyVista native pour résultats CFD")
+    parser.add_argument("--view-vtu", required=True, help="Chemin du fichier VTU/VTK ou du dossier de cas CFD")
+    parser.add_argument("--scalar", default="Cp", choices=list(ALLOWED_CFD_SCALARS))
+    parser.add_argument("--cmap", default="coolwarm", choices=list(ALLOWED_CFD_CMAPS))
+    parser.add_argument("--no-streamlines", action="store_true")
+    parser.add_argument("--no-slice", action="store_true")
+    args = parser.parse_args()
+
+    plotter = build_native_cfd_plotter(
+        Path(args.view_vtu),
+        scalar_field=args.scalar,
+        cmap=args.cmap,
+        show_streamlines=not args.no_streamlines,
+        show_volume_slice=not args.no_slice,
+        off_screen=False,
+    )
+    plotter.show(title=f"DroneOpt CFD — {Path(args.view_vtu).name}")
+
+
+if __name__ == "__main__":
+    _main_cli()

@@ -36,11 +36,13 @@ from droneopt.service import (
     import_job_config_bytes,
     launch_cfd_simulation,
     launch_optimization_run,
+    list_available_cfd_results,
     list_cfd_case_dirs,
     list_completed_runs,
     list_run_dirs,
     load_hardware_config_file,
     load_run_analysis,
+    open_native_cfd_viewer,
     parse_progress_metrics,
     prepare_3d_viewer_context,
     prepare_export_bundle,
@@ -184,11 +186,27 @@ with st.sidebar:
     )
     viewer_scalar_field = st.selectbox(
         "Champ scalaire affiché",
-        ["Cp", "p"],
+        ["Cp", "p", "Mach", "U_mag"],
         index=0,
-        format_func=lambda f: "Coefficient de pression (Cp)" if f == "Cp" else "Pression statique (p, Pa)",
+        format_func=lambda f: {
+            "Cp": "Coefficient de pression (Cp)",
+            "p": "Pression statique (p, Pa)",
+            "Mach": "Nombre de Mach (M)",
+            "U_mag": "Norme de vitesse (|U|, m/s)",
+        }[f],
         key="viewer3d.scalar_field",
         disabled=not viewer_show_cp,
+    )
+    viewer_cmap = st.selectbox(
+        "Palette aérodynamique",
+        ["coolwarm", "jet", "turbo", "viridis"],
+        index=0,
+        key="viewer3d.cmap",
+    )
+    viewer_show_grid = st.toggle(
+        "Grille de référence 3D",
+        value=True,
+        key="viewer3d.show_grid",
     )
     viewer_show_streamlines = st.toggle(
         "Lignes de courant 3D (Streamlines)",
@@ -876,14 +894,8 @@ with tab_3d:
             viewer_source = "start"
 
         sample_vtu_path = ROOT / DEFAULT_SAMPLE_VTU_REL
-        cfd_case_vtus = [
-            d for d in list_cfd_case_dirs(CFD_CASES) if (d / "results" / "flow_solution.vtu").exists()
-        ]
-        vtu_options: dict[str, Path] = {}
-        if sample_vtu_path.exists():
-            vtu_options["Échantillon intégré (sample_cfd_result.vtu)"] = sample_vtu_path
-        for cdir in cfd_case_vtus:
-            vtu_options[f"Calcul CFD : {cdir.name}"] = cdir / "results" / "flow_solution.vtu"
+        cfd_entries = list_available_cfd_results(CFD_CASES, sample_vtu_path)
+        vtu_options: dict[str, Path] = {entry["label"]: entry["path"] for entry in cfd_entries}
 
         c_vtu1, c_vtu2 = st.columns([1.2, 1])
         with c_vtu1:
@@ -914,6 +926,8 @@ with tab_3d:
             scalar_field=viewer_scalar_field,
             show_streamlines=viewer_show_streamlines,
             show_friction_vectors=viewer_show_friction,
+            cmap=viewer_cmap,
+            show_grid=viewer_show_grid,
         )
         viewer_ctx = prepare_3d_viewer_context(
             job,
@@ -976,6 +990,32 @@ with tab_3d:
             width="stretch",
             key="viewer3d.download_stl",
         )
+
+        rs = viewer_ctx["render_strategy"]
+        cfd_src = viewer_ctx.get("cfd_source_info")
+        if rs["use_native_recommended"]:
+            st.info(rs["reason"])
+        elif cfd_src is not None:
+            st.caption(
+                f"{rs['reason']} · Type : {cfd_src['source_kind']} "
+                f"({cfd_src['surface_n_cells']} faces peau"
+                + (f", {cfd_src['volume_n_cells']} cellules volume)" if cfd_src["volume_n_cells"] else ")")
+            )
+        if isinstance(active_vtu_source, Path) and active_vtu_source.exists():
+            if st.button(
+                "Ouvrir dans la fenêtre 3D native (PyVista 60 FPS)",
+                icon=":material/open_in_new:",
+                width="stretch",
+                key="viewer3d.open_native_btn",
+            ):
+                native_info = open_native_cfd_viewer(
+                    active_vtu_source,
+                    scalar_field=viewer_scalar_field,
+                    cmap=viewer_cmap,
+                    show_streamlines=True,
+                    show_volume_slice=True,
+                )
+                st.toast(f"Fenêtre native PyVista ouverte (PID {native_info['pid']}).")
 
         with st.container(border=True):
             st.subheader(
