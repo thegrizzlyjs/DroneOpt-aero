@@ -1,0 +1,221 @@
+"""Unit and integration tests for 3D wing reconstruction and watertight STL export."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+import aerosandbox as asb
+import numpy as np
+import pytest
+import pyvista as pv
+
+from droneopt.config import (
+    JobConfig,
+    Mission,
+    WingDesign,
+    WingletConfig,
+    decode,
+    default_vector,
+    planform,
+)
+from droneopt.geometry import airfoil_coordinates
+from droneopt.geometry_3d import (
+    DEFAULT_MIN_TE_THICKNESS,
+    airplane_to_polydata,
+    build_airplane_3d,
+    build_wing_mesh,
+    enforce_minimum_te_thickness,
+    export_stl,
+    validate_mesh,
+)
+
+
+def _measure_slice_chords(mesh: pv.PolyData, half_span: float, n_stations: int = 161) -> tuple[np.ndarray, np.ndarray]:
+    """Slice a PolyData wing along spanwise stations inside (-b/2, b/2) and measure chord lengths."""
+    ys = np.linspace(-0.999 * half_span, 0.999 * half_span, n_stations)
+    chords = []
+    for y_val in ys:
+        slc = mesh.slice(normal="y", origin=(0.0, float(y_val), 0.0))
+        assert slc.n_points > 0, f"Empty spanwise slice at y={y_val}"
+        xmin, xmax, _, _, _, _ = slc.bounds
+        chords.append(float(xmax - xmin))
+    return ys, np.asarray(chords, dtype=float)
+
+
+def test_build_airplane_3d_accepts_multiple_input_types_and_validates():
+    """build_airplane_3d handles WingDesign, vectors, JobConfig, dicts and rejects invalid inputs."""
+    x_smooth = default_vector("smooth")
+    d_smooth = decode(x_smooth, "smooth")
+    job = JobConfig(winglets=WingletConfig(enabled=True))
+
+    ap_from_design = build_airplane_3d(d_smooth)
+    ap_from_vec = build_airplane_3d(x_smooth, param_mode="smooth")
+    ap_from_legacy = build_airplane_3d(default_vector("legacy"), param_mode="legacy")
+    ap_from_job = build_airplane_3d(job)
+    ap_from_dict = build_airplane_3d(
+        {
+            "span": 1.6,
+            "chords": [0.36, 0.30, 0.24, 0.17, 0.10],
+            "sweeps": [24.0, 24.0, 24.0, 24.0],
+            "twists": [0.0, -0.5, -1.5, -2.5, -3.5],
+            "camber": 0.015,
+            "reflex": 0.010,
+            "dihedral_deg": 3.0,
+            "winglets": {"enabled": True, "height_m": 0.09},
+        }
+    )
+
+    assert isinstance(ap_from_design, asb.Airplane)
+    assert len(ap_from_design.wings) == 1
+    assert len(ap_from_vec.wings) == 1
+    assert len(ap_from_legacy.wings) == 1
+    assert len(ap_from_job.wings) == 3
+    assert len(ap_from_dict.wings) == 3
+
+    # Verify dihedral raises wing tips in +Z symmetrically
+    tip_left_z = ap_from_dict.wings[0].xsecs[0].xyz_le[2]
+    tip_right_z = ap_from_dict.wings[0].xsecs[-1].xyz_le[2]
+    expected_z = 0.8 * np.tan(np.radians(3.0))
+    assert np.isclose(tip_left_z, expected_z)
+    assert np.isclose(tip_right_z, expected_z)
+
+    # Verify left and right winglets are exact mirrors across y=0
+    pts_r, _ = ap_from_dict.wings[1].mesh_body()
+    pts_l, _ = ap_from_dict.wings[2].mesh_body()
+    pts_l_mirrored = pts_l * np.array([1.0, -1.0, 1.0])
+    assert np.allclose(np.sort(pts_r, axis=0), np.sort(pts_l_mirrored, axis=0), atol=1e-12)
+
+    with pytest.raises(ValueError):
+        build_airplane_3d("invalid")
+    with pytest.raises(ValueError):
+        build_airplane_3d(d_smooth, dihedral_deg=60.0)
+    with pytest.raises(ValueError):
+        build_airplane_3d(d_smooth, minimum_airfoil_TE_thickness=-0.001)
+    with pytest.raises(ValueError):
+        build_airplane_3d(d_smooth, n_airfoil_points=2)
+
+
+def test_enforce_minimum_te_thickness_thickens_sharp_airfoil():
+    """Sharp trailing edges are thickened to at least minimum_airfoil_TE_thickness."""
+    coords = airfoil_coordinates(0.015, 0.010, 0.1008)
+    raw_af = asb.Airfoil(name="sharp", coordinates=coords)
+    assert raw_af.TE_thickness() < 1e-6
+
+    thick_af = enforce_minimum_te_thickness(raw_af, DEFAULT_MIN_TE_THICKNESS)
+    assert thick_af.TE_thickness() >= DEFAULT_MIN_TE_THICKNESS - 1e-9
+
+    # Already-thick airfoil should remain unchanged
+    same_af = enforce_minimum_te_thickness(thick_af, 0.001)
+    assert np.allclose(same_af.coordinates, thick_af.coordinates)
+
+    with pytest.raises(ValueError):
+        enforce_minimum_te_thickness(raw_af, -0.01)
+
+
+@pytest.mark.parametrize("with_winglets", [False, True])
+def test_polydata_mesh_is_clean_triangulated_and_manifold(with_winglets: bool):
+    """Cleaned PyVista PolyData has no isolated points, all triangles, valid normals, and is watertight."""
+    x_vec = default_vector("smooth")
+    winglets = WingletConfig(enabled=True, height_m=0.08, cant_angle_deg=80.0, toe_in_deg=6.0) if with_winglets else None
+    dihedral = 2.5 if with_winglets else 0.0
+
+    airplane = build_airplane_3d(
+        x_vec,
+        mission=Mission(),
+        winglets=winglets,
+        dihedral_deg=dihedral,
+        minimum_airfoil_TE_thickness=0.002,
+    )
+    mesh = airplane_to_polydata(airplane)
+    report = validate_mesh(mesh)
+
+    assert report["n_points"] > 0
+    assert report["n_cells"] > 0
+    assert report["n_isolated_points"] == 0
+    assert report["is_all_triangles"] is True
+    assert report["is_manifold"] is True
+    assert report["n_open_edges"] == 0
+    assert report["min_cell_area"] > 0.0
+    assert report["surface_area"] > 0.0
+    assert np.isfinite(report["volume"]) and report["volume"] > 0.0
+
+    assert "Normals" in mesh.cell_data
+    assert "Normals" in mesh.point_data
+    cell_norms = np.asarray(mesh.cell_data["Normals"], dtype=float)
+    point_norms = np.asarray(mesh.point_data["Normals"], dtype=float)
+    assert np.all(np.isfinite(cell_norms))
+    assert np.all(np.isfinite(point_norms))
+    assert np.allclose(np.linalg.norm(cell_norms, axis=1), 1.0, atol=1e-5)
+    assert np.allclose(np.linalg.norm(point_norms, axis=1), 1.0, atol=1e-5)
+
+
+def test_geometric_dimensions_match_design_within_half_percent():
+    """PyVista bounding box span and mean chord match the input design within 0.5%."""
+    # 1) Rectangular untwisted, unswept wing: direct bounding box check for both span and chord
+    rect_design = WingDesign(
+        span=1.80,
+        chords=np.array([0.30, 0.30, 0.30, 0.30, 0.30]),
+        sweeps=np.array([0.0, 0.0, 0.0, 0.0]),
+        twists=np.array([0.0, 0.0, 0.0, 0.0, 0.0]),
+        camber=0.015,
+        reflex=0.010,
+    )
+    rect_mesh = build_wing_mesh(rect_design)
+    xmin, xmax, ymin, ymax, _, _ = rect_mesh.bounds
+    measured_span = float(ymax - ymin)
+    measured_chord = float(xmax - xmin)
+    assert abs(measured_span - rect_design.span) / rect_design.span <= 0.005
+    assert abs(measured_chord - 0.30) / 0.30 <= 0.005
+
+    # 2) Swept, tapered, twisted default flying wing: span via bounding box, mean chord via slices
+    default_design = decode(default_vector("smooth"), "smooth")
+    pf = planform(default_design)
+    mesh = build_wing_mesh(default_design, mission=Mission())
+    _, _, ymin, ymax, _, _ = mesh.bounds
+    wing_span_measured = float(ymax - ymin)
+    assert abs(wing_span_measured - pf.span) / pf.span <= 0.005
+
+    ys, slice_chords = _measure_slice_chords(mesh, pf.span / 2.0)
+    trapz_fn = getattr(np, "trapezoid", None) or np.trapz
+    measured_area = float(trapz_fn(slice_chords, ys))
+    measured_mean_chord = measured_area / float(ys[-1] - ys[0])
+    expected_mean_chord = float(pf.S / pf.span)
+    assert abs(measured_mean_chord - expected_mean_chord) / expected_mean_chord <= 0.005
+
+    measured_mac = float(trapz_fn(slice_chords**2, ys) / measured_area)
+    assert abs(measured_mac - pf.mac) / pf.mac <= 0.005
+
+
+@pytest.mark.parametrize("with_winglets", [False, True])
+def test_export_stl_writes_and_reloads_watertight_mesh(tmp_path: Path, with_winglets: bool):
+    """export_stl writes a valid binary STL that reloads cleanly in PyVista."""
+    design = decode(default_vector("smooth"), "smooth")
+    winglets = WingletConfig(enabled=True) if with_winglets else None
+    out_stl = tmp_path / "nested" / ("wing_wl.stl" if with_winglets else "wing.stl")
+
+    ref_mesh = build_wing_mesh(design, mission=Mission(), winglets=winglets, minimum_airfoil_TE_thickness=0.002)
+    written_path = export_stl(
+        design,
+        out_stl,
+        minimum_TE_thickness=0.002,
+        mission=Mission(),
+        winglets=winglets,
+    )
+
+    assert written_path == out_stl
+    assert out_stl.exists()
+    assert out_stl.stat().st_size > 84
+
+    reloaded = pv.read(str(out_stl))
+    assert reloaded.n_cells == ref_mesh.n_cells
+    assert reloaded.is_all_triangles
+    assert np.allclose(reloaded.bounds, ref_mesh.bounds, rtol=1e-5, atol=1e-5)
+
+    reloaded_clean = reloaded.clean(tolerance=1e-7, absolute=True)
+    rep = validate_mesh(reloaded_clean)
+    assert rep["is_manifold"] is True
+    assert rep["n_open_edges"] == 0
+    assert rep["n_isolated_points"] == 0
+    assert rep["volume"] > 0.0
