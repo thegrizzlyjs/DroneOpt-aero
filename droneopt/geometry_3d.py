@@ -1581,8 +1581,149 @@ def generate_synthetic_cfd_vtu(
     return combined
 
 
-def inspect_su2_mesh(su2_path: str | Path) -> dict[str, Any]:
-    """Parse an ASCII SU2 mesh header and return element, point, and physical marker counts."""
+def _check_and_orient_su2_mesh(
+    su2_path: Path,
+    *,
+    fix_in_place: bool = False,
+) -> dict[str, Any]:
+    """Validate (and optionally fix in place) SU2 tetrahedra signed volumes and boundary face normals."""
+    lines = su2_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    n_lines = len(lines)
+    idx = 0
+
+    points: list[list[float]] = []
+    tet_rows: list[tuple[int, int, int, int, int]] = []  # (line_idx, v0, v1, v2, v3)
+    marker_faces: list[tuple[str, int, int, int, int]] = []  # (tag, line_idx, v0, v1, v2)
+
+    while idx < n_lines:
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("%"):
+            idx += 1
+            continue
+        if stripped.startswith("NELEM="):
+            nelem = int(stripped.split("=", 1)[1].strip().split()[0])
+            for k in range(nelem):
+                li = idx + 1 + k
+                if li >= n_lines:
+                    break
+                parts = lines[li].split()
+                if len(parts) >= 5 and int(parts[0]) == 10:
+                    tet_rows.append((li, int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])))
+            idx += 1 + nelem
+            continue
+        if stripped.startswith("NPOIN="):
+            npoin = int(stripped.split("=", 1)[1].strip().split()[0])
+            for k in range(npoin):
+                li = idx + 1 + k
+                if li >= n_lines:
+                    break
+                parts = lines[li].split()
+                if len(parts) >= 3:
+                    points.append([float(parts[0]), float(parts[1]), float(parts[2])])
+            idx += 1 + npoin
+            continue
+        if stripped.startswith("MARKER_TAG="):
+            tag = stripped.split("=", 1)[1].strip()
+            if idx + 1 < n_lines and lines[idx + 1].strip().startswith("MARKER_ELEMS="):
+                ne_mark = int(lines[idx + 1].strip().split("=", 1)[1].strip().split()[0])
+                for k in range(ne_mark):
+                    li = idx + 2 + k
+                    if li >= n_lines:
+                        break
+                    parts = lines[li].split()
+                    if len(parts) >= 4 and int(parts[0]) == 5:
+                        marker_faces.append((tag, li, int(parts[1]), int(parts[2]), int(parts[3])))
+                idx += 2 + ne_mark
+                continue
+        idx += 1
+
+    if not points or not tet_rows:
+        return {
+            "n_negative_volume_tets": 0,
+            "n_zero_volume_tets": 0,
+            "min_tet_volume": 0.0,
+            "n_misoriented_boundary_faces": 0,
+            "n_reoriented_tets": 0,
+            "n_reoriented_faces": 0,
+        }
+
+    pts_arr = np.asarray(points, dtype=float)
+    tet_idx = np.asarray([[v0, v1, v2, v3] for _, v0, v1, v2, v3 in tet_rows], dtype=np.int64)
+    p0 = pts_arr[tet_idx[:, 0]]
+    p1 = pts_arr[tet_idx[:, 1]]
+    p2 = pts_arr[tet_idx[:, 2]]
+    p3 = pts_arr[tet_idx[:, 3]]
+    signed_vols = np.einsum("ij,ij->i", np.cross(p1 - p0, p2 - p0), p3 - p0) / 6.0
+
+    neg_mask = signed_vols < 0.0
+    zero_mask = signed_vols == 0.0
+    n_reoriented_tets = 0
+
+    if fix_in_place and np.any(neg_mask):
+        for i in np.flatnonzero(neg_mask):
+            li, v0, v1, v2, v3 = tet_rows[int(i)]
+            parts = lines[li].split()
+            parts[2], parts[3] = parts[3], parts[2]
+            ending = "\n" if lines[li].endswith("\n") else ""
+            lines[li] = " ".join(parts) + ending
+            tet_rows[int(i)] = (li, v0, v2, v1, v3)
+            signed_vols[int(i)] = -signed_vols[int(i)]
+            n_reoriented_tets += 1
+        neg_mask = signed_vols < 0.0
+
+    # Map each boundary-touching triangular face to the 4th opposite vertex of its fluid tetrahedron
+    boundary_verts = {v for _, _, a, b, c in marker_faces for v in (a, b, c)}
+    face_to_opp: dict[tuple[int, int, int], int] = {}
+    for _, v0, v1, v2, v3 in tet_rows:
+        if (
+            (v0 in boundary_verts)
+            + (v1 in boundary_verts)
+            + (v2 in boundary_verts)
+            + (v3 in boundary_verts)
+        ) >= 3:
+            for tri, opp in (((v0, v1, v2), v3), ((v0, v1, v3), v2), ((v0, v2, v3), v1), ((v1, v2, v3), v0)):
+                face_to_opp[tuple(sorted(tri))] = opp
+
+    n_misoriented_faces = 0
+    n_reoriented_faces = 0
+    for _tag, li, a, b, c in marker_faces:
+        opp = face_to_opp.get(tuple(sorted((a, b, c))))
+        if opp is None:
+            continue
+        pa, pb, pc, popp = pts_arr[a], pts_arr[b], pts_arr[c], pts_arr[opp]
+        # SU2 expects boundary face normals to point into the fluid domain (toward the opposite tet vertex)
+        dot_inward = float(np.dot(np.cross(pb - pa, pc - pa), popp - pa))
+        if dot_inward <= 0.0:
+            if fix_in_place and dot_inward < 0.0:
+                parts = lines[li].split()
+                parts[2], parts[3] = parts[3], parts[2]
+                ending = "\n" if lines[li].endswith("\n") else ""
+                lines[li] = " ".join(parts) + ending
+                n_reoriented_faces += 1
+            else:
+                n_misoriented_faces += 1
+
+    if fix_in_place and (n_reoriented_tets > 0 or n_reoriented_faces > 0):
+        tmp_path = su2_path.with_suffix(".su2.tmp")
+        tmp_path.write_text("".join(lines), encoding="utf-8")
+        tmp_path.replace(su2_path)
+
+    return {
+        "n_negative_volume_tets": int(np.sum(neg_mask)),
+        "n_zero_volume_tets": int(np.sum(zero_mask)),
+        "min_tet_volume": float(np.min(signed_vols)) if signed_vols.size else 0.0,
+        "n_misoriented_boundary_faces": int(n_misoriented_faces),
+        "n_reoriented_tets": int(n_reoriented_tets),
+        "n_reoriented_faces": int(n_reoriented_faces),
+    }
+
+
+def inspect_su2_mesh(
+    su2_path: str | Path,
+    *,
+    check_orientation: bool = False,
+) -> dict[str, Any]:
+    """Parse an ASCII SU2 mesh header and return element, point, marker, and optional orientation metrics."""
     path = Path(su2_path)
     if not path.exists():
         raise FileNotFoundError(f"Maillage SU2 introuvable : {path}")
@@ -1617,7 +1758,7 @@ def inspect_su2_mesh(su2_path: str | Path) -> dict[str, Any]:
                 markers[current_tag] = int(line.split("=", 1)[1].strip().split()[0])
                 current_tag = None
 
-    return {
+    result: dict[str, Any] = {
         "path": str(path),
         "file_size_bytes": file_size,
         "ndime": ndime,
@@ -1626,6 +1767,9 @@ def inspect_su2_mesh(su2_path: str | Path) -> dict[str, Any]:
         "nmark": nmark,
         "markers": markers,
     }
+    if check_orientation:
+        result.update(_check_and_orient_su2_mesh(path, fix_in_place=False))
+    return result
 
 
 def _add_farfield_box_geo(
@@ -1716,7 +1860,7 @@ def generate_volume_mesh(
     wall_size = (
         _validate_finite_positive(wall_mesh_size, "wall_mesh_size")
         if wall_mesh_size is not None
-        else max(0.012 * ref_span, 1e-4)
+        else max(0.025 * ref_span, 1e-4)
     )
     far_size = (
         _validate_finite_positive(farfield_mesh_size, "farfield_mesh_size")
@@ -1748,33 +1892,28 @@ def generate_volume_mesh(
         fluid_vol = gmsh.model.geo.addVolume([sl_far, sl_wing])
         gmsh.model.geo.synchronize()
 
-        wing_nodes = sorted(
-            {
-                int(node_tag)
-                for surf_tag in wing_surfs
-                for node_tag in gmsh.model.mesh.getNodes(2, surf_tag, includeBoundary=True)[0]
-            }
-        )
-        if len(wing_nodes) > 400:
-            step = max(1, len(wing_nodes) // 400)
-            wing_nodes = wing_nodes[::step]
+        # Box size field centered tightly on the wing and near wake; expands smoothly to farfield
+        box_field = gmsh.model.mesh.field.add("Box")
+        gmsh.model.mesh.field.setNumber(box_field, "VIn", wall_size)
+        gmsh.model.mesh.field.setNumber(box_field, "VOut", far_size)
+        gmsh.model.mesh.field.setNumber(box_field, "XMin", xmin - 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "XMax", xmax + 0.25 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "YMin", ymin - 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "YMax", ymax + 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "ZMin", zmin - 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "ZMax", zmax + 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "Thickness", 0.45 * domain_radius)
+        gmsh.model.mesh.field.setAsBackgroundMesh(box_field)
 
-        if wing_nodes:
-            dist_field = gmsh.model.mesh.field.add("Distance")
-            gmsh.model.mesh.field.setNumbers(dist_field, "NodesList", wing_nodes)
-            thresh_field = gmsh.model.mesh.field.add("Threshold")
-            gmsh.model.mesh.field.setNumber(thresh_field, "InField", dist_field)
-            gmsh.model.mesh.field.setNumber(thresh_field, "SizeMin", wall_size)
-            gmsh.model.mesh.field.setNumber(thresh_field, "SizeMax", far_size)
-            gmsh.model.mesh.field.setNumber(thresh_field, "DistMin", 0.05 * ref_span)
-            gmsh.model.mesh.field.setNumber(thresh_field, "DistMax", 0.65 * domain_radius)
-            gmsh.model.mesh.field.setNumber(thresh_field, "Sigmoid", 1)
-            gmsh.model.mesh.field.setAsBackgroundMesh(thresh_field)
-
+        # Force linear 4-node tetrahedra (SU2 type 10) and quality optimization; Gmsh 4.x has no
+        # Mesh.ReorientVolumeElements option, so orientation of tets & markers is enforced below.
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
         gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
         gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
         gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
         gmsh.option.setNumber("Mesh.Algorithm3D", int(algorithm_3d))
+        gmsh.option.setNumber("Mesh.Optimize", 1)
+        gmsh.option.setNumber("Mesh.OptimizeThreshold", 0.3)
         gmsh.option.setNumber("Mesh.SaveAll", 0)
 
         pg_wall = gmsh.model.addPhysicalGroup(2, wing_surfs)
@@ -1785,6 +1924,8 @@ def generate_volume_mesh(
         gmsh.model.setPhysicalName(3, pg_fluid, fluid_marker)
 
         gmsh.model.mesh.generate(3)
+        # Re-orient outer farfield triangles inward into the fluid domain (matching WALL orientation for SU2)
+        gmsh.model.mesh.reverse([(2, tag) for tag in far_surfs])
         gmsh.write(str(out_path))
     finally:
         try:
@@ -1793,6 +1934,14 @@ def generate_volume_mesh(
             pass
         if not was_initialized and gmsh.isInitialized():
             gmsh.finalize()
+
+    orient_info = _check_and_orient_su2_mesh(out_path, fix_in_place=True)
+    if (
+        orient_info["n_negative_volume_tets"] > 0
+        or orient_info["n_zero_volume_tets"] > 0
+        or orient_info["n_misoriented_boundary_faces"] > 0
+    ):
+        raise RuntimeError(f"Échec de ré-orientation du maillage SU2 {out_path} : {orient_info}")
 
     su2_info = inspect_su2_mesh(out_path)
     if su2_info["nelem"] <= 0 or su2_info["npoin"] <= 0:

@@ -23,6 +23,7 @@ from droneopt.config import (
 from droneopt.geometry import airfoil_coordinates
 from droneopt.geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
+    _check_and_orient_su2_mesh,
     airplane_to_polydata,
     build_airplane_3d,
     build_wing_mesh,
@@ -352,14 +353,60 @@ def test_generate_volume_mesh_creates_valid_su2_with_wall_and_farfield_markers(t
     assert "MARKER_TAG= WALL" in raw_text
     assert "MARKER_TAG= FARFIELD" in raw_text
 
-    info = inspect_su2_mesh(su2_path)
+    info = inspect_su2_mesh(su2_path, check_orientation=True)
     assert info["ndime"] == 3
     assert info["nelem"] > 0
     assert info["npoin"] > 0
     assert info["markers"]["WALL"] > 0
-    assert info["markers"]["FARFIELD"] > 0
+    assert 0 < info["markers"]["FARFIELD"] < 3000
+    assert info["n_negative_volume_tets"] == 0
+    assert info["n_zero_volume_tets"] == 0
+    assert info["min_tet_volume"] > 0.0
+    assert info["n_misoriented_boundary_faces"] == 0
 
     with pytest.raises(FileNotFoundError):
         generate_volume_mesh(tmp_path / "missing.stl", su2_path)
     with pytest.raises(ValueError):
         generate_volume_mesh(stl_path, su2_path, farfield_radius=0.8)
+
+
+def test_su2_orientation_fixer_reorients_inverted_tets_and_faces(tmp_path: Path):
+    """_check_and_orient_su2_mesh detects and repairs inverted tetrahedra and outward boundary triangles."""
+    su2_file = tmp_path / "inverted.su2"
+    su2_file.write_text(
+        "\n".join(
+            [
+                "NDIME= 3",
+                "NELEM= 1",
+                "10 0 2 1 3 0",
+                "NPOIN= 4",
+                "0.0 0.0 0.0 0",
+                "1.0 0.0 0.0 1",
+                "0.0 1.0 0.0 2",
+                "0.0 0.0 1.0 3",
+                "NMARK= 1",
+                "MARKER_TAG= WALL",
+                "MARKER_ELEMS= 1",
+                "5 0 2 1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    before = inspect_su2_mesh(su2_file, check_orientation=True)
+    assert before["n_negative_volume_tets"] == 1
+    assert before["min_tet_volume"] < 0.0
+    assert before["n_misoriented_boundary_faces"] == 1
+
+    fixed = _check_and_orient_su2_mesh(su2_file, fix_in_place=True)
+    assert fixed["n_reoriented_tets"] == 1
+    assert fixed["n_reoriented_faces"] == 1
+    assert fixed["n_negative_volume_tets"] == 0
+    assert fixed["n_misoriented_boundary_faces"] == 0
+
+    after = inspect_su2_mesh(su2_file, check_orientation=True)
+    assert after["n_negative_volume_tets"] == 0
+    assert after["n_zero_volume_tets"] == 0
+    assert after["min_tet_volume"] > 0.0
+    assert after["n_misoriented_boundary_faces"] == 0

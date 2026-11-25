@@ -150,6 +150,8 @@ def test_prepare_cfd_case_generates_complete_directory_tree_and_valid_scripts(tm
     assert "KIND_TURB_MODEL= SST" in su2_txt
     assert "MARKER_HEATFLUX= ( WALL, 0.0 )" in su2_txt
     assert "MARKER_FAR= ( FARFIELD )" in su2_txt
+    assert "ROE_LOW_DISSIPATION= FD" in su2_txt
+    assert "SCREEN_OUTPUT=" in su2_txt
 
     # Verify run_cfd.sh is executable and syntactically valid POSIX shell
     sh_path = case_dir / "run_cfd.sh"
