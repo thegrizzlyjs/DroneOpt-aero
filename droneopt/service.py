@@ -29,6 +29,16 @@ from .config import (
     variables_for,
     variables_near_bounds,
 )
+from .cfd_runner import (
+    CFDConfig,
+    detect_cfd_solvers,
+    launch_cfd_case,
+    list_cfd_cases,
+    load_cfd_results,
+    read_cfd_status,
+    read_solver_log_tail,
+    stop_cfd_case,
+)
 from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
 from .geometry_3d import (
@@ -573,3 +583,78 @@ def prepare_3d_viewer_context(
         "static_margin_est_pct": static_margin_est_pct,
         "markers_source": markers_source,
     }
+
+
+# --------------------------------------------------------------------------- #
+# Soufflerie numérique asynchrone (CFD RANS k-omega SST)
+# --------------------------------------------------------------------------- #
+def detect_available_cfd_solvers() -> dict[str, Any]:
+    """Return local availability of SU2_CFD, simpleFoam, and meshing tools."""
+    return detect_cfd_solvers().to_dict()
+
+
+def launch_cfd_simulation(
+    job: JobConfig,
+    chosen: dict[str, Any] | None,
+    *,
+    cases_root: Path,
+    design_id: str,
+    v_inf_ms: float | None = None,
+    alpha_deg: float = 3.0,
+    beta_deg: float = 0.0,
+    max_iterations: int = 400,
+    preferred_solver: str = "auto",
+    fallback_step_delay_s: float = 0.01,
+) -> dict[str, Any]:
+    """Launch an asynchronous CFD case for the chosen or starting wing design."""
+    if chosen is not None:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        x_cg = chosen.get("best", {}).get("x_cg_m")
+    else:
+        x = job.start()
+        rjob = job
+        x_cg = None
+
+    speed = float(v_inf_ms) if v_inf_ms is not None else float(rjob.mission.v_cruise)
+    cfg = CFDConfig(
+        design_id=design_id,
+        v_inf_ms=speed,
+        alpha_deg=float(alpha_deg),
+        beta_deg=float(beta_deg),
+        altitude_m=float(rjob.mission.altitude_m),
+        max_iterations=int(max_iterations),
+        preferred_solver=preferred_solver,  # type: ignore[arg-type]
+    )
+    return launch_cfd_case(
+        x,
+        cfg,
+        cases_root=cases_root,
+        mission=rjob.mission,
+        param_mode=rjob.param_mode,
+        winglets=rjob.winglets,
+        x_cg_m=float(x_cg) if x_cg is not None and np.isfinite(x_cg) else None,
+        fallback_step_delay_s=fallback_step_delay_s,
+    )
+
+
+def get_cfd_simulation_status(case_dir: Path) -> dict[str, Any]:
+    """Return status metrics and trailing solver.log lines for a CFD case."""
+    status = read_cfd_status(case_dir)
+    status["log_tail"] = read_solver_log_tail(case_dir)
+    return status
+
+
+def stop_cfd_simulation(case_dir: Path) -> None:
+    """Request clean termination of an active CFD simulation."""
+    stop_cfd_case(case_dir)
+
+
+def get_cfd_simulation_results(case_dir: Path) -> dict[str, Any] | None:
+    """Load summary, convergence, and polar data for a completed CFD case."""
+    return load_cfd_results(case_dir)
+
+
+def list_cfd_case_dirs(cases_root: Path) -> list[Path]:
+    """List prepared CFD case directories under cases_root."""
+    return list_cfd_cases(cases_root)

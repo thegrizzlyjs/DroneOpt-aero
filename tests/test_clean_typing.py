@@ -198,6 +198,7 @@ def test_app_py_has_no_direct_calculations():
         "droneopt.evaluate",
         "droneopt.geometry",
         "droneopt.geometry_3d",
+        "droneopt.cfd_runner",
         "droneopt.aero",
         "droneopt.structure",
     }
