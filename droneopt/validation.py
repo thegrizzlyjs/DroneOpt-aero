@@ -236,18 +236,24 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
 
     winglet_mass = 0.0
     winglet_x = winglet_y = winglet_z = 0.0
+    winglet_components = []
     if job.winglets.enabled:
+        half_span = float(plan["span"]) / 2.0
         winglet_mass, winglet_x, winglet_y, winglet_z = job.winglets.mass_properties(
-            float(plan["c"][-1]), float(plan["x_le"][-1])
+            float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
         )
-        result["components"].append({
-            "name": "Winglets (estimation provisoire)",
-            "mass_kg": winglet_mass,
-            "x_m": winglet_x,
-            "y_m": winglet_y,
-            "z_m": winglet_z,
-            "provisional": True,
-        })
+        winglet_components = job.winglets.components(
+            float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
+        )
+        for comp in winglet_components:
+            result["components"].append({
+                "name": comp.name,
+                "mass_kg": float(comp.mass_kg),
+                "x_m": float(comp.x_m),
+                "y_m": float(comp.y_m),
+                "z_m": float(comp.z_m),
+                "provisional": bool(comp.provisional),
+            })
 
     inventory_mass = inventory.fixed_mass_kg()
     fixed_mass = inventory_mass + winglet_mass
@@ -282,6 +288,28 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
         winglet_mass_kg=float(winglet_mass),
         winglet_cg_m=(float(winglet_x), float(winglet_y), float(winglet_z)),
         cg_tolerance_mac=float(job.constraints.cg_tolerance_mac),
+    )
+    if np.isfinite(cg_res.battery_x_opt_m) and result["components"]:
+        result["components"][0]["x_m"] = float(cg_res.battery_x_opt_m)
+    inertia = (
+        inventory.compute_inertia(
+            cg_m=(cg_res.physical_cg_x_m, cg_res.physical_cg_y_m, cg_res.physical_cg_z_m),
+            structure_mass_kg=float(structure["total"]),
+            structure_cg_m=(
+                float(structure["cg_x_m"]),
+                float(structure["cg_y_m"]),
+                float(structure["cg_z_m"]),
+            ),
+            structure_inertia_cg=(
+                float(structure.get("Ixx_cg_kg_m2", 0.0)),
+                float(structure.get("Iyy_cg_kg_m2", 0.0)),
+                float(structure.get("Izz_cg_kg_m2", 0.0)),
+            ),
+            extra_components=winglet_components,
+            battery_x_override_m=cg_res.battery_x_opt_m,
+        ).to_dict()
+        if cg_res.battery_fits_bay
+        else None
     )
     battery = inventory.battery
     result.update(
@@ -318,6 +346,7 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
         trim_cg_x_m=float(cg_trim_x_m),
         cg_error_mac=float(cg_res.cg_error_mac),
         battery_position_feasible=bool(cg_res.battery_fits_bay and cg_res.cg_aligned),
+        inertia_kg_m2=inertia,
     )
     return result
 
@@ -442,7 +471,10 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
                 "CD": float(cds[i]),
                 "CD_VLM": float(cds_vlm[i]),
                 "CD0_model": cd0_model,
-                "Cm": float(point["Cm"]),
+                "Cm": float(
+                    point["Cm"] + point["CL"] * (x_cg_required - x_ref) / float(plan["mac"])
+                ),
+                "Cm_ref": float(point["Cm"]),
                 "Cn": float(point["Cn"]),
                 "CL_CD": float(ld[i]) if np.isfinite(ld[i]) else None,
             }
@@ -694,6 +726,14 @@ def _markdown_report(report: dict) -> str:
             f"{'oui' if mass_inventory['battery_position_feasible'] else 'non'}."
             if mass_inventory.get("enabled") else ""
         ),
+        (
+            f"- Tenseur d'inertie global estimé : "
+            f"Ixx={mass_inventory['inertia_kg_m2']['Ixx_kg_m2']:.4f} kg·m², "
+            f"Iyy={mass_inventory['inertia_kg_m2']['Iyy_kg_m2']:.4f} kg·m², "
+            f"Izz={mass_inventory['inertia_kg_m2']['Izz_kg_m2']:.4f} kg·m², "
+            f"Ixz={mass_inventory['inertia_kg_m2']['Ixz_kg_m2']:.4f} kg·m²."
+            if mass_inventory.get("enabled") and mass_inventory.get("inertia_kg_m2") else ""
+        ),
         "| Composant | Masse (kg) | X (m) | Y (m) | Z (m) | Provenance provisoire |",
         "|---|---:|---:|---:|---:|---|",
         *[
@@ -790,6 +830,7 @@ def _write_outputs(report: dict, output_dir: Path) -> None:
     plt.close(fig)
 
     stability = report["stability"]
+    cruise = report["cruise"]
     beta_curve = report["cn_beta_curve"]
     fig, axes = plt.subplots(1, 2, figsize=(10, 4.5))
     axes[0].plot(
@@ -797,7 +838,10 @@ def _write_outputs(report: dict, output_dir: Path) -> None:
         [p["Cm"] for p in polar],
         color="#2540d9",
     )
-    axes[0].set(xlabel="Alpha (deg)", ylabel="Cm", title="Cm selon alpha")
+    axes[0].axhline(0.0, color="#9aa7b4", linestyle="--", linewidth=1)
+    axes[0].scatter([cruise["alpha_deg"]], [0.0], color="#0e8f7e", zorder=5, label="Trim")
+    axes[0].legend(loc="best", frameon=False)
+    axes[0].set(xlabel="Alpha (deg)", ylabel="Cm (au CG de trim)", title="Cm selon alpha (au CG de trim)")
     axes[1].plot(
         [p["beta_deg"] for p in beta_curve],
         [p["Cn"] for p in beta_curve],
@@ -805,7 +849,7 @@ def _write_outputs(report: dict, output_dir: Path) -> None:
     )
     axes[1].set(xlabel="Beta (deg)", ylabel="Cn", title="Cn selon beta")
     fig.suptitle(
-        f"Cm_alpha={stability['cm_alpha_per_rad']:.4g}/rad · "
+        f"Cm_alpha={stability['cm_alpha_per_rad']:.4g}/rad (SM={100 * stability['static_margin_mac']:.1f} % CMA) · "
         f"Cn_beta={stability['cn_beta_per_rad']:.4g}/rad"
     )
     for ax in axes:

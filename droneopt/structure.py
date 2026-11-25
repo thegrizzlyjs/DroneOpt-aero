@@ -79,8 +79,12 @@ def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
     line_mass = skin_line_mass + caps_line_mass + web_line_mass + misc_line_mass
     x_centroid = x_le + 0.4 * c
     cg_x = trapz(x_centroid * line_mass, y) / trapz(line_mass, y)
+    ixx_cg = float(trapz(line_mass * y**2, y))
+    iyy_cg = float(trapz(line_mass * (x_centroid - cg_x) ** 2, y))
+    izz_cg = float(ixx_cg + iyy_cg)
     return dict(total=total, skin=m_skin, caps=m_caps, web=m_web, misc=m_misc,
-                root_moment_Nm=float(moment[0]), cg_x_m=float(cg_x), cg_y_m=0.0, cg_z_m=0.0)
+                root_moment_Nm=float(moment[0]), cg_x_m=float(cg_x), cg_y_m=0.0, cg_z_m=0.0,
+                Ixx_cg_kg_m2=ixx_cg, Iyy_cg_kg_m2=iyy_cg, Izz_cg_kg_m2=izz_cg)
 
 
 def converge_mass(plan: dict, mission: Mission, n_iter: int = 8,
@@ -105,6 +109,10 @@ def converge_mass(plan: dict, mission: Mission, n_iter: int = 8,
         if not np.isfinite(structure_mass_override_kg) or structure_mass_override_kg <= 0:
             raise ValueError("Manual structure mass must be positive and finite.")
         st = structure_mass(plan, mission, fixed_mass + structure_mass_override_kg)
+        if st["total"] > 0:
+            scale = float(structure_mass_override_kg) / float(st["total"])
+            for inertia_key in ("Ixx_cg_kg_m2", "Iyy_cg_kg_m2", "Izz_cg_kg_m2"):
+                st[inertia_key] = float(st[inertia_key]) * scale
         st["total"] = float(structure_mass_override_kg)
         if structure_cg_m is not None:
             st.update(cg_x_m=float(structure_cg_m[0]), cg_y_m=float(structure_cg_m[1]),

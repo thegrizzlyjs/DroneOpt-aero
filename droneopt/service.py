@@ -21,8 +21,10 @@ from .config import (
     EFFORT_PRESETS,
     JobConfig,
     OBJECTIVES,
+    decode,
     infer_param_mode,
     keys_for,
+    planform,
     update_bounds_from_rows,
     variables_for,
     variables_near_bounds,
@@ -349,15 +351,21 @@ def select_compromise(
         )
         battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
         if rjob.winglets.enabled:
-            mass_inventory_rows.append(
-                {
-                    "Composant": "Winglets (estimation provisoire)",
-                    "Masse (kg)": recomputed["winglet_mass_kg"],
-                    "X (m)": np.nan,
-                    "Y (m)": 0.0,
-                    "Z (m)": np.nan,
-                }
-            )
+            plan = planform(decode(chosen_x, rjob.param_mode))
+            for comp in rjob.winglets.components(
+                float(plan["c"][-1]),
+                float(plan["x_le"][-1]),
+                float(plan["span"]) / 2.0,
+            ):
+                mass_inventory_rows.append(
+                    {
+                        "Composant": comp.name,
+                        "Masse (kg)": comp.mass_kg,
+                        "X (m)": comp.x_m,
+                        "Y (m)": comp.y_m,
+                        "Z (m)": comp.z_m,
+                    }
+                )
 
     near_bounds = variables_near_bounds(rjob, chosen_x)
     active = active_constraints(recomputed["g"])

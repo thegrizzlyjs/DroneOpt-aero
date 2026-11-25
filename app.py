@@ -709,6 +709,14 @@ with tab_comp:
                             )
                         else:
                             st.error("Centrage impossible dans les limites physiques de la baie batterie.")
+                        ixx = recomputed.get("Ixx_kg_m2", float("nan"))
+                        iyy = recomputed.get("Iyy_kg_m2", float("nan"))
+                        izz = recomputed.get("Izz_kg_m2", float("nan"))
+                        if math.isfinite(ixx) and math.isfinite(iyy) and math.isfinite(izz):
+                            in1, in2, in3 = st.columns(3)
+                            in1.metric("Inertie roulis Ixx", f"{ixx:.4f} kg·m²")
+                            in2.metric("Inertie tangage Iyy", f"{iyy:.4f} kg·m²")
+                            in3.metric("Inertie lacet Izz", f"{izz:.4f} kg·m²")
                         st.dataframe(
                             pd.DataFrame(compromise["mass_inventory_rows"]),
                             hide_index=True,

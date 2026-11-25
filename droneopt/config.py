@@ -727,6 +727,25 @@ class CGAlignmentResult:
     cg_aligned: bool
 
 
+@dataclass(frozen=True)
+class InertiaTensor:
+    """Global aircraft moments and product of inertia about the center of gravity."""
+
+    Ixx_kg_m2: float
+    Iyy_kg_m2: float
+    Izz_kg_m2: float
+    Ixz_kg_m2: float
+
+    def to_dict(self) -> dict[str, float]:
+        """Return a plain dictionary representation of the inertia tensor."""
+        return {
+            "Ixx_kg_m2": float(self.Ixx_kg_m2),
+            "Iyy_kg_m2": float(self.Iyy_kg_m2),
+            "Izz_kg_m2": float(self.Izz_kg_m2),
+            "Ixz_kg_m2": float(self.Ixz_kg_m2),
+        }
+
+
 @dataclass
 class MassBreakdown:
     """Discrete component inventory and wing-structure mass model.
@@ -1144,6 +1163,57 @@ class MassBreakdown:
             for axis in ("x_m", "y_m", "z_m")
         )
 
+    def compute_inertia(
+        self,
+        *,
+        cg_m: tuple[float, float, float],
+        structure_mass_kg: float,
+        structure_cg_m: tuple[float, float, float],
+        structure_inertia_cg: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        extra_components: list[MassComponent] | None = None,
+        battery_x_override_m: float | None = None,
+    ) -> InertiaTensor:
+        """Compute global moments and product of inertia about cg_m using parallel-axis theorem."""
+        cg_x, cg_y, cg_z = (float(cg_m[0]), float(cg_m[1]), float(cg_m[2]))
+        ixx = float(structure_inertia_cg[0])
+        iyy = float(structure_inertia_cg[1])
+        izz = float(structure_inertia_cg[2])
+        ixz = 0.0
+
+        dx_s = float(structure_cg_m[0]) - cg_x
+        dy_s = float(structure_cg_m[1]) - cg_y
+        dz_s = float(structure_cg_m[2]) - cg_z
+        m_struct = float(structure_mass_kg)
+        ixx += m_struct * (dy_s**2 + dz_s**2)
+        iyy += m_struct * (dx_s**2 + dz_s**2)
+        izz += m_struct * (dx_s**2 + dy_s**2)
+        ixz += m_struct * dx_s * dz_s
+
+        all_components = [*self.components(), *(extra_components or [])]
+        for component in all_components:
+            x_pos = (
+                float(battery_x_override_m)
+                if component is self.battery
+                and battery_x_override_m is not None
+                and np.isfinite(battery_x_override_m)
+                else float(component.x_m)
+            )
+            dx = x_pos - cg_x
+            dy = float(component.y_m) - cg_y
+            dz = float(component.z_m) - cg_z
+            m_comp = float(component.mass_kg)
+            ixx += m_comp * (dy**2 + dz**2)
+            iyy += m_comp * (dx**2 + dz**2)
+            izz += m_comp * (dx**2 + dy**2)
+            ixz += m_comp * dx * dz
+
+        return InertiaTensor(
+            Ixx_kg_m2=float(ixx),
+            Iyy_kg_m2=float(iyy),
+            Izz_kg_m2=float(izz),
+            Ixz_kg_m2=float(ixz),
+        )
+
 
 @dataclass
 class WingletConfig:
@@ -1181,20 +1251,71 @@ class WingletConfig:
         ):
             raise ValueError("Les paramètres de masse et le seuil Cn_beta doivent être valides.")
 
-    def mass_properties(self, tip_chord_m: float, x_le_m: float) -> tuple[float, float, float, float]:
-        """Return total mass and centroid for the symmetric pair of winglets."""
-        span_length = self.height_m / np.sin(np.radians(self.cant_angle_deg))
+    def single_winglet_properties(
+        self, tip_chord_m: float, x_le_m: float, half_span_m: float = 0.0
+    ) -> tuple[float, float, float, float]:
+        """Return mass and physical (x, |y|, z) centroid for one right-hand winglet."""
+        cant_rad = np.radians(self.cant_angle_deg)
+        span_length = self.height_m / np.sin(cant_rad)
         root_chord = float(tip_chord_m)
-        tip_chord = root_chord * self.taper_ratio
+        lam = float(self.taper_ratio)
+        tip_chord = root_chord * lam
         planform_area_one = 0.5 * (root_chord + tip_chord) * span_length
-        exposed_area_pair = 4.0 * planform_area_one
-        total_mass = (
-            self.surface_density_kg_m2 * exposed_area_pair
-            + 2.0 * self.root_reinforcement_mass_kg
+        exposed_area_one = 2.0 * planform_area_one
+        m_surf = float(self.surface_density_kg_m2 * exposed_area_one)
+        m_reinf = float(self.root_reinforcement_mass_kg)
+        m_one = m_surf + m_reinf
+
+        s_bar = (1.0 + 2.0 * lam) / (3.0 * (1.0 + lam))
+        z_surf = s_bar * self.height_m
+        y_surf = float(half_span_m) + z_surf / np.tan(cant_rad)
+        c_bar = (2.0 / 3.0) * root_chord * (1.0 + lam + lam**2) / (1.0 + lam)
+        x_surf = float(x_le_m) + 0.4 * c_bar
+
+        x_reinf = float(x_le_m) + 0.4 * root_chord
+        y_reinf = float(half_span_m)
+        z_reinf = 0.0
+
+        x_cg = (m_surf * x_surf + m_reinf * x_reinf) / m_one
+        y_cg_abs = (m_surf * y_surf + m_reinf * y_reinf) / m_one
+        z_cg = (m_surf * z_surf + m_reinf * z_reinf) / m_one
+        return float(m_one), float(x_cg), float(y_cg_abs), float(z_cg)
+
+    def mass_properties(
+        self, tip_chord_m: float, x_le_m: float, half_span_m: float = 0.0
+    ) -> tuple[float, float, float, float]:
+        """Return total mass and centroid for the symmetric pair of winglets."""
+        m_one, x_cg, _, z_cg = self.single_winglet_properties(
+            tip_chord_m, x_le_m, half_span_m
         )
-        x_cg = float(x_le_m + 0.4 * 0.5 * (root_chord + tip_chord))
-        z_cg = 0.5 * self.height_m
-        return float(total_mass), x_cg, 0.0, z_cg
+        return float(2.0 * m_one), float(x_cg), 0.0, float(z_cg)
+
+    def components(
+        self, tip_chord_m: float, x_le_m: float, half_span_m: float
+    ) -> list[MassComponent]:
+        """Return individual left and right winglet MassComponents with real Y and Z."""
+        m_one, x_cg, y_cg_abs, z_cg = self.single_winglet_properties(
+            tip_chord_m, x_le_m, half_span_m
+        )
+        tag = " (estimation provisoire)" if self.source_is_provisional else ""
+        return [
+            MassComponent(
+                name=f"Winglets — gauche{tag}",
+                mass_kg=m_one,
+                x_m=x_cg,
+                y_m=-y_cg_abs,
+                z_m=z_cg,
+                provisional=self.source_is_provisional,
+            ),
+            MassComponent(
+                name=f"Winglets — droit{tag}",
+                mass_kg=m_one,
+                x_m=x_cg,
+                y_m=y_cg_abs,
+                z_m=z_cg,
+                provisional=self.source_is_provisional,
+            ),
+        ]
 
 
 @dataclass

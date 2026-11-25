@@ -35,6 +35,7 @@ METRIC_KEYS = [
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
     "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
     "winglet_mass_kg", "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+    "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
 ]
 
 
@@ -221,9 +222,14 @@ def evaluate_design(x, job: JobConfig) -> dict:
         mass_breakdown = job.mass_breakdown
         mass_inventory_enabled = mass_breakdown.enabled
         winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
+        winglet_components = []
         if job.winglets.enabled:
+            half_span = float(plan["span"]) / 2.0
             winglet_mass, winglet_x, winglet_y, winglet_z = job.winglets.mass_properties(
-                float(plan["c"][-1]), float(plan["x_le"][-1])
+                float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
+            )
+            winglet_components = job.winglets.components(
+                float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
             )
         if mass_inventory_enabled:
             inventory_mass = mass_breakdown.fixed_mass_kg()
@@ -278,6 +284,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         physical_cg_x = physical_cg_y = physical_cg_z = cg_error_mac = float("nan")
         battery_x_required = battery_x_opt = float("nan")
         battery_position_feasible = float("nan")
+        ixx_kg_m2 = iyy_kg_m2 = izz_kg_m2 = ixz_kg_m2 = float("nan")
         cg_res = None
         if mass_inventory_enabled:
             cg_res = mass_breakdown.solve_cg_alignment(
@@ -300,6 +307,27 @@ def evaluate_design(x, job: JobConfig) -> dict:
             battery_x_required = cg_res.battery_x_required_m
             battery_x_opt = cg_res.battery_x_opt_m
             battery_position_feasible = bool(cg_res.battery_fits_bay and cg_res.cg_aligned)
+            if cg_res.battery_fits_bay:
+                inertia = mass_breakdown.compute_inertia(
+                    cg_m=(physical_cg_x, physical_cg_y, physical_cg_z),
+                    structure_mass_kg=float(st["total"]),
+                    structure_cg_m=(
+                        float(st["cg_x_m"]),
+                        float(st["cg_y_m"]),
+                        float(st["cg_z_m"]),
+                    ),
+                    structure_inertia_cg=(
+                        float(st.get("Ixx_cg_kg_m2", 0.0)),
+                        float(st.get("Iyy_cg_kg_m2", 0.0)),
+                        float(st.get("Izz_cg_kg_m2", 0.0)),
+                    ),
+                    extra_components=winglet_components,
+                    battery_x_override_m=battery_x_opt,
+                )
+                ixx_kg_m2 = inertia.Ixx_kg_m2
+                iyy_kg_m2 = inertia.Iyy_kg_m2
+                izz_kg_m2 = inertia.Izz_kg_m2
+                ixz_kg_m2 = inertia.Ixz_kg_m2
 
         CD0_cruise = float(profile_cd0(plan, mission, V)[0])
         CDi_cruise = a["CDi"]
@@ -365,6 +393,10 @@ def evaluate_design(x, job: JobConfig) -> dict:
             battery_position_feasible=battery_position_feasible,
             battery_x_required_m=battery_x_required,
             battery_x_opt_m=battery_x_opt,
+            Ixx_kg_m2=ixx_kg_m2,
+            Iyy_kg_m2=iyy_kg_m2,
+            Izz_kg_m2=izz_kg_m2,
+            Ixz_kg_m2=ixz_kg_m2,
         )
         if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
@@ -373,11 +405,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
             optional_metrics.update({
                 "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
                 "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+                "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
             })
         elif cg_res is not None and not cg_res.battery_fits_bay:
             optional_metrics.update({
                 "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
                 "battery_x_opt_m",
+                "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
             })
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
         m["mass_inventory_enabled"] = mass_inventory_enabled
