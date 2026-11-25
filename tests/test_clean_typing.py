@@ -192,5 +192,13 @@ def test_app_py_has_no_direct_calculations():
             imported_modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_modules.add(node.module)
-    forbidden = {"numpy", "droneopt.evaluate", "droneopt.geometry", "droneopt.aero", "droneopt.structure"}
+    forbidden = {
+        "numpy",
+        "pyvista",
+        "droneopt.evaluate",
+        "droneopt.geometry",
+        "droneopt.geometry_3d",
+        "droneopt.aero",
+        "droneopt.structure",
+    }
     assert not (imported_modules & forbidden)

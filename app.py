@@ -24,6 +24,7 @@ from droneopt.service import (
     apply_bounds_rows,
     apply_mass_inventory_rows,
     bounds_table_rows,
+    build_viewer_3d_options,
     ensure_battery_bay,
     evaluate_start_design,
     export_hardware_config_json,
@@ -35,6 +36,7 @@ from droneopt.service import (
     load_hardware_config_file,
     load_run_analysis,
     parse_progress_metrics,
+    prepare_3d_viewer_context,
     prepare_export_bundle,
     read_progress,
     read_run_log_tail,
@@ -52,7 +54,7 @@ st.set_page_config(
     page_title="DroneOpt — Optimisation aérodynamique",
     page_icon=":material/airplanemode_active:",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="auto",
     menu_items={
         "Get help": None,
         "Report a bug": None,
@@ -134,13 +136,46 @@ def load_history(path: str, mtime: float) -> pd.DataFrame:
     return pd.read_csv(path)
 
 
+with st.sidebar:
+    st.subheader("Affichage 3D", icon=":material/view_in_ar:")
+    viewer_wireframe = st.toggle(
+        "Affichage fil de fer (Wireframe)",
+        value=False,
+        key="viewer3d.wireframe",
+        help="Bascule entre surface ombrée et fil de fer.",
+    )
+    viewer_axes = st.toggle(
+        "Axes de référence (X, Y, Z)",
+        value=True,
+        key="viewer3d.show_axes",
+    )
+    viewer_cg = st.toggle(
+        "Centre de gravité (X_cg)",
+        value=True,
+        key="viewer3d.show_cg",
+    )
+    viewer_np = st.toggle(
+        "Point neutre (X_np)",
+        value=True,
+        key="viewer3d.show_np",
+    )
+    viewer_te_pct = st.slider(
+        "Épaisseur min. bord de fuite (% corde)",
+        min_value=0.1,
+        max_value=1.0,
+        value=0.2,
+        step=0.1,
+        key="viewer3d.te_pct",
+    )
+
 st.title("Optimisation d'aile volante", icon=":material/airplanemode_active:")
 st.caption("Configuration aérodynamique et structurelle · Exploration multi-objectifs · Sélection assistée")
 
-tab_proj, tab_opt, tab_comp, tab_exp = st.tabs([
+tab_proj, tab_opt, tab_comp, tab_3d, tab_exp = st.tabs([
     ":material/tune: Projet",
     ":material/play_arrow: Optimisation",
     ":material/compare_arrows: Compromis",
+    ":material/view_in_ar: Modèle 3D & CAO",
     ":material/download: Export",
 ])
 
@@ -786,6 +821,85 @@ with tab_comp:
 
                 st.subheader("Les cinq meilleurs compromis pour vos priorités")
                 st.dataframe(compromise["top_df"], hide_index=True, width="stretch")
+
+# --------------------------------------------------------------------------- #
+# Modèle 3D & CAO
+# --------------------------------------------------------------------------- #
+with tab_3d:
+    st.subheader("Modèle 3D & CAO", icon=":material/view_in_ar:")
+    if __name__ != "__mp_main__":
+        from stpyvista import stpyvista
+
+        chosen_3d = st.session_state.get("chosen")
+        if chosen_3d is not None:
+            viewer_source_label = st.segmented_control(
+                "Géométrie affichée",
+                ["Design retenu", "Design de départ"],
+                default="Design retenu",
+                key="viewer3d.source",
+            )
+            viewer_source = "start" if viewer_source_label == "Design de départ" else "chosen"
+        else:
+            viewer_source = "start"
+
+        viewer_opts = build_viewer_3d_options(
+            wireframe=viewer_wireframe,
+            show_axes=viewer_axes,
+            show_cg=viewer_cg,
+            show_np=viewer_np,
+            minimum_te_thickness=viewer_te_pct / 100.0,
+        )
+        viewer_ctx = prepare_3d_viewer_context(
+            job,
+            chosen=chosen_3d,
+            start_eval=st.session_state.get("start_eval"),
+            source=viewer_source,
+            options=viewer_opts,
+        )
+
+        st.caption(viewer_ctx["design_label"])
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("X_cg", f"{viewer_ctx['x_cg_m']:.3f} m")
+        m2.metric("X_np", f"{viewer_ctx['x_np_m']:.3f} m")
+        m3.metric("Triangles", f"{viewer_ctx['mesh_report']['n_cells']:,}".replace(",", " "))
+        is_watertight = (
+            viewer_ctx["mesh_report"]["is_manifold"]
+            and viewer_ctx["mesh_report"]["n_open_edges"] == 0
+        )
+        m4.metric("Maillage étanche", "Manifold fermé" if is_watertight else "Ouvert")
+
+        legend_note = (
+            "Sphère rouge : centre de gravité (X_cg) · Octaèdre ambre : point neutre (X_np) · "
+            "Axes : X rouge, Y vert, Z bleu · Souris : rotation, Shift+glisser : pan, molette : zoom."
+        )
+        if viewer_ctx["markers_source"] == "estimate":
+            legend_note += " (Positions X_cg / X_np estimées avant calcul VLM.)"
+        st.caption(legend_note)
+
+        try:
+            stpyvista(
+                viewer_ctx["plotter"],
+                backend="panel",
+                backend_kwargs={
+                    "orientation_widget": True,
+                    "interactive_orientation_widget": False,
+                },
+                width="stretch",
+                key="viewer3d.stpyvista",
+            )
+        finally:
+            viewer_ctx["plotter"].close()
+
+        st.download_button(
+            "Télécharger le modèle 3D (.stl)",
+            data=viewer_ctx["stl_bytes"],
+            file_name=viewer_ctx["file_name"],
+            mime="model/stl",
+            icon=":material/download:",
+            type="primary",
+            width="stretch",
+            key="viewer3d.download_stl",
+        )
 
 # --------------------------------------------------------------------------- #
 # Export

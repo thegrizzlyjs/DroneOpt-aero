@@ -31,6 +31,14 @@ from .config import (
 )
 from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
+from .geometry_3d import (
+    DEFAULT_MIN_TE_THICKNESS,
+    Viewer3DOptions,
+    build_3d_plotter,
+    build_wing_mesh,
+    export_stl_bytes,
+    validate_mesh,
+)
 from .plots import METRIC_LABELS
 from .selection import apply_filters, pareto_front, rank_designs
 
@@ -453,4 +461,115 @@ def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, 
         "sections_csv": secs_df.to_csv(index=False),
         "stl_bytes": stl_path.read_bytes(),
         "cg_mm": float(best["x_cg_m"]) * 1000.0,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Visionneuse 3D interactive & export STL PyVista
+# --------------------------------------------------------------------------- #
+def build_viewer_3d_options(
+    *,
+    wireframe: bool = False,
+    show_axes: bool = True,
+    show_cg: bool = True,
+    show_np: bool = True,
+    minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    dihedral_deg: float = 0.0,
+) -> Viewer3DOptions:
+    """Construct validated 3D viewer rendering options."""
+    return Viewer3DOptions(
+        wireframe=wireframe,
+        show_axes=show_axes,
+        show_cg=show_cg,
+        show_np=show_np,
+        minimum_te_thickness=minimum_te_thickness,
+        dihedral_deg=dihedral_deg,
+    )
+
+
+def prepare_3d_viewer_context(
+    job: JobConfig,
+    chosen: dict[str, Any] | None = None,
+    start_eval: dict[str, Any] | None = None,
+    *,
+    source: str = "auto",
+    options: Viewer3DOptions | None = None,
+) -> dict[str, Any]:
+    """Build the 3D PyVista scene, mesh quality report, reference markers, and STL bytes."""
+    if source not in {"auto", "chosen", "start"}:
+        raise ValueError(f"Source de géométrie 3D invalide : {source!r}.")
+
+    opts = options or Viewer3DOptions()
+    has_chosen = chosen is not None
+
+    if chosen is not None and source in {"auto", "chosen"}:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        best = chosen.get("best") or {}
+        x_cg_m = float(best.get("x_cg_m", float("nan")))
+        x_np_m = float(best.get("x_np_m", float("nan")))
+        markers_source = "vlm" if (np.isfinite(x_cg_m) and np.isfinite(x_np_m)) else "estimate"
+        source_used = "chosen"
+        design_label = f"Design retenu ({chosen.get('run', rjob.name)})"
+        file_name = "aile_retenue.stl"
+    else:
+        x = job.start()
+        rjob = job
+        source_used = "start"
+        design_label = f"Design de départ ({rjob.name})"
+        file_name = "aile_depart.stl"
+        if (
+            start_eval
+            and start_eval.get("valid")
+            and np.isfinite(start_eval.get("x_cg_m", float("nan")))
+            and np.isfinite(start_eval.get("x_np_m", float("nan")))
+        ):
+            x_cg_m = float(start_eval["x_cg_m"])
+            x_np_m = float(start_eval["x_np_m"])
+            markers_source = "vlm"
+        else:
+            x_cg_m = float("nan")
+            x_np_m = float("nan")
+            markers_source = "estimate"
+
+    pf = planform(decode(x, rjob.param_mode))
+    if markers_source == "estimate" or not (np.isfinite(x_cg_m) and np.isfinite(x_np_m)):
+        x_np_m = float(pf.x_mac_le + 0.25 * pf.mac)
+        x_cg_m = float(x_np_m - rjob.constraints.sm_min * pf.mac)
+        markers_source = "estimate"
+
+    static_margin_est_pct = float((x_np_m - x_cg_m) / pf.mac * 100.0)
+    mesh = build_wing_mesh(
+        x,
+        mission=rjob.mission,
+        param_mode=rjob.param_mode,
+        winglets=rjob.winglets,
+        dihedral_deg=opts.dihedral_deg,
+        minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
+    )
+    mesh_report = validate_mesh(mesh)
+    cg_xyz = (x_cg_m, 0.0, 0.0)
+    np_xyz = (x_np_m, 0.0, 0.0)
+    plotter = build_3d_plotter(
+        mesh,
+        options=opts,
+        cg_xyz=cg_xyz,
+        np_xyz=np_xyz,
+    )
+    stl_bytes = export_stl_bytes(mesh, minimum_TE_thickness=opts.minimum_te_thickness)
+
+    return {
+        "plotter": plotter,
+        "stl_bytes": stl_bytes,
+        "file_name": file_name,
+        "mesh_report": mesh_report,
+        "design_label": design_label,
+        "source_used": source_used,
+        "has_chosen": has_chosen,
+        "cg_xyz": cg_xyz,
+        "np_xyz": np_xyz,
+        "x_cg_m": x_cg_m,
+        "x_np_m": x_np_m,
+        "static_margin_est_pct": static_margin_est_pct,
+        "markers_source": markers_source,
     }

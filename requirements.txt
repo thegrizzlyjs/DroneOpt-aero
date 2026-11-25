@@ -9,3 +9,4 @@ streamlit>=1.37
 pywebview>=5.4
 pytest>=8.0
 pyvista>=0.43
+stpyvista>=0.1.4

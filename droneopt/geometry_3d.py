@@ -1,7 +1,12 @@
 """3D aircraft reconstruction, PyVista PolyData mesh extraction, and watertight STL export."""
 from __future__ import annotations
 
+import ctypes.util
+import os
+import sys
+import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +27,73 @@ from .config import (
 from .geometry import airfoil_coordinates
 
 DEFAULT_MIN_TE_THICKNESS: float = 0.002
+
+
+@dataclass(frozen=True)
+class Viewer3DOptions:
+    """Configuration options controlling the interactive 3D PyVista scene."""
+
+    wireframe: bool = False
+    show_axes: bool = True
+    show_cg: bool = True
+    show_np: bool = True
+    minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS
+    dihedral_deg: float = 0.0
+    background: str = "#f7f9fc"
+    window_size: tuple[int, int] = (900, 560)
+
+    def __post_init__(self) -> None:
+        min_te = _validate_finite_non_negative(self.minimum_te_thickness, "minimum_te_thickness")
+        dihedral = float(self.dihedral_deg)
+        if not np.isfinite(dihedral) or not (-45.0 < dihedral < 45.0):
+            raise ValueError(
+                f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {self.dihedral_deg!r})."
+            )
+        if len(self.window_size) != 2:
+            raise ValueError("window_size doit contenir exactement deux entiers (largeur, hauteur).")
+        width, height = int(self.window_size[0]), int(self.window_size[1])
+        if width <= 0 or height <= 0:
+            raise ValueError("window_size doit contenir des dimensions strictement positives.")
+        object.__setattr__(self, "wireframe", bool(self.wireframe))
+        object.__setattr__(self, "show_axes", bool(self.show_axes))
+        object.__setattr__(self, "show_cg", bool(self.show_cg))
+        object.__setattr__(self, "show_np", bool(self.show_np))
+        object.__setattr__(self, "minimum_te_thickness", min_te)
+        object.__setattr__(self, "dihedral_deg", dihedral)
+        object.__setattr__(self, "window_size", (width, height))
+
+
+def configure_headless_vtk(*, force_off_screen: bool = True) -> dict[str, Any]:
+    """Configure VTK and PyVista environment variables for quiet headless rendering."""
+    os.environ.setdefault("VTK_SILENT_OUTPUT", "1")
+    try:
+        import vtk
+
+        vtk.vtkObject.GlobalWarningDisplayOff()
+    except Exception:
+        pass
+
+    if force_off_screen:
+        os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
+        pv.OFF_SCREEN = True
+
+    is_linux = sys.platform.startswith("linux")
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    headless = bool(is_linux and not has_display)
+
+    if headless and "VTK_DEFAULT_OPENGL_WINDOW" not in os.environ:
+        if ctypes.util.find_library("EGL"):
+            os.environ["VTK_DEFAULT_OPENGL_WINDOW"] = "vtkEGLRenderWindow"
+        elif ctypes.util.find_library("OSMesa"):
+            os.environ["VTK_DEFAULT_OPENGL_WINDOW"] = "vtkOSOpenGLRenderWindow"
+
+    return {
+        "platform": sys.platform,
+        "headless": headless,
+        "vtk_silent_output": os.environ.get("VTK_SILENT_OUTPUT", ""),
+        "opengl_window": os.environ.get("VTK_DEFAULT_OPENGL_WINDOW"),
+        "off_screen": bool(pv.OFF_SCREEN),
+    }
 
 
 def _validate_finite_non_negative(value: float, name: str) -> float:
@@ -372,6 +444,8 @@ def build_wing_mesh(
     clean_tolerance: float = 1e-7,
 ) -> pv.PolyData:
     """Build and clean a triangulated PyVista PolyData surface mesh for a wing design or Airplane."""
+    if isinstance(design, pv.PolyData):
+        return design.copy(deep=True)
     if isinstance(design, asb.Airplane):
         airplane = _ensure_airplane_te_thickness(design, minimum_airfoil_TE_thickness)
     else:
@@ -482,3 +556,141 @@ def export_stl(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     mesh.save(str(out_path), binary=binary)
     return out_path
+
+
+def export_stl_bytes(
+    design: Any,
+    minimum_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    n_airfoil_points: int = 60,
+    clean_tolerance: float = 1e-7,
+    scale: float = 1.0,
+    binary: bool = True,
+) -> bytes:
+    """Generate a watertight STL mesh and return its contents as raw bytes."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        stl_path = Path(tmpdir) / "wing.stl"
+        export_stl(
+            design,
+            stl_path,
+            minimum_TE_thickness=minimum_TE_thickness,
+            mission=mission,
+            param_mode=param_mode,
+            winglets=winglets,
+            dihedral_deg=dihedral_deg,
+            n_airfoil_points=n_airfoil_points,
+            clean_tolerance=clean_tolerance,
+            scale=scale,
+            binary=binary,
+        )
+        return stl_path.read_bytes()
+
+
+def _valid_xyz(point: Sequence[float] | None) -> tuple[float, float, float] | None:
+    """Return a finite 3D coordinate tuple or None when missing/non-finite."""
+    if point is None or len(point) != 3:
+        return None
+    coords = tuple(float(v) for v in point)
+    if not all(np.isfinite(v) for v in coords):
+        return None
+    return coords
+
+
+def build_3d_plotter(
+    design: Any,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    options: Viewer3DOptions | None = None,
+    cg_xyz: tuple[float, float, float] | None = None,
+    np_xyz: tuple[float, float, float] | None = None,
+) -> pv.Plotter:
+    """Build a configured off-screen PyVista Plotter with wing mesh, axes, CG, and NP markers."""
+    configure_headless_vtk(force_off_screen=True)
+    opts = options or Viewer3DOptions()
+
+    mesh = (
+        design
+        if isinstance(design, pv.PolyData)
+        else build_wing_mesh(
+            design,
+            mission=mission,
+            param_mode=param_mode,
+            winglets=winglets,
+            dihedral_deg=opts.dihedral_deg,
+            minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
+        )
+    )
+
+    plotter = pv.Plotter(off_screen=True, window_size=opts.window_size)
+    plotter.set_background(opts.background)
+
+    if opts.wireframe:
+        plotter.add_mesh(
+            mesh,
+            style="wireframe",
+            color="#1e40af",
+            line_width=1.2,
+            name="wing_mesh",
+        )
+    else:
+        plotter.add_mesh(
+            mesh,
+            style="surface",
+            color="#3b82f6",
+            smooth_shading=True,
+            specular=0.25,
+            show_edges=False,
+            name="wing_mesh",
+        )
+
+    span = max(0.2, float(mesh.bounds[3] - mesh.bounds[2]))
+    marker_radius = max(0.008, 0.015 * span)
+
+    if opts.show_axes:
+        plotter.add_axes(xlabel="X", ylabel="Y", zlabel="Z")
+        axis_len = 0.20 * span
+        for axis_name, direction, color in (
+            ("axis_x", (1.0, 0.0, 0.0), "#dc2626"),
+            ("axis_y", (0.0, 1.0, 0.0), "#16a34a"),
+            ("axis_z", (0.0, 0.0, 1.0), "#2563eb"),
+        ):
+            plotter.add_mesh(
+                pv.Arrow(start=(0.0, 0.0, 0.0), direction=direction, scale=axis_len),
+                color=color,
+                name=axis_name,
+            )
+
+    cg_pt = _valid_xyz(cg_xyz)
+    if opts.show_cg and cg_pt is not None:
+        plotter.add_mesh(
+            pv.Sphere(radius=marker_radius, center=cg_pt),
+            color="#dc2626",
+            smooth_shading=True,
+            name="cg_marker",
+        )
+
+    np_pt = _valid_xyz(np_xyz)
+    if opts.show_np and np_pt is not None:
+        np_solid = pv.PlatonicSolid(
+            "octahedron",
+            radius=marker_radius * 1.25,
+            center=np_pt,
+        )
+        np_solid.clear_data()
+        plotter.add_mesh(
+            np_solid,
+            color="#d97706",
+            smooth_shading=False,
+            show_scalar_bar=False,
+            name="np_marker",
+        )
+
+    plotter.view_isometric()
+    plotter.reset_camera()
+    return plotter
