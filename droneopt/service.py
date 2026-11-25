@@ -769,11 +769,25 @@ def prepare_3d_viewer_context(
     )
     stl_bytes = export_stl_bytes(mesh, minimum_TE_thickness=opts.minimum_te_thickness)
 
+    winglet_diagnostic: dict[str, Any] | None = None
+    if rjob.winglets.enabled:
+        tip_chord_m = float(pf.c[-1])
+        winglet_diagnostic = {
+            "tip_chord_m": tip_chord_m,
+            "winglet_root_chord_m": tip_chord_m,
+            "winglet_tip_chord_m": tip_chord_m * float(rjob.winglets.taper_ratio),
+            "cant_angle_deg": float(rjob.winglets.cant_angle_deg),
+            "toe_in_deg": float(rjob.winglets.toe_in_deg),
+            "height_m": float(rjob.winglets.height_m),
+            "n_connected_components": int(mesh_report["n_connected_components"]),
+        }
+
     return {
         "plotter": plotter,
         "stl_bytes": stl_bytes,
         "file_name": file_name,
         "mesh_report": mesh_report,
+        "winglet_diagnostic": winglet_diagnostic,
         "design_label": design_label,
         "source_used": source_used,
         "has_chosen": has_chosen,

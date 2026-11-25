@@ -71,21 +71,24 @@ def test_build_airplane_3d_accepts_multiple_input_types_and_validates():
     assert len(ap_from_design.wings) == 1
     assert len(ap_from_vec.wings) == 1
     assert len(ap_from_legacy.wings) == 1
-    assert len(ap_from_job.wings) == 3
-    assert len(ap_from_dict.wings) == 3
+    assert len(ap_from_job.wings) == 1
+    assert len(ap_from_dict.wings) == 1
+    assert len(ap_from_job.wings[0].xsecs) == 11
+    assert len(ap_from_dict.wings[0].xsecs) == 11
 
-    # Verify dihedral raises wing tips in +Z symmetrically
-    tip_left_z = ap_from_dict.wings[0].xsecs[0].xyz_le[2]
-    tip_right_z = ap_from_dict.wings[0].xsecs[-1].xyz_le[2]
+    # Verify dihedral raises wing tips (wingtip-to-winglet junction stations) in +Z symmetrically
+    tip_left_z = ap_from_dict.wings[0].xsecs[1].xyz_le[2]
+    tip_right_z = ap_from_dict.wings[0].xsecs[-2].xyz_le[2]
     expected_z = 0.8 * np.tan(np.radians(3.0))
     assert np.isclose(tip_left_z, expected_z)
     assert np.isclose(tip_right_z, expected_z)
 
-    # Verify left and right winglets are exact mirrors across y=0
-    pts_r, _ = ap_from_dict.wings[1].mesh_body()
-    pts_l, _ = ap_from_dict.wings[2].mesh_body()
-    pts_l_mirrored = pts_l * np.array([1.0, -1.0, 1.0])
-    assert np.allclose(np.sort(pts_r, axis=0), np.sort(pts_l_mirrored, axis=0), atol=1e-12)
+    # Verify continuous wing + winglets mesh is an exact mirror across y=0
+    pts_full, _ = ap_from_dict.wings[0].mesh_body()
+    pts_mirrored = pts_full * np.array([1.0, -1.0, 1.0])
+    order_a = np.lexsort((pts_full[:, 2], pts_full[:, 1], pts_full[:, 0]))
+    order_b = np.lexsort((pts_mirrored[:, 2], pts_mirrored[:, 1], pts_mirrored[:, 0]))
+    assert np.allclose(pts_full[order_a], pts_mirrored[order_b], atol=1e-12)
 
     with pytest.raises(ValueError):
         build_airplane_3d("invalid")
@@ -218,4 +221,99 @@ def test_export_stl_writes_and_reloads_watertight_mesh(tmp_path: Path, with_wing
     assert rep["is_manifold"] is True
     assert rep["n_open_edges"] == 0
     assert rep["n_isolated_points"] == 0
+    assert rep["n_connected_components"] == 1
     assert rep["volume"] > 0.0
+
+
+@pytest.mark.parametrize(
+    ("cant_deg", "toe_in_deg", "dihedral_deg", "min_te"),
+    [
+        (80.0, 0.0, 0.0, 0.002),
+        (80.0, 10.0, 0.0, 0.002),
+        (75.0, 10.0, 3.0, 0.005),
+        (90.0, 8.0, 2.5, 0.001),
+    ],
+)
+def test_canted_winglet_mesh_is_continuous_watertight_and_aligned(
+    cant_deg: float,
+    toe_in_deg: float,
+    dihedral_deg: float,
+    min_te: float,
+):
+    """Canted and toe-in winglets join seamlessly at the wingtips into one manifold watertight shell."""
+    design = decode(default_vector("smooth"), "smooth")
+    pf = planform(design)
+    winglets = WingletConfig(
+        enabled=True,
+        height_m=0.08,
+        cant_angle_deg=cant_deg,
+        taper_ratio=0.75,
+        toe_in_deg=toe_in_deg,
+    )
+
+    airplane = build_airplane_3d(
+        design,
+        mission=Mission(),
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+        minimum_airfoil_TE_thickness=min_te,
+    )
+    assert len(airplane.wings) == 1
+    wing = airplane.wings[0]
+    half_span = float(pf.span) / 2.0
+    tip_chord = float(pf.c[-1])
+
+    # Wingtip stations serve directly as winglet roots with matching chord and LE position
+    assert np.isclose(wing.xsecs[1].chord, tip_chord)
+    assert np.isclose(wing.xsecs[-2].chord, tip_chord)
+    assert np.isclose(wing.xsecs[1].xyz_le[1], -half_span)
+    assert np.isclose(wing.xsecs[-2].xyz_le[1], half_span)
+    assert np.isclose(wing.xsecs[-1].xyz_le[2] - wing.xsecs[-2].xyz_le[2], winglets.height_m)
+
+    cleaned_mesh = airplane_to_polydata(airplane)
+    report = validate_mesh(cleaned_mesh)
+    assert cleaned_mesh.is_all_triangles
+    assert cleaned_mesh.is_manifold
+    assert report["n_open_edges"] == 0
+    assert report["n_isolated_points"] == 0
+    assert report["n_connected_components"] == 1
+    assert report["min_cell_area"] > 0.0
+    assert report["volume"] > 0.0
+
+    # Normals exist, are unit-length, and finite
+    for store in (cleaned_mesh.cell_data, cleaned_mesh.point_data):
+        norms = np.asarray(store["Normals"], dtype=float)
+        assert np.all(np.isfinite(norms))
+        assert np.allclose(np.linalg.norm(norms, axis=1), 1.0, atol=1e-5)
+
+    # Exact mirror symmetry across y = 0 (no asymmetric left/right winglet offset)
+    pts = np.asarray(cleaned_mesh.points, dtype=float)
+    pts_mirrored = pts * np.array([1.0, -1.0, 1.0])
+    order_a = np.lexsort((pts[:, 2], pts[:, 1], pts[:, 0]))
+    order_b = np.lexsort((pts_mirrored[:, 2], pts_mirrored[:, 1], pts_mirrored[:, 0]))
+    assert np.allclose(pts[order_a], pts_mirrored[order_b], atol=1e-10)
+
+    # Junction continuity: just inboard and at the wingtip-to-winglet transition (no lateral TE step)
+    inboard_slice = cleaned_mesh.slice(normal="y", origin=(0.0, half_span - 0.004, 0.0))
+    near_tip_slice = cleaned_mesh.slice(normal="y", origin=(0.0, half_span - 0.001, 0.0))
+    assert inboard_slice.n_points > 0 and near_tip_slice.n_points > 0
+    # Mitred junction is smooth: no step larger than a few mm per mm of span near the wingtip
+    assert np.isclose(inboard_slice.bounds[0], near_tip_slice.bounds[0], atol=0.015)
+    assert np.isclose(inboard_slice.bounds[1], near_tip_slice.bounds[1], atol=0.015)
+
+    # Winglet slice just above the junction keeps the wingtip leading edge (no X/Y detachment)
+    wl_slice = cleaned_mesh.slice(normal="z", origin=(0.0, 0.0, wing.xsecs[-2].xyz_le[2] + 0.5 * winglets.height_m))
+    assert wl_slice.n_points > 0
+    assert np.isclose(wl_slice.bounds[0], wing.xsecs[-2].xyz_le[0], atol=0.002)
+
+
+def test_excessive_te_thickness_is_rejected_without_crushing_mesh():
+    """Requesting a trailing-edge thickness >= 80% of airfoil max thickness raises ValueError."""
+    design = decode(default_vector("smooth"), "smooth")
+    with pytest.raises(ValueError, match="80 %"):
+        build_airplane_3d(
+            design,
+            mission=Mission(),
+            winglets=WingletConfig(enabled=True),
+            minimum_airfoil_TE_thickness=0.09,
+        )

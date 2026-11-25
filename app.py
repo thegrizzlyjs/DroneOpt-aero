@@ -943,6 +943,14 @@ with tab_3d:
         if viewer_ctx["markers_source"] == "estimate":
             legend_note += " (Positions X_cg / X_np estimées avant calcul VLM.)"
         st.caption(legend_note)
+        wl_diag = viewer_ctx.get("winglet_diagnostic")
+        if wl_diag is not None:
+            st.caption(
+                f"Winglets continus : corde saumon = corde base = {wl_diag['winglet_root_chord_m'] * 1000:.1f} mm · "
+                f"sommet = {wl_diag['winglet_tip_chord_m'] * 1000:.1f} mm · "
+                f"cant = {wl_diag['cant_angle_deg']:.1f}° · toe-in = {wl_diag['toe_in_deg']:.1f}° · "
+                f"coques = {wl_diag['n_connected_components']}."
+            )
 
         try:
             stpyvista(

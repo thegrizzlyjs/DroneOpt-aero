@@ -481,6 +481,12 @@ def enforce_minimum_te_thickness(
 ) -> asb.Airfoil:
     """Return an airfoil whose nondimensional trailing-edge thickness meets the requested minimum."""
     min_te = _validate_finite_non_negative(minimum_airfoil_TE_thickness, "minimum_airfoil_TE_thickness")
+    max_th = float(airfoil.max_thickness())
+    if min_te > 0.0 and np.isfinite(max_th) and max_th > 0.0 and min_te >= 0.8 * max_th:
+        raise ValueError(
+            f"minimum_airfoil_TE_thickness ({min_te:.4f}) doit être strictement inférieur "
+            f"à 80 % de l'épaisseur maximale du profil ({0.8 * max_th:.4f}) pour éviter toute inversion de faces."
+        )
     if min_te > 0.0 and float(airfoil.TE_thickness()) < min_te:
         return airfoil.set_TE_thickness(thickness=min_te)
     return airfoil
@@ -530,21 +536,16 @@ def build_airplane_3d(
     tw_full = np.concatenate([wing_design.twists[:0:-1], wing_design.twists])
     z_le_full = np.abs(y_full) * float(np.tan(np.radians(resolved_dihedral)))
 
-    main_wing = asb.Wing(
-        name="Aile",
-        symmetric=False,
-        xsecs=[
-            asb.WingXSec(
-                xyz_le=[float(xk), float(yk), float(zk)],
-                chord=float(ck),
-                twist=float(tk),
-                airfoil=main_airfoil,
-            )
-            for xk, yk, zk, ck, tk in zip(x_le_full, y_full, z_le_full, c_full, tw_full)
-        ],
-    )
+    xsecs = [
+        asb.WingXSec(
+            xyz_le=[float(xk), float(yk), float(zk)],
+            chord=float(ck),
+            twist=float(tk),
+            airfoil=main_airfoil,
+        )
+        for xk, yk, zk, ck, tk in zip(x_le_full, y_full, z_le_full, c_full, tw_full)
+    ]
 
-    wings: list[asb.Wing] = [main_wing]
     if resolved_winglets is not None and resolved_winglets.enabled:
         half_span = float(p.span) / 2.0
         tip_chord = float(p.c[-1])
@@ -555,44 +556,28 @@ def build_airplane_3d(
         tip_wl_chord = tip_chord * float(resolved_winglets.taper_ratio)
         winglet_airfoil = enforce_minimum_te_thickness(asb.Airfoil(name="naca0009"), min_te)
 
-        right_winglet = asb.Wing(
-            name="Winglet_Right",
-            symmetric=False,
-            xsecs=[
-                asb.WingXSec(
-                    xyz_le=[tip_x_le, half_span, tip_z],
-                    chord=tip_chord,
-                    twist=float(resolved_winglets.toe_in_deg),
-                    airfoil=winglet_airfoil,
-                ),
-                asb.WingXSec(
-                    xyz_le=[tip_x_le, half_span + dy, tip_z + float(resolved_winglets.height_m)],
-                    chord=tip_wl_chord,
-                    twist=float(resolved_winglets.toe_in_deg),
-                    airfoil=winglet_airfoil,
-                ),
-            ],
+        # Extend main wing xsecs continuously through both tips so wingtip chord/LE/twist serve
+        # directly as winglet root, avoiding any cant/toe-in gap or overlapping root caps.
+        left_wl_tip = asb.WingXSec(
+            xyz_le=[tip_x_le, -(half_span + dy), tip_z + float(resolved_winglets.height_m)],
+            chord=tip_wl_chord,
+            twist=float(resolved_winglets.toe_in_deg),
+            airfoil=winglet_airfoil,
         )
-        # Left winglet ordered tip-to-root so the local frame mirrors Winglet_Right with consistent outward normals.
-        left_winglet = asb.Wing(
-            name="Winglet_Left",
-            symmetric=False,
-            xsecs=[
-                asb.WingXSec(
-                    xyz_le=[tip_x_le, -(half_span + dy), tip_z + float(resolved_winglets.height_m)],
-                    chord=tip_wl_chord,
-                    twist=float(resolved_winglets.toe_in_deg),
-                    airfoil=winglet_airfoil,
-                ),
-                asb.WingXSec(
-                    xyz_le=[tip_x_le, -half_span, tip_z],
-                    chord=tip_chord,
-                    twist=float(resolved_winglets.toe_in_deg),
-                    airfoil=winglet_airfoil,
-                ),
-            ],
+        right_wl_tip = asb.WingXSec(
+            xyz_le=[tip_x_le, half_span + dy, tip_z + float(resolved_winglets.height_m)],
+            chord=tip_wl_chord,
+            twist=float(resolved_winglets.toe_in_deg),
+            airfoil=winglet_airfoil,
         )
-        wings.extend([right_winglet, left_winglet])
+        xsecs = [left_wl_tip, *xsecs, right_wl_tip]
+
+    main_wing = asb.Wing(
+        name="Aile",
+        symmetric=False,
+        xsecs=xsecs,
+    )
+    wings: list[asb.Wing] = [main_wing]
 
     x_ref = 0.30 * float(p.c[0])
     return asb.Airplane(name=name, wings=wings, xyz_ref=[x_ref, 0.0, 0.0])
@@ -673,8 +658,9 @@ def airplane_to_polydata(
 
     mesh = pv.PolyData(pts_arr, pv_faces)
     mesh = mesh.clean(tolerance=tol, absolute=True)
-    mesh = mesh.triangulate()
-    mesh = mesh.clean(tolerance=tol, absolute=True)
+    if not mesh.is_all_triangles:
+        mesh = mesh.triangulate()
+        mesh = mesh.clean(tolerance=tol, absolute=True)
     mesh = mesh.compute_normals(
         cell_normals=True,
         point_normals=True,
@@ -752,8 +738,12 @@ def validate_mesh(mesh: pv.PolyData) -> dict[str, Any]:
             dtype=float,
         )
         min_cell_area = float(np.min(areas)) if areas.size > 0 else 0.0
+        conn = mesh.connectivity()
+        region_ids = np.asarray(conn["RegionId"], dtype=np.int64)
+        n_connected_components = int(np.max(region_ids)) + 1 if region_ids.size > 0 else 0
     else:
         min_cell_area = 0.0
+        n_connected_components = 0
 
     if is_manifold and n_open_edges == 0 and n_cells > 0:
         volume = float(mesh.volume)
@@ -767,6 +757,7 @@ def validate_mesh(mesh: pv.PolyData) -> dict[str, Any]:
         "is_manifold": is_manifold,
         "n_open_edges": n_open_edges,
         "n_isolated_points": n_isolated,
+        "n_connected_components": n_connected_components,
         "bounds": bounds,
         "surface_area": surface_area,
         "volume": volume,
