@@ -10,9 +10,9 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 import numpy as np
@@ -29,8 +29,9 @@ from .geometry_3d import (
     generate_synthetic_cfd_vtu,
 )
 
-SolverMode = Literal["auto", "su2", "openfoam", "fallback"]
+SolverMode = Literal["auto", "su2", "openfoam", "openfoam_docker", "openfoam_wsl", "fallback"]
 _DESIGN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
 
 _ITER_PATTERNS = (
     re.compile(r"^\s*Time\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE),
@@ -80,6 +81,70 @@ def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
     tmp.replace(path)
 
 
+def normalize_host_path(path: str | Path) -> Path:
+    """Normalize a string or Path into an expanded pathlib.Path instance."""
+    return (path if isinstance(path, Path) else Path(str(path))).expanduser()
+
+
+def to_posix_path(path: str | Path) -> str:
+    """Convert a POSIX or Windows path into a forward-slash POSIX string."""
+    raw = str(path)
+    if "\\" in raw or _WINDOWS_DRIVE_RE.match(raw):
+        return PureWindowsPath(raw).as_posix()
+    return PurePosixPath(raw).as_posix()
+
+
+def to_wsl_path(path: str | Path) -> str:
+    """Convert a Windows drive path (e.g. C:\\cases\\run) into a WSL2 /mnt/<drive> path."""
+    raw = str(path)
+    match = _WINDOWS_DRIVE_RE.match(raw)
+    if match:
+        drive = match.group(1).lower()
+        tail = (match.group(2) or "").replace("\\", "/").lstrip("/")
+        return f"/mnt/{drive}/{tail}" if tail else f"/mnt/{drive}"
+    return PurePosixPath(raw.replace("\\", "/")).as_posix()
+
+
+def to_docker_mount_path(path: str | Path) -> str:
+    """Format a host directory path for Docker `-v <host>:/case` bind mounts."""
+    raw = str(path)
+    if _WINDOWS_DRIVE_RE.match(raw) or "\\" in raw:
+        return PureWindowsPath(raw).as_posix()
+    return normalize_host_path(raw).resolve().as_posix()
+
+
+def allocate_cfd_cpu_cores(
+    requested: int = 0,
+    *,
+    cpu_count: int | None = None,
+    reserve_for_ui: int = 2,
+    max_cores: int | None = None,
+) -> int:
+    """Allocate CPU cores for CFD while reserving headroom for the Streamlit UI."""
+    req = int(requested)
+    res_ui = int(reserve_for_ui)
+    if req < 0:
+        raise ValueError(f"requested doit être >= 0 (reçu {requested!r}).")
+    if res_ui < 0:
+        raise ValueError(f"reserve_for_ui doit être >= 0 (reçu {reserve_for_ui!r}).")
+
+    total = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    if req == 0:
+        if total <= 2:
+            cores = 1
+        elif total <= 4:
+            cores = max(1, total - 1)
+        else:
+            cores = max(1, total - res_ui)
+    else:
+        cap = 1 if total == 1 else max(1, total - 1)
+        cores = min(req, cap)
+
+    if max_cores is not None:
+        cores = min(cores, max(1, int(max_cores)))
+    return max(1, int(cores))
+
+
 @dataclass(frozen=True)
 class CFDConfig:
     """Validated RANS k-omega SST simulation parameters."""
@@ -95,7 +160,7 @@ class CFDConfig:
     minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS
     dihedral_deg: float = 0.0
     preferred_solver: SolverMode = "auto"
-    n_procs: int = 1
+    n_procs: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "design_id", _validate_design_id(self.design_id))
@@ -132,13 +197,17 @@ class CFDConfig:
             raise ValueError(f"dihedral_deg doit être dans ]-45, 45[ (reçu {self.dihedral_deg!r}).")
         object.__setattr__(self, "dihedral_deg", dih)
 
-        if self.preferred_solver not in {"auto", "su2", "openfoam", "fallback"}:
+        if self.preferred_solver not in {"auto", "su2", "openfoam", "openfoam_docker", "openfoam_wsl", "fallback"}:
             raise ValueError(f"preferred_solver invalide : {self.preferred_solver!r}.")
 
         procs = int(self.n_procs)
-        if procs < 1:
-            raise ValueError(f"n_procs doit être >= 1 (reçu {self.n_procs!r}).")
+        if procs < 0:
+            raise ValueError(f"n_procs doit être >= 0 (reçu {self.n_procs!r}).")
         object.__setattr__(self, "n_procs", procs)
+
+    def effective_n_procs(self, cpu_count: int | None = None) -> int:
+        """Return dynamically allocated CFD core count preserving UI responsiveness."""
+        return allocate_cfd_cpu_cores(self.n_procs, cpu_count=cpu_count)
 
 
 @dataclass(frozen=True)
@@ -165,26 +234,37 @@ class BoundaryConditions:
 
 @dataclass(frozen=True)
 class SolverAvailability:
-    """Local availability of external CFD solvers and meshers."""
+    """Local availability of native, WSL2, and Docker CFD solvers and meshers."""
 
     su2_cfd: str | None
     simple_foam: str | None
     block_mesh: str | None
     snappy_hex_mesh: str | None
     gmsh: str | None
+    docker: str | None = None
+    wsl: str | None = None
+    mpirun: str | None = None
+    platform_name: str = sys.platform
+    openfoam_docker_available: bool = False
+    openfoam_wsl_available: bool = False
+    openfoam_docker_image: str = "opencfd/openfoam-default"
 
     @property
     def has_native_solver(self) -> bool:
-        """Return True when either SU2_CFD or simpleFoam is available."""
-        return bool(self.su2_cfd or self.simple_foam)
+        """Return True when a native, WSL2, or Docker CFD solver is available."""
+        return self.preferred_solver != "fallback"
 
     @property
-    def preferred_solver(self) -> Literal["su2", "openfoam", "fallback"]:
+    def preferred_solver(self) -> Literal["su2", "openfoam", "openfoam_wsl", "openfoam_docker", "fallback"]:
         """Return the highest-priority locally available solver or 'fallback'."""
         if self.su2_cfd:
             return "su2"
         if self.simple_foam:
             return "openfoam"
+        if self.wsl and self.openfoam_wsl_available:
+            return "openfoam_wsl"
+        if self.docker and self.openfoam_docker_available:
+            return "openfoam_docker"
         return "fallback"
 
     def to_dict(self) -> dict[str, Any]:
@@ -195,6 +275,13 @@ class SolverAvailability:
             "block_mesh": self.block_mesh,
             "snappy_hex_mesh": self.snappy_hex_mesh,
             "gmsh": self.gmsh,
+            "docker": self.docker,
+            "wsl": self.wsl,
+            "mpirun": self.mpirun,
+            "platform_name": self.platform_name,
+            "openfoam_docker_available": self.openfoam_docker_available,
+            "openfoam_wsl_available": self.openfoam_wsl_available,
+            "openfoam_docker_image": self.openfoam_docker_image,
             "has_native_solver": self.has_native_solver,
             "preferred_solver": self.preferred_solver,
         }
@@ -245,16 +332,170 @@ def compute_rans_boundary_conditions(cfg: CFDConfig, ref_chord_m: float) -> Boun
     )
 
 
-def detect_cfd_solvers(search_path: str | None = None) -> SolverAvailability:
-    """Detect locally installed SU2 and OpenFOAM/GMSH executables."""
+def _which_any(
+    names: tuple[str, ...],
+    search_path: str | None = None,
+    which_fn: Callable[..., str | None] | None = None,
+) -> str | None:
+    """Return the first matching executable across candidate names."""
+    which = shutil.which if which_fn is None else which_fn
     which_kw: dict[str, Any] = {} if search_path is None else {"path": search_path}
+    for name in names:
+        hit = which(name, **which_kw)
+        if hit:
+            return hit
+    return None
+
+
+def _probe_wsl_openfoam(wsl_bin: str) -> bool:
+    """Check whether OpenFOAM simpleFoam is available inside WSL2."""
+    try:
+        res = subprocess.run(
+            [wsl_bin, "-e", "sh", "-lc", "command -v simpleFoam >/dev/null 2>&1"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _probe_docker_daemon(docker_bin: str) -> bool:
+    """Check whether Docker CLI can communicate with an active daemon."""
+    try:
+        res = subprocess.run(
+            [docker_bin, "info"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def detect_cfd_solvers(
+    search_path: str | None = None,
+    *,
+    platform_name: str | None = None,
+    probe_containers: bool = False,
+    docker_probe: Callable[[str], bool] | None = None,
+    wsl_probe: Callable[[str], bool] | None = None,
+    docker_image: str = "opencfd/openfoam-default",
+    which_fn: Callable[..., str | None] | None = None,
+) -> SolverAvailability:
+    """Detect native SU2/OpenFOAM executables and optional Docker/WSL2 backends across OSes."""
+    plat = platform_name or sys.platform
+    is_win = plat.startswith("win")
+
+    su2_names = ("SU2_CFD.exe", "SU2_CFD") if is_win else ("SU2_CFD",)
+    foam_names = ("simpleFoam.exe", "simpleFoam") if is_win else ("simpleFoam",)
+    block_names = ("blockMesh.exe", "blockMesh") if is_win else ("blockMesh",)
+    snappy_names = ("snappyHexMesh.exe", "snappyHexMesh") if is_win else ("snappyHexMesh",)
+    gmsh_names = ("gmsh.exe", "gmsh") if is_win else ("gmsh",)
+    mpi_names = ("mpiexec.exe", "mpiexec", "mpirun") if is_win else ("mpirun", "mpiexec")
+    docker_names = ("docker.exe", "docker") if is_win else ("docker",)
+    wsl_names = ("wsl.exe", "wsl") if is_win else ()
+
+    su2_bin = _which_any(su2_names, search_path, which_fn)
+    foam_bin = _which_any(foam_names, search_path, which_fn)
+    block_bin = _which_any(block_names, search_path, which_fn)
+    snappy_bin = _which_any(snappy_names, search_path, which_fn)
+    gmsh_bin = _which_any(gmsh_names, search_path, which_fn)
+    mpi_bin = _which_any(mpi_names, search_path, which_fn)
+    docker_bin = _which_any(docker_names, search_path, which_fn)
+    wsl_bin = _which_any(wsl_names, search_path, which_fn) if wsl_names else None
+
+    wsl_ok = False
+    if wsl_bin:
+        if wsl_probe is not None:
+            wsl_ok = bool(wsl_probe(wsl_bin))
+        elif probe_containers:
+            wsl_ok = _probe_wsl_openfoam(wsl_bin)
+
+    docker_ok = False
+    if docker_bin:
+        if docker_probe is not None:
+            docker_ok = bool(docker_probe(docker_bin))
+        elif probe_containers:
+            docker_ok = _probe_docker_daemon(docker_bin)
+
     return SolverAvailability(
-        su2_cfd=shutil.which("SU2_CFD", **which_kw),
-        simple_foam=shutil.which("simpleFoam", **which_kw),
-        block_mesh=shutil.which("blockMesh", **which_kw),
-        snappy_hex_mesh=shutil.which("snappyHexMesh", **which_kw),
-        gmsh=shutil.which("gmsh", **which_kw),
+        su2_cfd=su2_bin,
+        simple_foam=foam_bin,
+        block_mesh=block_bin,
+        snappy_hex_mesh=snappy_bin,
+        gmsh=gmsh_bin,
+        docker=docker_bin,
+        wsl=wsl_bin,
+        mpirun=mpi_bin,
+        platform_name=plat,
+        openfoam_docker_available=docker_ok,
+        openfoam_wsl_available=wsl_ok,
+        openfoam_docker_image=docker_image,
     )
+
+
+def build_solver_command(
+    mode: str,
+    case_dir: str | Path,
+    *,
+    solver_executable: str | None = None,
+    n_procs: int = 1,
+    platform_name: str | None = None,
+    docker_image: str = "opencfd/openfoam-default",
+    mpirun_executable: str | None = None,
+) -> list[str]:
+    """Construct an OS-appropriate CFD command line for SU2, native OpenFOAM, WSL2, or Docker."""
+    procs = max(1, int(n_procs))
+    if mode == "su2":
+        exe = solver_executable or ("SU2_CFD.exe" if (platform_name or sys.platform).startswith("win") else "SU2_CFD")
+        if procs > 1 and mpirun_executable:
+            return [mpirun_executable, "-np", str(procs), exe, "0/su2_config.cfg"]
+        return [exe, "0/su2_config.cfg"]
+
+    if mode == "openfoam":
+        exe = solver_executable or "simpleFoam"
+        if procs > 1 and mpirun_executable:
+            return [mpirun_executable, "-np", str(procs), exe, "-parallel"]
+        return [exe]
+
+    if mode == "openfoam_docker":
+        docker_bin = solver_executable or "docker"
+        host_mount = to_docker_mount_path(case_dir)
+        inner_cmd = "blockMesh && snappyHexMesh -overwrite && simpleFoam"
+        if procs > 1:
+            inner_cmd = (
+                "blockMesh && snappyHexMesh -overwrite && decomposePar -force && "
+                f"mpirun -np {procs} simpleFoam -parallel"
+            )
+        return [
+            docker_bin,
+            "run",
+            "--rm",
+            "-v",
+            f"{host_mount}:/case",
+            "-w",
+            "/case",
+            docker_image,
+            "bash",
+            "-lc",
+            inner_cmd,
+        ]
+
+    if mode == "openfoam_wsl":
+        wsl_bin = solver_executable or "wsl.exe"
+        wsl_dir = to_wsl_path(case_dir)
+        inner_cmd = f"cd '{wsl_dir}' && blockMesh && snappyHexMesh -overwrite && simpleFoam"
+        if procs > 1:
+            inner_cmd = (
+                f"cd '{wsl_dir}' && blockMesh && snappyHexMesh -overwrite && "
+                f"decomposePar -force && mpirun -np {procs} simpleFoam -parallel"
+            )
+        return [wsl_bin, "-e", "bash", "-lc", inner_cmd]
+
+    raise ValueError(f"Mode de solveur CFD non exécutable en natif : {mode!r}.")
 
 
 def _render_block_mesh_dict(domain_bounds: tuple[float, float, float, float, float, float]) -> str:
@@ -791,7 +1032,7 @@ OUTPUT_FILES= ( RESTART, PARAVIEW, SURFACE_PARAVIEW )
 
 
 def _write_run_scripts(case_dir: Path) -> None:
-    """Write portable shell and Windows batch run scripts for the CFD case."""
+    """Write portable POSIX shell and Windows batch run scripts for the CFD case."""
     sh_path = case_dir / "run_cfd.sh"
     sh_path.write_text(
         """#!/bin/sh
@@ -811,8 +1052,11 @@ elif command -v simpleFoam >/dev/null 2>&1; then
         snappyHexMesh -overwrite >> solver.log 2>&1
     fi
     simpleFoam >> solver.log 2>&1
+elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo "[CFD] Lancement OpenFOAM via Docker..." | tee solver.log
+    docker run --rm -v "$CASE_DIR:/case" -w /case opencfd/openfoam-default bash -lc "blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
 else
-    echo "[CFD] Aucun solveur local (SU2_CFD / simpleFoam) detecte. Dossier pret pour export." | tee solver.log
+    echo "[CFD] Aucun solveur local (SU2_CFD / simpleFoam / Docker) detecte. Dossier pret pour export." | tee solver.log
     exit 0
 fi
 """,
@@ -838,7 +1082,25 @@ if %ERRORLEVEL%==0 (
     simpleFoam >> solver.log 2>&1
     exit /b %ERRORLEVEL%
 )
-echo [CFD] Aucun solveur local (SU2_CFD / simpleFoam) detecte. > solver.log
+where wsl >nul 2>nul
+if %ERRORLEVEL%==0 (
+    wsl -e sh -lc "command -v simpleFoam >/dev/null 2>&1" >nul 2>nul
+    if %ERRORLEVEL%==0 (
+        echo [CFD] Lancement OpenFOAM via WSL2... > solver.log
+        wsl -e bash -lc "cd \\"$(wslpath '%~dp0')\\" && blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
+        exit /b %ERRORLEVEL%
+    )
+)
+where docker >nul 2>nul
+if %ERRORLEVEL%==0 (
+    docker info >nul 2>nul
+    if %ERRORLEVEL%==0 (
+        echo [CFD] Lancement OpenFOAM via Docker... > solver.log
+        docker run --rm -v "%CD%:/case" -w /case opencfd/openfoam-default bash -lc "blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
+        exit /b %ERRORLEVEL%
+    )
+)
+echo [CFD] Aucun solveur local (SU2_CFD / simpleFoam / WSL2 / Docker) detecte. > solver.log
 exit /b 0
 """,
         encoding="utf-8",
@@ -872,7 +1134,7 @@ def prepare_cfd_case(
 
     bc = compute_rans_boundary_conditions(cfg, ref_chord_m=c_ref)
 
-    case_dir = Path(cases_root) / cfg.design_id
+    case_dir = normalize_host_path(cases_root) / cfg.design_id
     geom_dir = case_dir / "geometry"
     system_dir = case_dir / "system"
     constant_dir = case_dir / "constant"
@@ -1019,10 +1281,18 @@ RAS
     return case_dir
 
 
+def _popen_detached_kwargs(platform_name: str | None = None) -> dict[str, Any]:
+    """Return OS-specific subprocess.Popen keyword arguments for detached background execution."""
+    plat = platform_name or sys.platform
+    if plat.startswith("win"):
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
 def _resolve_solver_mode(
     preferred_solver: SolverMode,
     solvers: SolverAvailability,
-) -> tuple[Literal["su2", "openfoam", "fallback"], str | None]:
+) -> tuple[Literal["su2", "openfoam", "openfoam_docker", "openfoam_wsl", "fallback"], str | None]:
     """Resolve effective execution mode and solver executable path."""
     if preferred_solver == "fallback":
         return "fallback", None
@@ -1030,11 +1300,23 @@ def _resolve_solver_mode(
         return ("su2", solvers.su2_cfd) if solvers.su2_cfd else ("fallback", None)
     if preferred_solver == "openfoam":
         return ("openfoam", solvers.simple_foam) if solvers.simple_foam else ("fallback", None)
+    if preferred_solver == "openfoam_wsl":
+        if solvers.wsl and solvers.openfoam_wsl_available:
+            return "openfoam_wsl", solvers.wsl
+        return "fallback", None
+    if preferred_solver == "openfoam_docker":
+        if solvers.docker and solvers.openfoam_docker_available:
+            return "openfoam_docker", solvers.docker
+        return "fallback", None
     mode = solvers.preferred_solver
     if mode == "su2":
         return "su2", solvers.su2_cfd
     if mode == "openfoam":
         return "openfoam", solvers.simple_foam
+    if mode == "openfoam_wsl":
+        return "openfoam_wsl", solvers.wsl
+    if mode == "openfoam_docker":
+        return "openfoam_docker", solvers.docker
     return "fallback", None
 
 
@@ -1050,6 +1332,7 @@ def launch_cfd_case(
     solver_search_path: str | None = None,
     precomputed_results: Mapping[str, Any] | Path | str | None = None,
     fallback_step_delay_s: float = 0.01,
+    probe_containers: bool = False,
 ) -> dict[str, Any]:
     """Prepare a CFD case directory and launch the non-blocking solver or fallback worker."""
     cfg = config or CFDConfig()
@@ -1067,13 +1350,17 @@ def launch_cfd_case(
         x_cg_m=x_cg_m,
     )
 
-    solvers = detect_cfd_solvers(search_path=solver_search_path)
+    solvers = detect_cfd_solvers(
+        search_path=solver_search_path,
+        probe_containers=probe_containers,
+    )
     mode, solver_exe = _resolve_solver_mode(cfg.preferred_solver, solvers)
     is_fallback = mode == "fallback"
+    n_procs_effective = cfg.effective_n_procs()
 
     if precomputed_results is not None:
         if isinstance(precomputed_results, (str, Path)):
-            pre_data = json.loads(Path(precomputed_results).read_text(encoding="utf-8"))
+            pre_data = json.loads(normalize_host_path(precomputed_results).read_text(encoding="utf-8"))
         else:
             pre_data = dict(precomputed_results)
         _atomic_write_json(case_dir / "results" / "precomputed_input.json", pre_data)
@@ -1082,6 +1369,9 @@ def launch_cfd_case(
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["mode"] = mode
     meta["solver_executable"] = solver_exe
+    meta["mpirun_executable"] = solvers.mpirun
+    meta["docker_image"] = solvers.openfoam_docker_image
+    meta["n_procs_effective"] = n_procs_effective
     meta["fallback_step_delay_s"] = delay
     _atomic_write_json(meta_path, meta)
 
@@ -1098,6 +1388,7 @@ def launch_cfd_case(
             "is_fallback": is_fallback,
             "iteration": 0,
             "max_iterations": cfg.max_iterations,
+            "n_procs": n_procs_effective,
             "fraction": 0.0,
             "pid": None,
             "cl": None,
@@ -1124,7 +1415,7 @@ def launch_cfd_case(
             env=env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **_popen_detached_kwargs(),
         )
 
     status_path = case_dir / "cfd_status.json"
@@ -1139,6 +1430,7 @@ def launch_cfd_case(
         "mode": mode,
         "is_fallback": is_fallback,
         "solver_executable": solver_exe,
+        "n_procs": n_procs_effective,
         "pid": int(proc.pid),
         "log_path": log_path,
         "status_path": status_path,
@@ -1272,10 +1564,14 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
     stop_path = case_dir / "STOP"
     t0 = time.time()
 
-    if mode == "su2":
-        cmd = [solver_exe, "0/su2_config.cfg"]
-    else:
-        cmd = [solver_exe]
+    cmd = build_solver_command(
+        mode,
+        case_dir,
+        solver_executable=solver_exe,
+        n_procs=int(meta.get("n_procs_effective", 1)),
+        docker_image=str(meta.get("docker_image", "opencfd/openfoam-default")),
+        mpirun_executable=meta.get("mpirun_executable"),
+    )
 
     print(f"[CFD] Démarrage solveur natif ({mode}): {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(
@@ -1611,7 +1907,7 @@ def _run_case_worker(case_dir: Path) -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
-        if mode in {"su2", "openfoam"} and meta.get("solver_executable"):
+        if mode in {"su2", "openfoam", "openfoam_docker", "openfoam_wsl"} and meta.get("solver_executable"):
             _run_native_solver_worker(case_dir, meta, status_path)
         else:
             _run_fallback_worker(case_dir, meta, status_path)
@@ -1646,12 +1942,13 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    try:
-        waited_pid, _ = os.waitpid(pid, os.WNOHANG)
-        if waited_pid == pid:
-            return False
-    except ChildProcessError:
-        pass
+    if hasattr(os, "WNOHANG"):
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return False
+        except ChildProcessError:
+            pass
     return True
 
 

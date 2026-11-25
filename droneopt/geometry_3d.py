@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import ctypes.util
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aerosandbox as asb
 import numpy as np
@@ -84,8 +86,234 @@ class CFDFieldDataset:
     global_metrics: dict[str, float]
 
 
-def configure_headless_vtk(*, force_off_screen: bool = True) -> dict[str, Any]:
-    """Configure VTK and PyVista environment variables for quiet headless rendering."""
+@dataclass(frozen=True)
+class RenderBackendConfig:
+    """Resolved PyVista/VTK rendering and GPU acceleration strategy."""
+
+    platform: str
+    mode: Literal[
+        "gpu_interactive",
+        "offscreen_gpu",
+        "offscreen_osmesa",
+        "offscreen_egl",
+        "offscreen_xvfb",
+    ]
+    gpu_backend: str
+    gpu_name: str | None
+    hardware_accelerated: bool
+    off_screen: bool
+    headless: bool
+    vtk_silent_output: str
+    opengl_window: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize rendering backend settings to a plain dictionary."""
+        return asdict(self)
+
+
+def _probe_nvidia_gpu_name(which_fn: Callable[[str], str | None] | None = None) -> str | None:
+    """Query nvidia-smi for a GPU name without raising or blocking."""
+    which = shutil.which if which_fn is None else which_fn
+    smi_bin = which("nvidia-smi")
+    if not smi_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [smi_bin, "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        return None
+    return None
+
+
+def detect_gpu_acceleration(
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    nvidia_smi_output: str | None = None,
+    find_library_fn: Callable[[str], str | None] | None = None,
+) -> tuple[bool, str, str | None]:
+    """Detect available GPU hardware acceleration across Windows, macOS, and Linux."""
+    plat = platform_name or sys.platform
+    env_map = os.environ if env is None else env
+    which = shutil.which if which_fn is None else which_fn
+    find_lib = ctypes.util.find_library if find_library_fn is None else find_library_fn
+
+    if plat.startswith("win"):
+        gpu_name = (
+            nvidia_smi_output.strip().splitlines()[0].strip()
+            if nvidia_smi_output and nvidia_smi_output.strip()
+            else _probe_nvidia_gpu_name(which)
+        )
+        if gpu_name:
+            return True, f"NVIDIA CUDA / OpenGL ({gpu_name})", gpu_name
+        return True, "Direct3D / OpenGL (Windows GPU)", None
+
+    if plat == "darwin":
+        return True, "Metal / Cocoa (macOS GPU)", "Apple Metal"
+
+    has_display = bool(env_map.get("DISPLAY") or env_map.get("WAYLAND_DISPLAY"))
+    gpu_name = (
+        nvidia_smi_output.strip().splitlines()[0].strip()
+        if nvidia_smi_output and nvidia_smi_output.strip()
+        else (_probe_nvidia_gpu_name(which) if nvidia_smi_output is None else None)
+    )
+    if gpu_name:
+        return True, f"NVIDIA EGL / OpenGL ({gpu_name})", gpu_name
+    if has_display:
+        return True, "X11 / Wayland OpenGL (Linux GPU)", None
+    if find_lib("EGL"):
+        return True, "EGL GPU Off-screen (Linux)", None
+    return False, "OSMesa / Xvfb (CPU off-screen)", None
+
+
+def select_render_backend(
+    *,
+    interactive: bool = False,
+    force_off_screen: bool | None = None,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    find_library_fn: Callable[[str], str | None] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    nvidia_smi_output: str | None = None,
+) -> RenderBackendConfig:
+    """Select GPU interactive or headless off-screen rendering backend for the current OS."""
+    plat = platform_name or sys.platform
+    env_map = os.environ if env is None else env
+    which = shutil.which if which_fn is None else which_fn
+    find_lib = ctypes.util.find_library if find_library_fn is None else find_library_fn
+    is_linux = plat.startswith("linux")
+    has_display = bool(env_map.get("DISPLAY") or env_map.get("WAYLAND_DISPLAY"))
+    headless = bool(is_linux and not has_display)
+
+    hw_accel, gpu_backend, gpu_name = detect_gpu_acceleration(
+        platform_name=plat,
+        env=env_map,
+        which_fn=which,
+        nvidia_smi_output=nvidia_smi_output,
+        find_library_fn=find_lib,
+    )
+    silent_val = env_map.get("VTK_SILENT_OUTPUT", "1")
+
+    if interactive and not headless and force_off_screen is not True:
+        if plat.startswith("win"):
+            opengl_win: str | None = "vtkWin32OpenGLRenderWindow"
+        elif plat == "darwin":
+            opengl_win = "vtkCocoaRenderWindow"
+        else:
+            opengl_win = None
+        return RenderBackendConfig(
+            platform=plat,
+            mode="gpu_interactive",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=hw_accel,
+            off_screen=False,
+            headless=False,
+            vtk_silent_output=silent_val,
+            opengl_window=opengl_win,
+        )
+
+    if plat.startswith("win"):
+        return RenderBackendConfig(
+            platform=plat,
+            mode="offscreen_gpu",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=hw_accel,
+            off_screen=True,
+            headless=False,
+            vtk_silent_output=silent_val,
+            opengl_window="vtkWin32OpenGLRenderWindow",
+        )
+
+    if plat == "darwin":
+        return RenderBackendConfig(
+            platform=plat,
+            mode="offscreen_gpu",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=hw_accel,
+            off_screen=True,
+            headless=False,
+            vtk_silent_output=silent_val,
+            opengl_window="vtkCocoaRenderWindow",
+        )
+
+    if headless:
+        if find_lib("EGL"):
+            return RenderBackendConfig(
+                platform=plat,
+                mode="offscreen_egl",
+                gpu_backend=gpu_backend,
+                gpu_name=gpu_name,
+                hardware_accelerated=hw_accel,
+                off_screen=True,
+                headless=True,
+                vtk_silent_output=silent_val,
+                opengl_window="vtkEGLRenderWindow",
+            )
+        if find_lib("OSMesa"):
+            return RenderBackendConfig(
+                platform=plat,
+                mode="offscreen_osmesa",
+                gpu_backend=gpu_backend,
+                gpu_name=gpu_name,
+                hardware_accelerated=False,
+                off_screen=True,
+                headless=True,
+                vtk_silent_output=silent_val,
+                opengl_window="vtkOSOpenGLRenderWindow",
+            )
+        if which("Xvfb") or which("xvfb-run"):
+            return RenderBackendConfig(
+                platform=plat,
+                mode="offscreen_xvfb",
+                gpu_backend="Xvfb virtual display",
+                gpu_name=None,
+                hardware_accelerated=False,
+                off_screen=True,
+                headless=True,
+                vtk_silent_output=silent_val,
+                opengl_window=None,
+            )
+        return RenderBackendConfig(
+            platform=plat,
+            mode="offscreen_osmesa",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=False,
+            off_screen=True,
+            headless=True,
+            vtk_silent_output=silent_val,
+            opengl_window="vtkOSOpenGLRenderWindow",
+        )
+
+    return RenderBackendConfig(
+        platform=plat,
+        mode="offscreen_gpu" if hw_accel else "offscreen_osmesa",
+        gpu_backend=gpu_backend,
+        gpu_name=gpu_name,
+        hardware_accelerated=hw_accel,
+        off_screen=True,
+        headless=False,
+        vtk_silent_output=silent_val,
+        opengl_window=None,
+    )
+
+
+def configure_headless_vtk(
+    *,
+    force_off_screen: bool = True,
+    interactive: bool = False,
+) -> dict[str, Any]:
+    """Configure VTK and PyVista environment variables for GPU or headless rendering."""
     os.environ.setdefault("VTK_SILENT_OUTPUT", "1")
     try:
         import vtk
@@ -94,27 +322,31 @@ def configure_headless_vtk(*, force_off_screen: bool = True) -> dict[str, Any]:
     except Exception:
         pass
 
-    if force_off_screen:
+    backend = select_render_backend(
+        interactive=interactive,
+        force_off_screen=force_off_screen,
+    )
+
+    if backend.off_screen:
         os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
         pv.OFF_SCREEN = True
+    else:
+        pv.OFF_SCREEN = False
 
-    is_linux = sys.platform.startswith("linux")
-    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    headless = bool(is_linux and not has_display)
+    if backend.headless and "VTK_DEFAULT_OPENGL_WINDOW" not in os.environ and backend.opengl_window:
+        os.environ["VTK_DEFAULT_OPENGL_WINDOW"] = backend.opengl_window
 
-    if headless and "VTK_DEFAULT_OPENGL_WINDOW" not in os.environ:
-        if ctypes.util.find_library("EGL"):
-            os.environ["VTK_DEFAULT_OPENGL_WINDOW"] = "vtkEGLRenderWindow"
-        elif ctypes.util.find_library("OSMesa"):
-            os.environ["VTK_DEFAULT_OPENGL_WINDOW"] = "vtkOSOpenGLRenderWindow"
+    if backend.mode == "offscreen_xvfb":
+        try:
+            pv.start_xvfb()
+        except Exception:
+            pass
 
-    return {
-        "platform": sys.platform,
-        "headless": headless,
-        "vtk_silent_output": os.environ.get("VTK_SILENT_OUTPUT", ""),
-        "opengl_window": os.environ.get("VTK_DEFAULT_OPENGL_WINDOW"),
-        "off_screen": bool(pv.OFF_SCREEN),
-    }
+    info = backend.to_dict()
+    info["vtk_silent_output"] = os.environ.get("VTK_SILENT_OUTPUT", "")
+    if backend.headless:
+        info["opengl_window"] = os.environ.get("VTK_DEFAULT_OPENGL_WINDOW")
+    return info
 
 
 def _validate_finite_non_negative(value: float, name: str) -> float:

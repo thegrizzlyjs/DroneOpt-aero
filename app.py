@@ -26,12 +26,12 @@ from droneopt.service import (
     apply_mass_inventory_rows,
     bounds_table_rows,
     build_viewer_3d_options,
-    detect_available_cfd_solvers,
     ensure_battery_bay,
     evaluate_start_design,
     export_hardware_config_json,
     get_cfd_simulation_results,
     get_cfd_simulation_status,
+    get_runtime_environment_summary,
     import_hardware_config_bytes,
     import_job_config_bytes,
     launch_cfd_simulation,
@@ -986,7 +986,14 @@ with tab_3d:
                 st.info("Chargez ou lancez un calcul CFD (.vtu) pour afficher le tableau comparatif VLM vs CFD.")
 
             with st.expander("Lancer un calcul CFD asynchrone", expanded=False):
-                solvers_info = detect_available_cfd_solvers()
+                env_summary = get_runtime_environment_summary()
+                solvers_info = env_summary["solvers"]
+                render_info = env_summary["render_backend"]
+                st.caption(
+                    f"Rendu 3D : {render_info['gpu_backend']} ({render_info['mode']}) · "
+                    f"CPU CFD alloués : {env_summary['recommended_cfd_cores']} / "
+                    f"{env_summary['total_cpu_cores']} cœurs (réserve UI active)"
+                )
                 if solvers_info["has_native_solver"]:
                     st.success(f"Solveur local détecté : {solvers_info['preferred_solver'].upper()}")
                 else:

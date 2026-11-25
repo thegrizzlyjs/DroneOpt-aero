@@ -34,6 +34,7 @@ from .config import (
 from .aero import profile_cd0
 from .cfd_runner import (
     CFDConfig,
+    allocate_cfd_cpu_cores,
     detect_cfd_solvers,
     launch_cfd_case,
     list_cfd_cases,
@@ -53,6 +54,7 @@ from .geometry_3d import (
     build_wing_mesh,
     export_stl_bytes,
     ingest_cfd_vtk,
+    select_render_backend,
     validate_mesh,
 )
 from .plots import METRIC_LABELS
@@ -792,8 +794,19 @@ def prepare_3d_viewer_context(
 # Soufflerie numérique asynchrone (CFD RANS k-omega SST)
 # --------------------------------------------------------------------------- #
 def detect_available_cfd_solvers() -> dict[str, Any]:
-    """Return local availability of SU2_CFD, simpleFoam, and meshing tools."""
+    """Return local availability of SU2_CFD, simpleFoam, Docker/WSL2, and meshing tools."""
     return detect_cfd_solvers().to_dict()
+
+
+def get_runtime_environment_summary() -> dict[str, Any]:
+    """Return multi-OS CFD solver availability, PyVista GPU/headless backend, and CPU core budget."""
+    total_cores = os.cpu_count() or 1
+    return {
+        "solvers": detect_cfd_solvers().to_dict(),
+        "render_backend": select_render_backend(force_off_screen=True).to_dict(),
+        "recommended_cfd_cores": allocate_cfd_cpu_cores(0, cpu_count=total_cores),
+        "total_cpu_cores": int(total_cores),
+    }
 
 
 def launch_cfd_simulation(
@@ -807,6 +820,7 @@ def launch_cfd_simulation(
     beta_deg: float = 0.0,
     max_iterations: int = 400,
     preferred_solver: str = "auto",
+    n_procs: int = 0,
     fallback_step_delay_s: float = 0.01,
 ) -> dict[str, Any]:
     """Launch an asynchronous CFD case for the chosen or starting wing design."""
@@ -828,6 +842,7 @@ def launch_cfd_simulation(
         altitude_m=float(rjob.mission.altitude_m),
         max_iterations=int(max_iterations),
         preferred_solver=preferred_solver,  # type: ignore[arg-type]
+        n_procs=int(n_procs),
     )
     return launch_cfd_case(
         x,
