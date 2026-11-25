@@ -9,7 +9,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from .config import (
     variables_for,
     variables_near_bounds,
 )
+from .aero import profile_cd0
 from .cfd_runner import (
     CFDConfig,
     detect_cfd_solvers,
@@ -43,16 +46,20 @@ from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
+    CFDFieldDataset,
     Viewer3DOptions,
     build_3d_plotter,
+    build_airplane_3d,
     build_wing_mesh,
     export_stl_bytes,
+    ingest_cfd_vtk,
     validate_mesh,
 )
 from .plots import METRIC_LABELS
 from .selection import apply_filters, pareto_front, rank_designs
 
 DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
+DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
 
 
 # --------------------------------------------------------------------------- #
@@ -485,6 +492,10 @@ def build_viewer_3d_options(
     show_np: bool = True,
     minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS,
     dihedral_deg: float = 0.0,
+    show_cp: bool = False,
+    scalar_field: str = "Cp",
+    show_streamlines: bool = False,
+    show_friction_vectors: bool = False,
 ) -> Viewer3DOptions:
     """Construct validated 3D viewer rendering options."""
     return Viewer3DOptions(
@@ -494,7 +505,162 @@ def build_viewer_3d_options(
         show_np=show_np,
         minimum_te_thickness=minimum_te_thickness,
         dihedral_deg=dihedral_deg,
+        show_cp=show_cp,
+        scalar_field=scalar_field,
+        show_streamlines=show_streamlines,
+        show_friction_vectors=show_friction_vectors,
     )
+
+
+def load_cfd_postprocessing_data(
+    vtu_source: Path | str | bytes,
+    *,
+    job: JobConfig,
+    chosen: dict[str, Any] | None = None,
+    source: str = "auto",
+) -> CFDFieldDataset:
+    """Ingest a VTK/VTU path or uploaded file bytes into a normalized CFDFieldDataset."""
+    if chosen is not None and source in {"auto", "chosen"}:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        x_cg = float(chosen.get("best", {}).get("x_cg_m", float("nan")))
+    else:
+        x = job.start()
+        rjob = job
+        x_cg = float("nan")
+
+    pf = planform(decode(x, rjob.param_mode))
+    if not np.isfinite(x_cg):
+        x_cg = 0.30 * float(pf.c[0])
+
+    if isinstance(vtu_source, (bytes, bytearray)):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir) / "uploaded_cfd.vtu"
+            tmp_path.write_bytes(bytes(vtu_source))
+            return ingest_cfd_vtk(
+                tmp_path,
+                s_ref_m2=float(pf.S),
+                c_ref_m=float(pf.mac),
+                x_cg_m=x_cg,
+            )
+
+    return ingest_cfd_vtk(
+        vtu_source,
+        s_ref_m2=float(pf.S),
+        c_ref_m=float(pf.mac),
+        x_cg_m=x_cg,
+    )
+
+
+def build_vlm_vs_cfd_comparison(
+    job: JobConfig,
+    chosen: dict[str, Any] | None = None,
+    *,
+    cfd_metrics: Mapping[str, Any],
+    source: str = "auto",
+) -> dict[str, Any]:
+    """Compute VLM aerodynamic coefficients at the CFD operating point and build a comparison table."""
+    import aerosandbox as asb
+
+    if chosen is not None and source in {"auto", "chosen"}:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        best = chosen.get("best") or {}
+        x_cg = float(best.get("x_cg_m", float("nan")))
+    else:
+        x = job.start()
+        rjob = job
+        x_cg = float("nan")
+
+    wing_design = decode(x, rjob.param_mode)
+    pf = planform(wing_design)
+    if not np.isfinite(x_cg):
+        x_cg = float(cfd_metrics.get("x_cg_m", 0.30 * float(pf.c[0])))
+
+    alpha_deg = float(cfd_metrics.get("alpha_deg", 3.0))
+    v_inf_ms = float(cfd_metrics.get("v_inf_ms", rjob.mission.v_cruise))
+    altitude_m = float(cfd_metrics.get("altitude_m", rjob.mission.altitude_m))
+
+    airplane = build_airplane_3d(
+        wing_design,
+        mission=rjob.mission,
+        winglets=rjob.winglets,
+    )
+    airplane.xyz_ref = [x_cg, 0.0, 0.0]
+
+    op = asb.OperatingPoint(
+        atmosphere=asb.Atmosphere(altitude=altitude_m),
+        velocity=v_inf_ms,
+        alpha=alpha_deg,
+        beta=float(cfd_metrics.get("beta_deg", 0.0)),
+    )
+    vlm_res = asb.VortexLatticeMethod(
+        airplane=airplane,
+        op_point=op,
+        spanwise_resolution=rjob.resolution.spanwise,
+        chordwise_resolution=rjob.resolution.chordwise,
+    ).run()
+    vlm_cl = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
+    vlm_cdi = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
+    vlm_cd0 = float(profile_cd0(pf, rjob.mission, v_inf_ms)[0])
+    vlm_cd = vlm_cd0 + vlm_cdi
+    vlm_cm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
+    vlm_finesse = float(vlm_cl / vlm_cd) if vlm_cd > 1e-9 else 0.0
+
+    cfd_cl = float(cfd_metrics.get("CL", float("nan")))
+    cfd_cd = float(cfd_metrics.get("CD", float("nan")))
+    cfd_cm = float(cfd_metrics.get("Cm", float("nan")))
+    cfd_finesse = float(
+        cfd_metrics.get(
+            "finesse",
+            cfd_cl / cfd_cd if (np.isfinite(cfd_cl) and np.isfinite(cfd_cd) and cfd_cd > 1e-9) else float("nan"),
+        )
+    )
+
+    def _row(label: str, vlm_val: float, cfd_val: float, digits: int) -> dict[str, Any]:
+        diff_abs = cfd_val - vlm_val if (np.isfinite(vlm_val) and np.isfinite(cfd_val)) else float("nan")
+        diff_pct = (
+            (diff_abs / abs(vlm_val)) * 100.0
+            if (np.isfinite(diff_abs) and abs(vlm_val) > 1e-6)
+            else float("nan")
+        )
+        return {
+            "Grandeur": label,
+            "VLM": round(vlm_val, digits) if np.isfinite(vlm_val) else None,
+            "CFD (RANS)": round(cfd_val, digits) if np.isfinite(cfd_val) else None,
+            "Écart absolu": round(diff_abs, digits) if np.isfinite(diff_abs) else None,
+            "Écart relatif (%)": round(diff_pct, 1) if np.isfinite(diff_pct) else None,
+        }
+
+    comparison_df = pd.DataFrame(
+        [
+            _row("Portance (CL)", vlm_cl, cfd_cl, 4),
+            _row("Traînée (CD)", vlm_cd, cfd_cd, 5),
+            _row("Finesse (L/D)", vlm_finesse, cfd_finesse, 2),
+            _row("Moment de tangage (Cm)", vlm_cm, cfd_cm, 4),
+        ]
+    )
+    return {
+        "comparison_df": comparison_df,
+        "vlm_metrics": {
+            "CL": vlm_cl,
+            "CD": vlm_cd,
+            "CD0": vlm_cd0,
+            "CDi": vlm_cdi,
+            "Cm": vlm_cm,
+            "finesse": vlm_finesse,
+            "alpha_deg": alpha_deg,
+            "v_inf_ms": v_inf_ms,
+        },
+        "cfd_metrics": {
+            "CL": cfd_cl,
+            "CD": cfd_cd,
+            "Cm": cfd_cm,
+            "finesse": cfd_finesse,
+            "alpha_deg": alpha_deg,
+            "v_inf_ms": v_inf_ms,
+        },
+    }
 
 
 def prepare_3d_viewer_context(
@@ -504,8 +670,10 @@ def prepare_3d_viewer_context(
     *,
     source: str = "auto",
     options: Viewer3DOptions | None = None,
+    vtu_source: Path | str | bytes | None = None,
+    include_cfd_comparison: bool = False,
 ) -> dict[str, Any]:
-    """Build the 3D PyVista scene, mesh quality report, reference markers, and STL bytes."""
+    """Build the 3D PyVista scene, mesh quality report, CFD overlays, comparison table, and STL bytes."""
     if source not in {"auto", "chosen", "start"}:
         raise ValueError(f"Source de géométrie 3D invalide : {source!r}.")
 
@@ -560,11 +728,42 @@ def prepare_3d_viewer_context(
     mesh_report = validate_mesh(mesh)
     cg_xyz = (x_cg_m, 0.0, 0.0)
     np_xyz = (x_np_m, 0.0, 0.0)
+
+    cfd_data: CFDFieldDataset | None = None
+    needs_cfd = (
+        opts.show_cp
+        or opts.show_streamlines
+        or opts.show_friction_vectors
+        or include_cfd_comparison
+    )
+    if needs_cfd and vtu_source is not None:
+        vtu_exists = (
+            isinstance(vtu_source, (bytes, bytearray))
+            or Path(vtu_source).exists()
+        )
+        if vtu_exists:
+            cfd_data = load_cfd_postprocessing_data(
+                vtu_source,
+                job=rjob,
+                chosen=chosen,
+                source=source_used,
+            )
+
+    comparison: dict[str, Any] | None = None
+    if include_cfd_comparison and cfd_data is not None:
+        comparison = build_vlm_vs_cfd_comparison(
+            rjob,
+            chosen if source_used == "chosen" else None,
+            cfd_metrics=cfd_data.global_metrics,
+            source=source_used,
+        )
+
     plotter = build_3d_plotter(
         mesh,
         options=opts,
         cg_xyz=cg_xyz,
         np_xyz=np_xyz,
+        cfd_data=cfd_data,
     )
     stl_bytes = export_stl_bytes(mesh, minimum_TE_thickness=opts.minimum_te_thickness)
 
@@ -582,6 +781,10 @@ def prepare_3d_viewer_context(
         "x_np_m": x_np_m,
         "static_margin_est_pct": static_margin_est_pct,
         "markers_source": markers_source,
+        "cfd_data": cfd_data,
+        "cfd_metrics": comparison["cfd_metrics"] if comparison else None,
+        "vlm_metrics": comparison["vlm_metrics"] if comparison else None,
+        "comparison_df": comparison["comparison_df"] if comparison else pd.DataFrame(),
     }
 
 

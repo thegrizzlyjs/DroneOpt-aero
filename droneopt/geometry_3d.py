@@ -41,6 +41,10 @@ class Viewer3DOptions:
     dihedral_deg: float = 0.0
     background: str = "#f7f9fc"
     window_size: tuple[int, int] = (900, 560)
+    show_cp: bool = False
+    scalar_field: str = "Cp"
+    show_streamlines: bool = False
+    show_friction_vectors: bool = False
 
     def __post_init__(self) -> None:
         min_te = _validate_finite_non_negative(self.minimum_te_thickness, "minimum_te_thickness")
@@ -54,6 +58,8 @@ class Viewer3DOptions:
         width, height = int(self.window_size[0]), int(self.window_size[1])
         if width <= 0 or height <= 0:
             raise ValueError("window_size doit contenir des dimensions strictement positives.")
+        if self.scalar_field not in {"Cp", "p"}:
+            raise ValueError(f"scalar_field doit être 'Cp' ou 'p' (reçu {self.scalar_field!r}).")
         object.__setattr__(self, "wireframe", bool(self.wireframe))
         object.__setattr__(self, "show_axes", bool(self.show_axes))
         object.__setattr__(self, "show_cg", bool(self.show_cg))
@@ -61,6 +67,21 @@ class Viewer3DOptions:
         object.__setattr__(self, "minimum_te_thickness", min_te)
         object.__setattr__(self, "dihedral_deg", dihedral)
         object.__setattr__(self, "window_size", (width, height))
+        object.__setattr__(self, "show_cp", bool(self.show_cp))
+        object.__setattr__(self, "show_streamlines", bool(self.show_streamlines))
+        object.__setattr__(self, "show_friction_vectors", bool(self.show_friction_vectors))
+
+
+@dataclass
+class CFDFieldDataset:
+    """Ingested 3D CFD surface, streamline, and optional volume fields."""
+
+    surface_mesh: pv.PolyData
+    streamlines_mesh: pv.PolyData | None
+    volume_mesh: pv.DataSet | None
+    available_scalars: list[str]
+    available_vectors: list[str]
+    global_metrics: dict[str, float]
 
 
 def configure_headless_vtk(*, force_off_screen: bool = True) -> dict[str, Any]:
@@ -609,23 +630,34 @@ def build_3d_plotter(
     options: Viewer3DOptions | None = None,
     cg_xyz: tuple[float, float, float] | None = None,
     np_xyz: tuple[float, float, float] | None = None,
+    cfd_data: CFDFieldDataset | None = None,
 ) -> pv.Plotter:
-    """Build a configured off-screen PyVista Plotter with wing mesh, axes, CG, and NP markers."""
+    """Build a configured off-screen PyVista Plotter with wing mesh, CFD overlays, axes, CG, and NP."""
     configure_headless_vtk(force_off_screen=True)
     opts = options or Viewer3DOptions()
 
-    mesh = (
-        design
-        if isinstance(design, pv.PolyData)
-        else build_wing_mesh(
-            design,
-            mission=mission,
-            param_mode=param_mode,
-            winglets=winglets,
-            dihedral_deg=opts.dihedral_deg,
-            minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
-        )
+    show_scalar_skin = (
+        opts.show_cp
+        and cfd_data is not None
+        and opts.scalar_field in cfd_data.surface_mesh.point_data
+        and not opts.wireframe
     )
+
+    if show_scalar_skin and cfd_data is not None:
+        mesh = cfd_data.surface_mesh
+    else:
+        mesh = (
+            design
+            if isinstance(design, pv.PolyData)
+            else build_wing_mesh(
+                design,
+                mission=mission,
+                param_mode=param_mode,
+                winglets=winglets,
+                dihedral_deg=opts.dihedral_deg,
+                minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
+            )
+        )
 
     plotter = pv.Plotter(off_screen=True, window_size=opts.window_size)
     plotter.set_background(opts.background)
@@ -636,6 +668,20 @@ def build_3d_plotter(
             style="wireframe",
             color="#1e40af",
             line_width=1.2,
+            name="wing_mesh",
+        )
+    elif show_scalar_skin:
+        bar_title = "Cp" if opts.scalar_field == "Cp" else "p (Pa)"
+        plotter.add_mesh(
+            mesh,
+            scalars=opts.scalar_field,
+            cmap="coolwarm",
+            style="surface",
+            smooth_shading=True,
+            specular=0.20,
+            show_edges=False,
+            show_scalar_bar=True,
+            scalar_bar_args={"title": bar_title},
             name="wing_mesh",
         )
     else:
@@ -651,6 +697,60 @@ def build_3d_plotter(
 
     span = max(0.2, float(mesh.bounds[3] - mesh.bounds[2]))
     marker_radius = max(0.008, 0.015 * span)
+
+    if (
+        opts.show_streamlines
+        and cfd_data is not None
+        and cfd_data.streamlines_mesh is not None
+        and cfd_data.streamlines_mesh.n_cells > 0
+    ):
+        sl_mesh = cfd_data.streamlines_mesh
+        if not show_scalar_skin and "U_mag" in sl_mesh.point_data:
+            plotter.add_mesh(
+                sl_mesh,
+                scalars="U_mag",
+                cmap="viridis",
+                line_width=2.8,
+                show_scalar_bar=True,
+                scalar_bar_args={"title": "|U| (m/s)"},
+                name="cfd_streamlines",
+            )
+        else:
+            plotter.add_mesh(
+                sl_mesh,
+                color="#0284c7",
+                line_width=2.8,
+                show_scalar_bar=False,
+                name="cfd_streamlines",
+            )
+
+    if (
+        opts.show_friction_vectors
+        and cfd_data is not None
+        and "wall_friction" in cfd_data.surface_mesh.point_data
+        and cfd_data.surface_mesh.n_points > 0
+    ):
+        surf_vec = cfd_data.surface_mesh
+        step = max(1, surf_vec.n_points // 80)
+        sample_pts = surf_vec.points[::step]
+        sample_vecs = np.asarray(surf_vec.point_data["wall_friction"], dtype=float)[::step]
+        vec_cloud = pv.PolyData(sample_pts)
+        vec_cloud["wall_friction"] = sample_vecs
+        max_tau = float(np.max(np.linalg.norm(sample_vecs, axis=1))) if len(sample_vecs) else 0.0
+        if max_tau > 0.0:
+            glyph_scale = (0.04 * span) / max_tau
+            arrows = vec_cloud.glyph(
+                orient="wall_friction",
+                scale="wall_friction",
+                factor=glyph_scale,
+            )
+            if arrows.n_cells > 0:
+                plotter.add_mesh(
+                    arrows,
+                    color="#ea580c",
+                    show_scalar_bar=False,
+                    name="friction_glyphs",
+                )
 
     if opts.show_axes:
         plotter.add_axes(xlabel="X", ylabel="Y", zlabel="Z")
@@ -694,3 +794,557 @@ def build_3d_plotter(
     plotter.view_isometric()
     plotter.reset_camera()
     return plotter
+
+
+# --------------------------------------------------------------------------- #
+# Post-traitement CFD VTK / VTU & génération de données synthétiques
+# --------------------------------------------------------------------------- #
+_SCALAR_P_ALIASES = ("p", "Pressure", "pressure", "Static_Pressure", "p_static")
+_SCALAR_CP_ALIASES = ("Cp", "Pressure_Coefficient", "cp", "C_p")
+_VECTOR_U_ALIASES = ("U", "Velocity", "velocity")
+_VECTOR_FRICTION_ALIASES = (
+    "wall_friction",
+    "wallShearStress",
+    "WallShearStress",
+    "Skin_Friction_Coefficient",
+    "tau_w",
+)
+
+
+def _pick_field_array(data_attrs: Any, aliases: tuple[str, ...]) -> np.ndarray | None:
+    """Return the first matching field array for a list of canonical aliases."""
+    for name in aliases:
+        if name in data_attrs:
+            return np.asarray(data_attrs[name], dtype=float)
+    return None
+
+
+def _normalize_cfd_fields(
+    dataset: pv.DataSet,
+    *,
+    p_inf_pa: float,
+    rho_inf_kg_m3: float,
+    u_inf_ms: float,
+) -> pv.DataSet:
+    """Normalize scalar (p, Cp) and vector (U, wall_friction) arrays on point_data."""
+    ds = dataset.copy(deep=True)
+    if ds.n_cells > 0 and ds.cell_data.keys():
+        ds = ds.cell_data_to_point_data(pass_cell_data=True)
+
+    q_inf = 0.5 * float(rho_inf_kg_m3) * float(u_inf_ms) ** 2
+
+    p_arr = _pick_field_array(ds.point_data, _SCALAR_P_ALIASES)
+    cp_arr = _pick_field_array(ds.point_data, _SCALAR_CP_ALIASES)
+    if cp_arr is None and p_arr is not None and q_inf > 0.0:
+        cp_arr = (p_arr - float(p_inf_pa)) / q_inf
+    if p_arr is None and cp_arr is not None and q_inf > 0.0:
+        p_arr = float(p_inf_pa) + cp_arr * q_inf
+
+    if p_arr is not None:
+        ds.point_data["p"] = np.asarray(p_arr, dtype=float)
+    if cp_arr is not None:
+        ds.point_data["Cp"] = np.asarray(cp_arr, dtype=float)
+
+    u_arr = _pick_field_array(ds.point_data, _VECTOR_U_ALIASES)
+    if u_arr is None and "Momentum" in ds.point_data and "Density" in ds.point_data:
+        rho_arr = np.clip(np.asarray(ds.point_data["Density"], dtype=float), 1e-6, None)
+        u_arr = np.asarray(ds.point_data["Momentum"], dtype=float) / rho_arr[:, None]
+    if u_arr is not None and u_arr.ndim == 2 and u_arr.shape[1] == 3:
+        ds.point_data["U"] = np.asarray(u_arr, dtype=float)
+        ds.point_data["U_mag"] = np.linalg.norm(u_arr, axis=1)
+
+    tau_arr = _pick_field_array(ds.point_data, _VECTOR_FRICTION_ALIASES)
+    if tau_arr is not None and tau_arr.ndim == 2 and tau_arr.shape[1] == 3:
+        ds.point_data["wall_friction"] = np.asarray(tau_arr, dtype=float)
+        ds.point_data["tau_w_mag"] = np.linalg.norm(tau_arr, axis=1)
+
+    return ds
+
+
+def integrate_surface_forces(
+    surface_mesh: pv.PolyData,
+    *,
+    rho_inf_kg_m3: float = 1.213,
+    u_inf_ms: float = 16.0,
+    alpha_deg: float = 3.0,
+    s_ref_m2: float | None = None,
+    c_ref_m: float | None = None,
+    x_cg_m: float = 0.18,
+) -> dict[str, float]:
+    """Integrate pressure and wall-friction forces over a wing skin PolyData."""
+    if not isinstance(surface_mesh, pv.PolyData) or surface_mesh.n_cells == 0:
+        raise ValueError("Un maillage surfacique PolyData non vide est requis pour l'intégration.")
+
+    surf = surface_mesh.extract_surface(algorithm="dataset_surface")
+    if "Normals" not in surf.cell_data:
+        surf = surf.compute_normals(
+            cell_normals=True,
+            point_normals=False,
+            consistent_normals=True,
+            auto_orient_normals=True,
+            split_vertices=False,
+        )
+    if "Cp" not in surf.cell_data and "Cp" in surf.point_data:
+        surf = surf.point_data_to_cell_data(pass_point_data=True)
+
+    areas = np.asarray(
+        surf.compute_cell_sizes(length=False, area=True, volume=False)["Area"],
+        dtype=float,
+    )
+    normals = np.asarray(surf.cell_data["Normals"], dtype=float)
+    centers = np.asarray(surf.cell_centers().points, dtype=float)
+    q_inf = 0.5 * float(rho_inf_kg_m3) * float(u_inf_ms) ** 2
+
+    if "Cp" in surf.cell_data:
+        cp_cell = np.asarray(surf.cell_data["Cp"], dtype=float)
+    else:
+        cp_cell = np.zeros(surf.n_cells, dtype=float)
+
+    f_press = -q_inf * cp_cell[:, None] * areas[:, None] * normals
+    if "wall_friction" in surf.cell_data:
+        tau_cell = np.asarray(surf.cell_data["wall_friction"], dtype=float)
+        f_visc = tau_cell * areas[:, None]
+    else:
+        f_visc = np.zeros_like(f_press)
+
+    f_cells = f_press + f_visc
+    f_tot = np.sum(f_cells, axis=0)
+
+    alpha_rad = float(np.radians(alpha_deg))
+    lift_n = float(-f_tot[0] * np.sin(alpha_rad) + f_tot[2] * np.cos(alpha_rad))
+    drag_n = float(f_tot[0] * np.cos(alpha_rad) + f_tot[2] * np.sin(alpha_rad))
+    my_nm = float(
+        np.sum((float(x_cg_m) - centers[:, 0]) * f_cells[:, 2] - centers[:, 2] * f_cells[:, 0])
+    )
+
+    xmin, xmax, _, _, _, _ = surf.bounds
+    s_ref = float(s_ref_m2) if (s_ref_m2 is not None and s_ref_m2 > 0.0) else max(1e-4, 0.5 * float(np.sum(areas)))
+    c_ref = float(c_ref_m) if (c_ref_m is not None and c_ref_m > 0.0) else max(0.05, 0.7 * float(xmax - xmin))
+
+    denom = max(1e-9, q_inf * s_ref)
+    cl_val = float(lift_n / denom)
+    cd_val = float(drag_n / denom)
+    cm_val = float(my_nm / (denom * c_ref))
+    finesse = float(cl_val / cd_val) if cd_val > 1e-9 else 0.0
+
+    return {
+        "CL": cl_val,
+        "CD": cd_val,
+        "Cm": cm_val,
+        "finesse": finesse,
+        "alpha_deg": float(alpha_deg),
+        "v_inf_ms": float(u_inf_ms),
+        "rho_inf_kg_m3": float(rho_inf_kg_m3),
+    }
+
+
+def _read_scalar_field_data(dataset: pv.DataSet, key: str) -> float | None:
+    """Read a scalar float stored in VTK field_data if present and finite."""
+    if key not in dataset.field_data:
+        return None
+    arr = np.asarray(dataset.field_data[key], dtype=float).ravel()
+    if arr.size == 0 or not np.isfinite(arr[0]):
+        return None
+    return float(arr[0])
+
+
+def ingest_cfd_vtk(
+    filepath: str | Path,
+    *,
+    p_inf_pa: float | None = None,
+    rho_inf_kg_m3: float | None = None,
+    u_inf_ms: float | None = None,
+    alpha_deg: float | None = None,
+    s_ref_m2: float | None = None,
+    c_ref_m: float | None = None,
+    x_cg_m: float | None = None,
+    wing_mesh: pv.PolyData | None = None,
+    n_streamlines: int = 24,
+) -> CFDFieldDataset:
+    """Read a VTK/VTU CFD result file and normalize surface scalars, vectors, and streamlines."""
+    path = Path(filepath)
+    if not path.exists():
+        raise FileNotFoundError(f"Fichier CFD introuvable : {path}")
+
+    raw = pv.read(str(path))
+    if isinstance(raw, pv.MultiBlock):
+        blocks = [blk for blk in raw if blk is not None and blk.n_cells > 0]
+        if not blocks:
+            raise ValueError(f"Le fichier MultiBlock {path} ne contient aucun bloc non vide.")
+        dataset = pv.merge(blocks, merge_points=False)
+    else:
+        dataset = raw
+
+    if dataset.n_points == 0 or dataset.n_cells == 0:
+        raise ValueError(f"Le fichier CFD {path} est vide.")
+
+    fd_p = _read_scalar_field_data(dataset, "p_inf_pa")
+    fd_rho = _read_scalar_field_data(dataset, "rho_inf_kg_m3")
+    fd_u = _read_scalar_field_data(dataset, "v_inf_ms")
+    fd_alpha = _read_scalar_field_data(dataset, "alpha_deg")
+    fd_sref = _read_scalar_field_data(dataset, "s_ref_m2")
+    fd_cref = _read_scalar_field_data(dataset, "c_ref_m")
+    fd_xcg = _read_scalar_field_data(dataset, "x_cg_m")
+
+    p_inf = float(p_inf_pa if p_inf_pa is not None else (fd_p if fd_p is not None else 100129.0))
+    rho_inf = float(rho_inf_kg_m3 if rho_inf_kg_m3 is not None else (fd_rho if fd_rho is not None else 1.213))
+    u_inf = float(u_inf_ms if u_inf_ms is not None else (fd_u if fd_u is not None else 16.0))
+    alpha = float(alpha_deg if alpha_deg is not None else (fd_alpha if fd_alpha is not None else 3.0))
+    s_ref = s_ref_m2 if s_ref_m2 is not None else fd_sref
+    c_ref = c_ref_m if c_ref_m is not None else fd_cref
+    xcg = float(x_cg_m if x_cg_m is not None else (fd_xcg if fd_xcg is not None else 0.18))
+
+    volume_mesh: pv.DataSet | None = None
+    streamlines_mesh: pv.PolyData | None = None
+
+    if "region_id" in dataset.cell_data:
+        region_ids = np.asarray(dataset.cell_data["region_id"], dtype=int)
+        skin_idx = np.where(region_ids == 1)[0]
+        if skin_idx.size == 0:
+            raise ValueError(f"Le fichier {path} contient region_id sans surface de peau (region_id == 1).")
+        surface_raw = dataset.extract_cells(skin_idx).extract_surface(algorithm="dataset_surface")
+        surface_mesh = _normalize_cfd_fields(surface_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+
+        stream_idx = np.where(region_ids == 2)[0]
+        if stream_idx.size > 0:
+            stream_raw = dataset.extract_cells(stream_idx).extract_surface(algorithm="dataset_surface")
+            streamlines_mesh = _normalize_cfd_fields(stream_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+    else:
+        has_3d_cells = False
+        if not isinstance(dataset, pv.PolyData):
+            cell_types = getattr(dataset, "celltypes", np.empty(0))
+            if len(cell_types) > 0:
+                has_3d_cells = bool(np.any(np.asarray(cell_types) >= 10))
+        if has_3d_cells:
+            norm_vol = _normalize_cfd_fields(dataset, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+            volume_mesh = norm_vol
+            if wing_mesh is not None:
+                sampled = wing_mesh.sample(norm_vol)
+                surface_mesh = _normalize_cfd_fields(sampled, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+            else:
+                surface_mesh = norm_vol.extract_surface(algorithm="dataset_surface")
+
+            if "U" in norm_vol.point_data:
+                xmin, xmax, ymin, ymax, zmin, zmax = norm_vol.bounds
+                span_b = max(0.2, float(ymax - ymin))
+                x_seed = xmin + 0.1 * max(0.05, float(xmax - xmin))
+                z_mid = 0.5 * (zmin + zmax)
+                seed_line = pv.Line(
+                    (x_seed, ymin + 0.1 * span_b, z_mid),
+                    (x_seed, ymax - 0.1 * span_b, z_mid),
+                    resolution=max(4, int(n_streamlines) - 1),
+                )
+                sl = norm_vol.streamlines_from_source(
+                    seed_line,
+                    vectors="U",
+                    integration_direction="both",
+                    max_length=2.5 * max(span_b, float(xmax - xmin)),
+                )
+                if sl.n_cells > 0:
+                    streamlines_mesh = _normalize_cfd_fields(sl, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+        else:
+            surf_raw = dataset if isinstance(dataset, pv.PolyData) else dataset.extract_surface(algorithm="dataset_surface")
+            surface_mesh = _normalize_cfd_fields(surf_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+
+    fd_cl = _read_scalar_field_data(dataset, "CL")
+    fd_cd = _read_scalar_field_data(dataset, "CD")
+    fd_cm = _read_scalar_field_data(dataset, "Cm")
+    if fd_cl is not None and fd_cd is not None and fd_cm is not None:
+        fd_fin = _read_scalar_field_data(dataset, "finesse")
+        global_metrics = {
+            "CL": fd_cl,
+            "CD": fd_cd,
+            "Cm": fd_cm,
+            "finesse": fd_fin if fd_fin is not None else (fd_cl / fd_cd if fd_cd > 1e-9 else 0.0),
+            "alpha_deg": alpha,
+            "v_inf_ms": u_inf,
+            "p_inf_pa": p_inf,
+            "rho_inf_kg_m3": rho_inf,
+        }
+    else:
+        global_metrics = integrate_surface_forces(
+            surface_mesh,
+            rho_inf_kg_m3=rho_inf,
+            u_inf_ms=u_inf,
+            alpha_deg=alpha,
+            s_ref_m2=s_ref,
+            c_ref_m=c_ref,
+            x_cg_m=xcg,
+        )
+        global_metrics["p_inf_pa"] = p_inf
+
+    scalars = [k for k in ("Cp", "p", "U_mag", "tau_w_mag") if k in surface_mesh.point_data]
+    vectors = [k for k in ("U", "wall_friction") if k in surface_mesh.point_data]
+    return CFDFieldDataset(
+        surface_mesh=surface_mesh,
+        streamlines_mesh=streamlines_mesh,
+        volume_mesh=volume_mesh,
+        available_scalars=scalars,
+        available_vectors=vectors,
+        global_metrics=global_metrics,
+    )
+
+
+def generate_synthetic_cfd_vtu(
+    design: Any,
+    output_path: str | Path | None = None,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float = 0.0,
+    alpha_deg: float = 3.0,
+    v_inf_ms: float = 16.0,
+    altitude_m: float = 100.0,
+    x_cg_m: float | None = None,
+    n_streamlines: int = 26,
+    override_summary: Mapping[str, Any] | None = None,
+) -> pv.UnstructuredGrid:
+    """Generate a lightweight synthetic RANS k-omega SST VTU dataset with skin Cp, friction, and 3D streamlines."""
+    from .aero import isa, profile_cd0
+
+    wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
+        design,
+        mission=mission,
+        param_mode=param_mode,
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+    )
+    pf = planform(wing_design)
+    eff_mission = mission or Mission(
+        thickness_ratio=thickness_ratio,
+        altitude_m=float(altitude_m),
+        v_cruise=float(v_inf_ms),
+    )
+    xcg = float(x_cg_m) if (x_cg_m is not None and np.isfinite(x_cg_m)) else 0.30 * float(pf.c[0])
+
+    # Compute physically calibrated aerodynamic reference metrics via VLM + viscous drag
+    t_inf = 288.15 - 0.0065 * float(altitude_m)
+    p_inf = float(101325.0 * (t_inf / 288.15) ** 5.25588)
+    rho_inf, mu_inf = isa(float(altitude_m))
+    q_inf = 0.5 * rho_inf * float(v_inf_ms) ** 2
+
+    if override_summary is not None and all(k in override_summary for k in ("CL", "CD", "Cm")):
+        cl_target = float(override_summary["CL"])
+        cd_target = float(override_summary["CD"])
+        cm_target = float(override_summary["Cm"])
+    else:
+        airplane = build_airplane_3d(
+            wing_design,
+            mission=eff_mission,
+            winglets=resolved_winglets,
+            dihedral_deg=resolved_dihedral,
+        )
+        airplane.xyz_ref = [xcg, 0.0, 0.0]
+        op = asb.OperatingPoint(
+            atmosphere=asb.Atmosphere(altitude=float(altitude_m)),
+            velocity=float(v_inf_ms),
+            alpha=float(alpha_deg),
+            beta=0.0,
+        )
+        vlm_res = asb.VortexLatticeMethod(
+            airplane=airplane,
+            op_point=op,
+            spanwise_resolution=6,
+            chordwise_resolution=4,
+        ).run()
+        cl_vlm = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
+        cdi_vlm = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
+        cm_vlm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
+        cd0 = float(profile_cd0(pf, eff_mission, float(v_inf_ms))[0])
+        cl_target = 0.94 * cl_vlm
+        cd_target = 1.08 * cd0 + max(0.0, 1.05 * cdi_vlm + 0.0025 * (cl_target**2))
+        cm_target = 0.96 * cm_vlm
+
+    finesse_target = float(cl_target / cd_target) if cd_target > 1e-9 else 0.0
+
+    # Build clean wing surface mesh (including winglets if enabled)
+    surf = build_wing_mesh(
+        wing_design,
+        mission=eff_mission,
+        winglets=resolved_winglets,
+        dihedral_deg=resolved_dihedral,
+        minimum_airfoil_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+    )
+    pts = np.asarray(surf.points, dtype=float)
+    pt_norms = np.asarray(surf.point_data["Normals"], dtype=float)
+    half_span = 0.5 * float(pf.span)
+    y_abs = np.abs(pts[:, 1])
+    y_clamped = np.clip(y_abs, 0.0, half_span)
+    c_loc = np.interp(y_clamped, pf.y, pf.c)
+    x_le_loc = np.interp(y_clamped, pf.y, pf.x_le)
+    xi = np.clip((pts[:, 0] - x_le_loc) / np.maximum(c_loc, 1e-4), 0.0, 1.0)
+
+    ell = np.sqrt(np.clip(1.0 - (y_clamped / max(half_span, 1e-4)) ** 2, 0.05, 1.0))
+    load_scale = max(0.25, abs(cl_target) / 0.35)
+    nz = pt_norms[:, 2]
+    upper_weight = 0.5 * (1.0 + np.tanh(3.5 * nz))
+
+    cp_stag = 0.95 * np.exp(-xi / 0.025)
+    cp_upper = -1.25 * load_scale * ell * (xi**0.25) * np.exp(-2.8 * xi) + 0.22 * (xi**3)
+    cp_lower = 0.32 * load_scale * ell * np.exp(-1.8 * xi) + 0.08 * (1.0 - xi)
+    cp_skin = cp_stag + (1.0 - np.exp(-xi / 0.03)) * (
+        upper_weight * cp_upper + (1.0 - upper_weight) * cp_lower
+    )
+
+    if resolved_winglets is not None and resolved_winglets.enabled:
+        wl_mask = (y_abs > half_span - 1e-4) & (pts[:, 2] > 0.005)
+        wl_side = np.sign(pts[:, 1]) * pt_norms[:, 1]
+        cp_skin[wl_mask] = cp_stag[wl_mask] - 0.38 * load_scale * wl_side[wl_mask] * np.exp(-2.2 * xi[wl_mask])
+
+    p_skin = p_inf + cp_skin * q_inf
+
+    alpha_rad = float(np.radians(alpha_deg))
+    u_dir_inf = np.array([np.cos(alpha_rad), 0.0, np.sin(alpha_rad)], dtype=float)
+    dot_un = np.sum(pt_norms * u_dir_inf[None, :], axis=1, keepdims=True)
+    u_tan = u_dir_inf[None, :] - dot_un * pt_norms
+    u_tan_norm = np.linalg.norm(u_tan, axis=1, keepdims=True)
+    u_tan = np.divide(u_tan, u_tan_norm, out=np.broadcast_to(u_dir_inf, u_tan.shape).copy(), where=u_tan_norm > 1e-8)
+
+    u_mag_skin = float(v_inf_ms) * np.sqrt(np.clip(1.0 - cp_skin, 0.04, 2.5))
+    u_skin = u_tan * u_mag_skin[:, None]
+    re_loc = np.clip(rho_inf * float(v_inf_ms) * c_loc / mu_inf, 1e4, None)
+    cf_loc = 0.058 * (re_loc**-0.2)
+    tau_skin = (0.5 * rho_inf * cf_loc * (u_mag_skin**2))[:, None] * u_tan
+
+    surf.point_data["Cp"] = cp_skin
+    surf.point_data["p"] = p_skin
+    surf.point_data["U"] = u_skin
+    surf.point_data["U_mag"] = u_mag_skin
+    surf.point_data["wall_friction"] = tau_skin
+    surf.point_data["tau_w_mag"] = np.linalg.norm(tau_skin, axis=1)
+    surf.cell_data["region_id"] = np.ones(surf.n_cells, dtype=np.int32)
+
+    # Lightweight 3D velocity grid for realistic streamlines around main wing & winglets
+    xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf.bounds)
+    dx_dom = max(0.4, xmax - xmin)
+    pad_x_up = 0.55 * float(pf.c[0])
+    pad_x_dn = 1.35 * float(pf.c[0])
+    pad_y = 0.18 * float(pf.span)
+    pad_z = max(0.18, 0.25 * float(pf.span))
+
+    nx, ny, nz_grid = 28, 36, 20
+    gx0, gx1 = xmin - pad_x_up, xmax + pad_x_dn
+    gy0, gy1 = ymin - pad_y, ymax + pad_y
+    gz0, gz1 = zmin - pad_z, zmax + pad_z
+    grid = pv.ImageData(
+        dimensions=(nx, ny, nz_grid),
+        spacing=((gx1 - gx0) / (nx - 1), (gy1 - gy0) / (ny - 1), (gz1 - gz0) / (nz_grid - 1)),
+        origin=(gx0, gy0, gz0),
+    )
+    gpts = np.asarray(grid.points, dtype=float)
+    gy_c = np.clip(np.abs(gpts[:, 1]), 0.0, half_span)
+    gx_v = np.interp(gy_c, pf.y, pf.x_le) + 0.25 * np.interp(gy_c, pf.y, pf.c)
+    gz_v = gy_c * float(np.tan(np.radians(resolved_dihedral)))
+
+    dx_v = gpts[:, 0] - gx_v
+    dz_v = gpts[:, 2] - gz_v
+    r2_bound = dx_v**2 + dz_v**2 + (0.08 * float(pf.mac)) ** 2
+    gamma_bound = 0.5 * float(v_inf_ms) * float(pf.mac) * max(0.15, abs(cl_target))
+    span_decay = np.exp(-np.maximum(0.0, np.abs(gpts[:, 1]) - half_span) ** 2 / (0.08 * float(pf.span)) ** 2)
+    u_bound_x = (gamma_bound / (2.0 * np.pi)) * (dz_v / r2_bound) * span_decay
+    u_bound_z = -(gamma_bound / (2.0 * np.pi)) * (dx_v / r2_bound) * span_decay
+
+    # Tip / winglet trailing vortices (Lamb-Oseen) producing 3D tip roll-up
+    tip_x_q = float(pf.x_le[-1]) + 0.25 * float(pf.c[-1])
+    tip_z = half_span * float(np.tan(np.radians(resolved_dihedral)))
+    if resolved_winglets is not None and resolved_winglets.enabled:
+        tip_y = half_span + float(resolved_winglets.height_m) / float(np.tan(np.radians(resolved_winglets.cant_angle_deg)))
+        tip_z += float(resolved_winglets.height_m)
+    else:
+        tip_y = half_span
+    rc2 = (0.055 * float(pf.span)) ** 2
+    gamma_tip = 0.65 * gamma_bound
+    stream_factor = 0.5 * (1.0 + np.tanh((gpts[:, 0] - tip_x_q) / (0.15 * float(pf.mac))))
+
+    dy_r, dz_r = gpts[:, 1] - tip_y, gpts[:, 2] - tip_z
+    r2_r = dy_r**2 + dz_r**2 + rc2
+    dy_l, dz_l = gpts[:, 1] + tip_y, gpts[:, 2] - tip_z
+    r2_l = dy_l**2 + dz_l**2 + rc2
+
+    u_tip_y = stream_factor * (gamma_tip / (2.0 * np.pi)) * (-dz_r / r2_r + dz_l / r2_l)
+    u_tip_z = stream_factor * (gamma_tip / (2.0 * np.pi)) * (dy_r / r2_r - dy_l / r2_l)
+
+    u_grid = np.column_stack(
+        [
+            float(v_inf_ms) * np.cos(alpha_rad) + u_bound_x,
+            u_tip_y,
+            float(v_inf_ms) * np.sin(alpha_rad) + u_bound_z + u_tip_z,
+        ]
+    )
+    grid.point_data["U"] = u_grid
+
+    n_main = max(8, int(round(0.6 * n_streamlines)))
+    n_tip = max(3, int(round(0.2 * n_streamlines)))
+    x_seed_main = xmin - 0.35 * float(pf.c[0])
+    rake_main = pv.Line(
+        (x_seed_main, -0.82 * half_span, 0.015 * float(pf.mac)),
+        (x_seed_main, 0.82 * half_span, 0.015 * float(pf.mac)),
+        resolution=n_main - 1,
+    )
+    rake_right = pv.Line(
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), 0.88 * tip_y, tip_z - 0.06),
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), 1.06 * tip_y, tip_z + 0.04),
+        resolution=n_tip - 1,
+    )
+    rake_left = pv.Line(
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), -1.06 * tip_y, tip_z + 0.04),
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), -0.88 * tip_y, tip_z - 0.06),
+        resolution=n_tip - 1,
+    )
+    seeds = pv.merge([rake_main, rake_right, rake_left], merge_points=False)
+    streamlines = grid.streamlines_from_source(
+        seeds,
+        vectors="U",
+        integration_direction="forward",
+        max_length=1.8 * dx_dom + 1.2 * float(pf.c[0]),
+    )
+    sl_pts = np.asarray(streamlines.points, dtype=float)
+    sl_u = np.asarray(streamlines.point_data["U"], dtype=float)
+    sl_umag = np.linalg.norm(sl_u, axis=1)
+    sl_cp = 1.0 - (sl_umag / float(v_inf_ms)) ** 2
+    streamlines.point_data["Cp"] = sl_cp
+    streamlines.point_data["p"] = p_inf + sl_cp * q_inf
+    streamlines.point_data["U_mag"] = sl_umag
+    streamlines.point_data["wall_friction"] = np.zeros_like(sl_u)
+    streamlines.point_data["tau_w_mag"] = np.zeros(len(sl_pts), dtype=float)
+    if "Normals" not in streamlines.point_data:
+        streamlines.point_data["Normals"] = np.tile([0.0, 0.0, 1.0], (len(sl_pts), 1))
+    streamlines.cell_data["region_id"] = np.full(streamlines.n_cells, 2, dtype=np.int32)
+
+    # Keep only aligned point/cell arrays for clean VTU merge
+    keep_point_keys = ("Cp", "p", "U", "U_mag", "wall_friction", "tau_w_mag")
+    surf_clean = surf.copy(deep=True)
+    for k in list(surf_clean.point_data.keys()):
+        if k not in keep_point_keys:
+            del surf_clean.point_data[k]
+    for k in list(surf_clean.cell_data.keys()):
+        if k != "region_id":
+            del surf_clean.cell_data[k]
+
+    sl_clean = streamlines.copy(deep=True)
+    for k in list(sl_clean.point_data.keys()):
+        if k not in keep_point_keys:
+            del sl_clean.point_data[k]
+    for k in list(sl_clean.cell_data.keys()):
+        if k != "region_id":
+            del sl_clean.cell_data[k]
+
+    combined = pv.merge([surf_clean.cast_to_unstructured_grid(), sl_clean.cast_to_unstructured_grid()], merge_points=False)
+    combined.field_data["CL"] = np.array([cl_target], dtype=float)
+    combined.field_data["CD"] = np.array([cd_target], dtype=float)
+    combined.field_data["Cm"] = np.array([cm_target], dtype=float)
+    combined.field_data["finesse"] = np.array([finesse_target], dtype=float)
+    combined.field_data["alpha_deg"] = np.array([float(alpha_deg)], dtype=float)
+    combined.field_data["v_inf_ms"] = np.array([float(v_inf_ms)], dtype=float)
+    combined.field_data["p_inf_pa"] = np.array([p_inf], dtype=float)
+    combined.field_data["rho_inf_kg_m3"] = np.array([rho_inf], dtype=float)
+    combined.field_data["s_ref_m2"] = np.array([float(pf.S)], dtype=float)
+    combined.field_data["c_ref_m"] = np.array([float(pf.mac)], dtype=float)
+    combined.field_data["x_cg_m"] = np.array([xcg], dtype=float)
+
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        combined.save(str(out), binary=True)
+    return combined

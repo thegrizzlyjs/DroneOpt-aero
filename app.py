@@ -21,16 +21,22 @@ from droneopt.plots import (
 from droneopt.selection import PRESETS
 from droneopt.service import (
     DEFAULT_HARDWARE_CONFIG_NAME,
+    DEFAULT_SAMPLE_VTU_REL,
     apply_bounds_rows,
     apply_mass_inventory_rows,
     bounds_table_rows,
     build_viewer_3d_options,
+    detect_available_cfd_solvers,
     ensure_battery_bay,
     evaluate_start_design,
     export_hardware_config_json,
+    get_cfd_simulation_results,
+    get_cfd_simulation_status,
     import_hardware_config_bytes,
     import_job_config_bytes,
+    launch_cfd_simulation,
     launch_optimization_run,
+    list_cfd_case_dirs,
     list_completed_runs,
     list_run_dirs,
     load_hardware_config_file,
@@ -43,12 +49,14 @@ from droneopt.service import (
     request_stop_run,
     save_hardware_config_file,
     select_compromise,
+    stop_cfd_simulation,
     validate_battery_envelope,
 )
 
 ROOT = Path(__file__).parent
 RUNS = ROOT / "runs"
 RUNS.mkdir(exist_ok=True)
+CFD_CASES = ROOT / "cfd_cases"
 
 st.set_page_config(
     page_title="DroneOpt — Optimisation aérodynamique",
@@ -166,6 +174,31 @@ with st.sidebar:
         value=0.2,
         step=0.1,
         key="viewer3d.te_pct",
+    )
+    st.divider()
+    st.caption("Post-traitement CFD (VTK / VTU)")
+    viewer_show_cp = st.toggle(
+        "Cartographie Cp sur la peau",
+        value=False,
+        key="viewer3d.show_cp",
+    )
+    viewer_scalar_field = st.selectbox(
+        "Champ scalaire affiché",
+        ["Cp", "p"],
+        index=0,
+        format_func=lambda f: "Coefficient de pression (Cp)" if f == "Cp" else "Pression statique (p, Pa)",
+        key="viewer3d.scalar_field",
+        disabled=not viewer_show_cp,
+    )
+    viewer_show_streamlines = st.toggle(
+        "Lignes de courant 3D (Streamlines)",
+        value=False,
+        key="viewer3d.show_streamlines",
+    )
+    viewer_show_friction = st.toggle(
+        "Vecteurs de frottement pariétal",
+        value=False,
+        key="viewer3d.show_friction",
     )
 
 st.title("Optimisation d'aile volante", icon=":material/airplanemode_active:")
@@ -842,12 +875,45 @@ with tab_3d:
         else:
             viewer_source = "start"
 
+        sample_vtu_path = ROOT / DEFAULT_SAMPLE_VTU_REL
+        cfd_case_vtus = [
+            d for d in list_cfd_case_dirs(CFD_CASES) if (d / "results" / "flow_solution.vtu").exists()
+        ]
+        vtu_options: dict[str, Path] = {}
+        if sample_vtu_path.exists():
+            vtu_options["Échantillon intégré (sample_cfd_result.vtu)"] = sample_vtu_path
+        for cdir in cfd_case_vtus:
+            vtu_options[f"Calcul CFD : {cdir.name}"] = cdir / "results" / "flow_solution.vtu"
+
+        c_vtu1, c_vtu2 = st.columns([1.2, 1])
+        with c_vtu1:
+            selected_vtu_label = st.selectbox(
+                "Source de champs CFD (.vtu / .vtk)",
+                list(vtu_options.keys()) if vtu_options else ["Aucun fichier VTU"],
+                key="cfd.vtu_selector",
+            )
+        with c_vtu2:
+            uploaded_vtu = st.file_uploader(
+                "Importer un résultat CFD (.vtu / .vtk)",
+                type=["vtu", "vtk"],
+                key="cfd.upload_vtu",
+            )
+        active_vtu_source = (
+            uploaded_vtu.getvalue()
+            if uploaded_vtu is not None
+            else vtu_options.get(selected_vtu_label)
+        )
+
         viewer_opts = build_viewer_3d_options(
             wireframe=viewer_wireframe,
             show_axes=viewer_axes,
             show_cg=viewer_cg,
             show_np=viewer_np,
             minimum_te_thickness=viewer_te_pct / 100.0,
+            show_cp=viewer_show_cp,
+            scalar_field=viewer_scalar_field,
+            show_streamlines=viewer_show_streamlines,
+            show_friction_vectors=viewer_show_friction,
         )
         viewer_ctx = prepare_3d_viewer_context(
             job,
@@ -855,6 +921,8 @@ with tab_3d:
             start_eval=st.session_state.get("start_eval"),
             source=viewer_source,
             options=viewer_opts,
+            vtu_source=active_vtu_source,
+            include_cfd_comparison=True,
         )
 
         st.caption(viewer_ctx["design_label"])
@@ -900,6 +968,82 @@ with tab_3d:
             width="stretch",
             key="viewer3d.download_stl",
         )
+
+        with st.container(border=True):
+            st.subheader(
+                "Soufflerie numérique CFD (RANS k-ω SST) & Validation VLM vs CFD",
+                icon=":material/air:",
+            )
+            comp_df = viewer_ctx.get("comparison_df")
+            if comp_df is not None and not comp_df.empty:
+                cfd_m = viewer_ctx.get("cfd_metrics") or {}
+                st.caption(
+                    f"Comparaison à α = {cfd_m.get('alpha_deg', 3.0):.1f}° · "
+                    f"V∞ = {cfd_m.get('v_inf_ms', 16.0):.1f} m/s"
+                )
+                st.dataframe(comp_df, hide_index=True, width="stretch")
+            else:
+                st.info("Chargez ou lancez un calcul CFD (.vtu) pour afficher le tableau comparatif VLM vs CFD.")
+
+            with st.expander("Lancer un calcul CFD asynchrone", expanded=False):
+                solvers_info = detect_available_cfd_solvers()
+                if solvers_info["has_native_solver"]:
+                    st.success(f"Solveur local détecté : {solvers_info['preferred_solver'].upper()}")
+                else:
+                    st.info(
+                        "Aucun solveur CFD local (SU2_CFD / simpleFoam) détecté : "
+                        "génération du dossier prêt à l'emploi + mode fallback pré-calculé."
+                    )
+                cf1, cf2, cf3, cf4 = st.columns(4)
+                cfd_id = cf1.text_input("Identifiant du cas", value="design_cfd_01", key="cfd.design_id")
+                cfd_vinf = cf2.number_input("V∞ (m/s)", min_value=1.0, value=float(job.mission.v_cruise), step=0.5, key="cfd.v_inf")
+                cfd_alpha = cf3.number_input("Incidence α (°)", min_value=-20.0, max_value=20.0, value=3.0, step=0.5, key="cfd.alpha")
+                cfd_iters = cf4.number_input("Itérations max", min_value=10, max_value=5000, value=200, step=50, key="cfd.max_iters")
+
+                active_cfd = st.session_state.get("active_cfd_case")
+                cfd_status_now = get_cfd_simulation_status(Path(active_cfd)) if active_cfd else {}
+                cfd_running = cfd_status_now.get("status") == "running"
+
+                cb1, cb2 = st.columns(2)
+                if cb1.button("Lancer le calcul CFD", type="primary", disabled=cfd_running, width="stretch", key="cfd.launch_btn"):
+                    info = launch_cfd_simulation(
+                        job,
+                        chosen_3d if viewer_source == "chosen" else None,
+                        cases_root=CFD_CASES,
+                        design_id=cfd_id,
+                        v_inf_ms=float(cfd_vinf),
+                        alpha_deg=float(cfd_alpha),
+                        max_iterations=int(cfd_iters),
+                    )
+                    st.session_state.active_cfd_case = str(info["case_dir"])
+                    st.rerun()
+                if cb2.button("Arrêter le calcul CFD", disabled=not cfd_running, width="stretch", key="cfd.stop_btn"):
+                    stop_cfd_simulation(Path(active_cfd))
+                    st.toast("Arrêt du calcul CFD demandé.")
+
+                @st.fragment(run_every=2)
+                def cfd_progress_panel():
+                    """Display asynchronous CFD solver progress and trailing solver.log."""
+                    cdir_str = st.session_state.get("active_cfd_case")
+                    if not cdir_str:
+                        return
+                    cdir = Path(cdir_str)
+                    st_cfd = get_cfd_simulation_status(cdir)
+                    st.progress(
+                        min(1.0, max(0.0, float(st_cfd.get("fraction", 0.0)))),
+                        text=f"Cas {st_cfd.get('design_id', cdir.name)} · {st_cfd.get('status', '')} ({st_cfd.get('mode', '')})",
+                    )
+                    if st_cfd.get("log_tail"):
+                        st.code(st_cfd["log_tail"])
+                    if st_cfd.get("status") == "done":
+                        res_cfd = get_cfd_simulation_results(cdir)
+                        if res_cfd:
+                            s = res_cfd["summary"]
+                            st.success(
+                                f"Calcul CFD terminé : CL={s['CL']:.3f}, CD={s['CD']:.4f}, L/D={s['finesse']:.1f}."
+                            )
+
+                cfd_progress_panel()
 
 # --------------------------------------------------------------------------- #
 # Export

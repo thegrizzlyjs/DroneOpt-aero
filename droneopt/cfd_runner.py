@@ -26,6 +26,7 @@ from .geometry_3d import (
     build_airplane_3d,
     build_wing_mesh,
     export_stl,
+    generate_synthetic_cfd_vtu,
 )
 
 SolverMode = Literal["auto", "su2", "openfoam", "fallback"]
@@ -1548,6 +1549,34 @@ def _run_fallback_worker(case_dir: Path, meta: Mapping[str, Any], status_path: P
     pd.DataFrame(history_rows).to_csv(case_dir / "results" / "convergence.csv", index=False)
     if polar_rows:
         pd.DataFrame(polar_rows).to_csv(case_dir / "results" / "polar.csv", index=False)
+    try:
+        design_dict = meta["design"]
+        winglets_dict = meta.get("winglets")
+        generate_synthetic_cfd_vtu(
+            WingDesign(
+                span=float(design_dict["span"]),
+                chords=np.asarray(design_dict["chords"], dtype=float),
+                sweeps=np.asarray(design_dict["sweeps"], dtype=float),
+                twists=np.asarray(design_dict["twists"], dtype=float),
+                camber=float(design_dict["camber"]),
+                reflex=float(design_dict["reflex"]),
+            ),
+            output_path=case_dir / "results" / "flow_solution.vtu",
+            mission=Mission(
+                thickness_ratio=float(design_dict["thickness_ratio"]),
+                altitude_m=float(cfg["altitude_m"]),
+                v_cruise=float(cfg["v_inf_ms"]),
+            ),
+            winglets=WingletConfig(**winglets_dict) if isinstance(winglets_dict, dict) else None,
+            dihedral_deg=float(design_dict.get("dihedral_deg", 0.0)),
+            alpha_deg=float(cfg["alpha_deg"]),
+            v_inf_ms=float(cfg["v_inf_ms"]),
+            altitude_m=float(cfg["altitude_m"]),
+            x_cg_m=float(meta["reference"]["x_cg_m"]),
+            override_summary=summary,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[CFD] Avertissement génération VTU fallback : {exc}", flush=True)
     _atomic_write_json(case_dir / "results" / "cfd_summary.json", summary)
     _atomic_write_json(
         status_path,
