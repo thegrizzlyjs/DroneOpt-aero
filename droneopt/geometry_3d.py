@@ -1,0 +1,2335 @@
+"""3D aircraft reconstruction, PyVista PolyData mesh extraction, and watertight STL export."""
+from __future__ import annotations
+
+import ctypes.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, is_dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import aerosandbox as asb
+import numpy as np
+import pyvista as pv
+
+from .config import (
+    JobConfig,
+    Mission,
+    WingDesign,
+    WingletConfig,
+    decode,
+    infer_param_mode,
+    keys_for,
+    planform,
+)
+from .geometry import airfoil_coordinates
+
+DEFAULT_MIN_TE_THICKNESS: float = 0.002
+DEFAULT_WEB_MAX_CELLS: int = 25_000
+ALLOWED_CFD_SCALARS: tuple[str, ...] = ("Cp", "p", "Mach", "U_mag")
+ALLOWED_CFD_CMAPS: tuple[str, ...] = ("coolwarm", "jet", "turbo", "viridis", "RdBu_r")
+_SCALAR_TITLES: dict[str, str] = {
+    "Cp": "Cp",
+    "p": "p (Pa)",
+    "Mach": "Mach",
+    "U_mag": "|U| (m/s)",
+}
+
+
+@dataclass(frozen=True)
+class Viewer3DOptions:
+    """Configuration options controlling the interactive 3D PyVista scene."""
+
+    wireframe: bool = False
+    show_axes: bool = True
+    show_cg: bool = True
+    show_np: bool = True
+    minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS
+    dihedral_deg: float = 0.0
+    background: str = "#f7f9fc"
+    window_size: tuple[int, int] = (900, 560)
+    show_cp: bool = False
+    scalar_field: str = "Cp"
+    show_streamlines: bool = False
+    show_friction_vectors: bool = False
+    cmap: str = "coolwarm"
+    show_grid: bool = True
+
+    def __post_init__(self) -> None:
+        min_te = _validate_finite_non_negative(self.minimum_te_thickness, "minimum_te_thickness")
+        dihedral = float(self.dihedral_deg)
+        if not np.isfinite(dihedral) or not (-45.0 < dihedral < 45.0):
+            raise ValueError(
+                f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {self.dihedral_deg!r})."
+            )
+        if len(self.window_size) != 2:
+            raise ValueError("window_size doit contenir exactement deux entiers (largeur, hauteur).")
+        width, height = int(self.window_size[0]), int(self.window_size[1])
+        if width <= 0 or height <= 0:
+            raise ValueError("window_size doit contenir des dimensions strictement positives.")
+        if self.scalar_field not in ALLOWED_CFD_SCALARS:
+            raise ValueError(
+                f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {self.scalar_field!r})."
+            )
+        if self.cmap not in ALLOWED_CFD_CMAPS:
+            raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {self.cmap!r}).")
+        object.__setattr__(self, "wireframe", bool(self.wireframe))
+        object.__setattr__(self, "show_axes", bool(self.show_axes))
+        object.__setattr__(self, "show_cg", bool(self.show_cg))
+        object.__setattr__(self, "show_np", bool(self.show_np))
+        object.__setattr__(self, "minimum_te_thickness", min_te)
+        object.__setattr__(self, "dihedral_deg", dihedral)
+        object.__setattr__(self, "window_size", (width, height))
+        object.__setattr__(self, "show_cp", bool(self.show_cp))
+        object.__setattr__(self, "show_streamlines", bool(self.show_streamlines))
+        object.__setattr__(self, "show_friction_vectors", bool(self.show_friction_vectors))
+        object.__setattr__(self, "show_grid", bool(self.show_grid))
+
+
+@dataclass
+class CFDFieldDataset:
+    """Ingested 3D CFD surface, streamline, and optional volume fields."""
+
+    surface_mesh: pv.PolyData
+    streamlines_mesh: pv.PolyData | None
+    volume_mesh: pv.DataSet | None
+    available_scalars: list[str]
+    available_vectors: list[str]
+    global_metrics: dict[str, float]
+    source_path: str | None = None
+    source_kind: Literal["volume", "surface", "hybrid"] = "surface"
+    volume_n_cells: int = 0
+    surface_n_cells: int = 0
+
+
+@dataclass(frozen=True)
+class RenderBackendConfig:
+    """Resolved PyVista/VTK rendering and GPU acceleration strategy."""
+
+    platform: str
+    mode: Literal[
+        "gpu_interactive",
+        "offscreen_gpu",
+        "offscreen_osmesa",
+        "offscreen_egl",
+        "offscreen_xvfb",
+    ]
+    gpu_backend: str
+    gpu_name: str | None
+    hardware_accelerated: bool
+    off_screen: bool
+    headless: bool
+    vtk_silent_output: str
+    opengl_window: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize rendering backend settings to a plain dictionary."""
+        return asdict(self)
+
+
+def _probe_nvidia_gpu_name(which_fn: Callable[[str], str | None] | None = None) -> str | None:
+    """Query nvidia-smi for a GPU name without raising or blocking."""
+    which = shutil.which if which_fn is None else which_fn
+    smi_bin = which("nvidia-smi")
+    if not smi_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [smi_bin, "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        return None
+    return None
+
+
+def detect_gpu_acceleration(
+    *,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    nvidia_smi_output: str | None = None,
+    find_library_fn: Callable[[str], str | None] | None = None,
+) -> tuple[bool, str, str | None]:
+    """Detect available GPU hardware acceleration across Windows, macOS, and Linux."""
+    plat = platform_name or sys.platform
+    env_map = os.environ if env is None else env
+    which = shutil.which if which_fn is None else which_fn
+    find_lib = ctypes.util.find_library if find_library_fn is None else find_library_fn
+
+    if plat.startswith("win"):
+        gpu_name = (
+            nvidia_smi_output.strip().splitlines()[0].strip()
+            if nvidia_smi_output and nvidia_smi_output.strip()
+            else _probe_nvidia_gpu_name(which)
+        )
+        if gpu_name:
+            return True, f"NVIDIA CUDA / OpenGL ({gpu_name})", gpu_name
+        return True, "Direct3D / OpenGL (Windows GPU)", None
+
+    if plat == "darwin":
+        return True, "Metal / Cocoa (macOS GPU)", "Apple Metal"
+
+    has_display = bool(env_map.get("DISPLAY") or env_map.get("WAYLAND_DISPLAY"))
+    gpu_name = (
+        nvidia_smi_output.strip().splitlines()[0].strip()
+        if nvidia_smi_output and nvidia_smi_output.strip()
+        else (_probe_nvidia_gpu_name(which) if nvidia_smi_output is None else None)
+    )
+    if gpu_name:
+        return True, f"NVIDIA EGL / OpenGL ({gpu_name})", gpu_name
+    if has_display:
+        return True, "X11 / Wayland OpenGL (Linux GPU)", None
+    if find_lib("EGL"):
+        return True, "EGL GPU Off-screen (Linux)", None
+    return False, "OSMesa / Xvfb (CPU off-screen)", None
+
+
+def select_render_backend(
+    *,
+    interactive: bool = False,
+    force_off_screen: bool | None = None,
+    platform_name: str | None = None,
+    env: Mapping[str, str] | None = None,
+    find_library_fn: Callable[[str], str | None] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    nvidia_smi_output: str | None = None,
+) -> RenderBackendConfig:
+    """Select GPU interactive or headless off-screen rendering backend for the current OS."""
+    plat = platform_name or sys.platform
+    env_map = os.environ if env is None else env
+    which = shutil.which if which_fn is None else which_fn
+    find_lib = ctypes.util.find_library if find_library_fn is None else find_library_fn
+    is_linux = plat.startswith("linux")
+    has_display = bool(env_map.get("DISPLAY") or env_map.get("WAYLAND_DISPLAY"))
+    headless = bool(is_linux and not has_display)
+
+    hw_accel, gpu_backend, gpu_name = detect_gpu_acceleration(
+        platform_name=plat,
+        env=env_map,
+        which_fn=which,
+        nvidia_smi_output=nvidia_smi_output,
+        find_library_fn=find_lib,
+    )
+    silent_val = env_map.get("VTK_SILENT_OUTPUT", "1")
+
+    if interactive and not headless and force_off_screen is not True:
+        if plat.startswith("win"):
+            opengl_win: str | None = "vtkWin32OpenGLRenderWindow"
+        elif plat == "darwin":
+            opengl_win = "vtkCocoaRenderWindow"
+        else:
+            opengl_win = None
+        return RenderBackendConfig(
+            platform=plat,
+            mode="gpu_interactive",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=hw_accel,
+            off_screen=False,
+            headless=False,
+            vtk_silent_output=silent_val,
+            opengl_window=opengl_win,
+        )
+
+    if plat.startswith("win"):
+        return RenderBackendConfig(
+            platform=plat,
+            mode="offscreen_gpu",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=hw_accel,
+            off_screen=True,
+            headless=False,
+            vtk_silent_output=silent_val,
+            opengl_window="vtkWin32OpenGLRenderWindow",
+        )
+
+    if plat == "darwin":
+        return RenderBackendConfig(
+            platform=plat,
+            mode="offscreen_gpu",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=hw_accel,
+            off_screen=True,
+            headless=False,
+            vtk_silent_output=silent_val,
+            opengl_window="vtkCocoaRenderWindow",
+        )
+
+    if headless:
+        if find_lib("EGL"):
+            return RenderBackendConfig(
+                platform=plat,
+                mode="offscreen_egl",
+                gpu_backend=gpu_backend,
+                gpu_name=gpu_name,
+                hardware_accelerated=hw_accel,
+                off_screen=True,
+                headless=True,
+                vtk_silent_output=silent_val,
+                opengl_window="vtkEGLRenderWindow",
+            )
+        if find_lib("OSMesa"):
+            return RenderBackendConfig(
+                platform=plat,
+                mode="offscreen_osmesa",
+                gpu_backend=gpu_backend,
+                gpu_name=gpu_name,
+                hardware_accelerated=False,
+                off_screen=True,
+                headless=True,
+                vtk_silent_output=silent_val,
+                opengl_window="vtkOSOpenGLRenderWindow",
+            )
+        if which("Xvfb") or which("xvfb-run"):
+            return RenderBackendConfig(
+                platform=plat,
+                mode="offscreen_xvfb",
+                gpu_backend="Xvfb virtual display",
+                gpu_name=None,
+                hardware_accelerated=False,
+                off_screen=True,
+                headless=True,
+                vtk_silent_output=silent_val,
+                opengl_window=None,
+            )
+        return RenderBackendConfig(
+            platform=plat,
+            mode="offscreen_osmesa",
+            gpu_backend=gpu_backend,
+            gpu_name=gpu_name,
+            hardware_accelerated=False,
+            off_screen=True,
+            headless=True,
+            vtk_silent_output=silent_val,
+            opengl_window="vtkOSOpenGLRenderWindow",
+        )
+
+    return RenderBackendConfig(
+        platform=plat,
+        mode="offscreen_gpu" if hw_accel else "offscreen_osmesa",
+        gpu_backend=gpu_backend,
+        gpu_name=gpu_name,
+        hardware_accelerated=hw_accel,
+        off_screen=True,
+        headless=False,
+        vtk_silent_output=silent_val,
+        opengl_window=None,
+    )
+
+
+def configure_headless_vtk(
+    *,
+    force_off_screen: bool = True,
+    interactive: bool = False,
+) -> dict[str, Any]:
+    """Configure VTK and PyVista environment variables for GPU or headless rendering."""
+    os.environ.setdefault("VTK_SILENT_OUTPUT", "1")
+    try:
+        import vtk
+
+        vtk.vtkObject.GlobalWarningDisplayOff()
+    except Exception:
+        pass
+
+    backend = select_render_backend(
+        interactive=interactive,
+        force_off_screen=force_off_screen,
+    )
+
+    if backend.off_screen:
+        os.environ.setdefault("PYVISTA_OFF_SCREEN", "true")
+        pv.OFF_SCREEN = True
+    else:
+        pv.OFF_SCREEN = False
+
+    if backend.headless and "VTK_DEFAULT_OPENGL_WINDOW" not in os.environ and backend.opengl_window:
+        os.environ["VTK_DEFAULT_OPENGL_WINDOW"] = backend.opengl_window
+
+    if backend.mode == "offscreen_xvfb":
+        try:
+            pv.start_xvfb()
+        except Exception:
+            pass
+
+    info = backend.to_dict()
+    info["vtk_silent_output"] = os.environ.get("VTK_SILENT_OUTPUT", "")
+    if backend.headless:
+        info["opengl_window"] = os.environ.get("VTK_DEFAULT_OPENGL_WINDOW")
+    return info
+
+
+def _validate_finite_non_negative(value: float, name: str) -> float:
+    """Validate that a numeric parameter is finite and non-negative."""
+    val = float(value)
+    if not np.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} doit être fini et >= 0 (reçu {value!r}).")
+    return val
+
+
+def _validate_finite_positive(value: float, name: str) -> float:
+    """Validate that a numeric parameter is finite and strictly positive."""
+    val = float(value)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} doit être fini et > 0 (reçu {value!r}).")
+    return val
+
+
+def _is_dataclass_named(obj: Any, cls: type) -> bool:
+    """Return True if obj is an instance of cls or a reloaded dataclass copy with the same name and module."""
+    if isinstance(obj, cls):
+        return True
+    return (
+        is_dataclass(obj)
+        and not isinstance(obj, type)
+        and type(obj).__name__ == cls.__name__
+        and type(obj).__module__ == cls.__module__
+    )
+
+
+def _coerce_mission(raw_mission: Mission | Mapping[str, Any] | None) -> Mission | None:
+    """Normalize a Mission dataclass (including reloaded copies) or mapping into Mission."""
+    if raw_mission is None:
+        return None
+    if isinstance(raw_mission, Mission):
+        return raw_mission
+    if _is_dataclass_named(raw_mission, Mission):
+        return Mission(**asdict(raw_mission))
+    if isinstance(raw_mission, Mapping):
+        return Mission(**dict(raw_mission))
+    raise ValueError(
+        f"mission doit être une instance de Mission, un dict ou None (reçu {type(raw_mission).__name__})."
+    )
+
+
+def _coerce_job_config(raw_job: Any) -> JobConfig:
+    """Normalize a JobConfig dataclass (including reloaded copies) or mapping into JobConfig."""
+    if isinstance(raw_job, JobConfig):
+        return raw_job
+    if _is_dataclass_named(raw_job, JobConfig):
+        return JobConfig.from_dict(raw_job.to_dict())
+    if isinstance(raw_job, Mapping):
+        return JobConfig.from_dict(dict(raw_job))
+    raise ValueError(
+        f"job doit être une instance de JobConfig ou un dict (reçu {type(raw_job).__name__})."
+    )
+
+
+def _resolve_winglet_config(
+    raw_winglets: WingletConfig | Mapping[str, Any] | None,
+) -> WingletConfig | None:
+    """Normalize an optional WingletConfig (including reloaded copies) or mapping into WingletConfig."""
+    if raw_winglets is None:
+        return None
+    if isinstance(raw_winglets, WingletConfig):
+        return raw_winglets
+    if _is_dataclass_named(raw_winglets, WingletConfig):
+        return WingletConfig(**asdict(raw_winglets))
+    if isinstance(raw_winglets, Mapping):
+        return WingletConfig(**dict(raw_winglets))
+    raise ValueError(
+        f"winglets doit être une instance de WingletConfig, un dict ou None (reçu {type(raw_winglets).__name__})."
+    )
+
+
+def _normalize_design_inputs(
+    design: Any,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+) -> tuple[WingDesign, float, WingletConfig | None, float]:
+    """Normalize supported design inputs into (WingDesign, thickness_ratio, WingletConfig | None, dihedral_deg)."""
+    resolved_mission = _coerce_mission(mission)
+    resolved_winglets = _resolve_winglet_config(winglets)
+    resolved_dihedral = 0.0 if dihedral_deg is None else float(dihedral_deg)
+    thickness_override: float | None = None
+
+    if isinstance(design, WingDesign):
+        wing_design = design
+    elif _is_dataclass_named(design, WingDesign):
+        wing_design = WingDesign(
+            span=float(design.span),
+            chords=np.asarray(design.chords, dtype=float),
+            sweeps=np.asarray(design.sweeps, dtype=float),
+            twists=np.asarray(design.twists, dtype=float),
+            camber=float(design.camber),
+            reflex=float(design.reflex),
+        )
+    elif _is_dataclass_named(design, JobConfig):
+        job_cfg = _coerce_job_config(design)
+        if resolved_mission is None:
+            resolved_mission = _coerce_mission(job_cfg.mission)
+        if resolved_winglets is None:
+            resolved_winglets = _resolve_winglet_config(job_cfg.winglets)
+        wing_design = decode(job_cfg.start(), job_cfg.param_mode)
+    elif isinstance(design, Mapping):
+        if "mission" in design and resolved_mission is None and design["mission"] is not None:
+            resolved_mission = _coerce_mission(design["mission"])
+        if "winglets" in design and resolved_winglets is None and design["winglets"] is not None:
+            resolved_winglets = _resolve_winglet_config(design["winglets"])
+        if dihedral_deg is None and "dihedral_deg" in design and design["dihedral_deg"] is not None:
+            resolved_dihedral = float(design["dihedral_deg"])
+        if "thickness_ratio" in design and design["thickness_ratio"] is not None:
+            thickness_override = float(design["thickness_ratio"])
+
+        if "x" in design:
+            raw_job = design.get("job")
+            if raw_job is not None and (_is_dataclass_named(raw_job, JobConfig) or isinstance(raw_job, Mapping)):
+                job_cfg = _coerce_job_config(raw_job)
+                if resolved_mission is None:
+                    resolved_mission = _coerce_mission(job_cfg.mission)
+                if resolved_winglets is None:
+                    resolved_winglets = _resolve_winglet_config(job_cfg.winglets)
+                mode = str(design.get("param_mode", job_cfg.param_mode))
+            else:
+                mode = str(design.get("param_mode", param_mode))
+            wing_design = decode(design["x"], mode)
+        elif {"span", "chords", "sweeps"}.issubset(design.keys()):
+            wing_design = WingDesign(
+                span=float(design["span"]),
+                chords=np.asarray(design["chords"], dtype=float),
+                sweeps=np.asarray(design["sweeps"], dtype=float),
+                twists=np.asarray(design.get("twists", np.zeros(5)), dtype=float),
+                camber=float(design.get("camber", 0.015)),
+                reflex=float(design.get("reflex", 0.010)),
+            )
+        else:
+            inferred_mode = infer_param_mode(design.keys(), fallback=param_mode)
+            mode_keys = keys_for(inferred_mode)
+            if all(k in design for k in mode_keys):
+                vec = [float(design[k]) for k in mode_keys]
+                wing_design = decode(vec, inferred_mode)
+            else:
+                raise ValueError(
+                    "Dictionnaire de géométrie incomplet : fournissez WingDesign, 'x', "
+                    "les clés de planform ('span', 'chords', 'sweeps') ou toutes les variables d'optimisation."
+                )
+    elif isinstance(design, (Sequence, np.ndarray)) and not isinstance(design, (str, bytes)):
+        wing_design = decode(design, param_mode)
+    else:
+        raise ValueError(
+            f"Type de conception non pris en charge pour la reconstruction 3D : {type(design).__name__}."
+        )
+
+    if not np.isfinite(resolved_dihedral) or not (-45.0 < resolved_dihedral < 45.0):
+        raise ValueError(
+            f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {resolved_dihedral!r})."
+        )
+
+    thickness_ratio = (
+        thickness_override
+        if thickness_override is not None
+        else (resolved_mission.thickness_ratio if resolved_mission is not None else Mission().thickness_ratio)
+    )
+    if not np.isfinite(thickness_ratio) or not (0.0 < thickness_ratio <= 0.5):
+        raise ValueError(
+            f"thickness_ratio doit être fini et compris dans ]0, 0.5] (reçu {thickness_ratio!r})."
+        )
+
+    return wing_design, float(thickness_ratio), resolved_winglets, float(resolved_dihedral)
+
+
+def enforce_minimum_te_thickness(
+    airfoil: asb.Airfoil,
+    minimum_airfoil_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+) -> asb.Airfoil:
+    """Return an airfoil whose nondimensional trailing-edge thickness meets the requested minimum."""
+    min_te = _validate_finite_non_negative(minimum_airfoil_TE_thickness, "minimum_airfoil_TE_thickness")
+    max_th = float(airfoil.max_thickness())
+    if min_te > 0.0 and np.isfinite(max_th) and max_th > 0.0 and min_te >= 0.8 * max_th:
+        raise ValueError(
+            f"minimum_airfoil_TE_thickness ({min_te:.4f}) doit être strictement inférieur "
+            f"à 80 % de l'épaisseur maximale du profil ({0.8 * max_th:.4f}) pour éviter toute inversion de faces."
+        )
+    if min_te > 0.0 and float(airfoil.TE_thickness()) < min_te:
+        coords = np.asarray(airfoil.coordinates, dtype=float)
+        if coords.ndim == 2 and coords.shape[0] >= 3 and coords[0, 1] <= coords[-1, 1]:
+            # Avoid numerical sign inversion at sharp TE (e.g. +/-1e-17) causing set_TE_thickness() to cross surfaces.
+            coords = coords.copy()
+            te_mid = 0.5 * (coords[0, 1] + coords[-1, 1])
+            coords[0, 1] = te_mid + 1e-12
+            coords[-1, 1] = te_mid - 1e-12
+            airfoil = asb.Airfoil(name=airfoil.name, coordinates=coords)
+        return airfoil.set_TE_thickness(thickness=min_te)
+    return airfoil
+
+
+def build_airplane_3d(
+    design: Any,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    minimum_airfoil_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    n_airfoil_points: int = 60,
+    name: str = "aile_volante",
+) -> asb.Airplane:
+    """Build a full-span AeroSandbox Airplane model suitable for watertight 3D meshing."""
+    if not isinstance(n_airfoil_points, (int, np.integer)) or int(n_airfoil_points) < 3:
+        raise ValueError(f"n_airfoil_points doit être un entier >= 3 (reçu {n_airfoil_points!r}).")
+    min_te = _validate_finite_non_negative(minimum_airfoil_TE_thickness, "minimum_airfoil_TE_thickness")
+
+    wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
+        design,
+        mission=mission,
+        param_mode=param_mode,
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+    )
+    p = planform(wing_design)
+
+    coords = airfoil_coordinates(
+        wing_design.camber,
+        wing_design.reflex,
+        thickness_ratio,
+        n=int(n_airfoil_points),
+    )
+    main_airfoil = enforce_minimum_te_thickness(
+        asb.Airfoil(name="custom", coordinates=coords),
+        min_te,
+    )
+
+    # Full-span wing built with symmetric=False from left tip (-b/2) to right tip (+b/2)
+    # so mesh_body() creates one continuous closed shell without overlapping center-root caps.
+    y_full = np.concatenate([-p.y[:0:-1], p.y])
+    x_le_full = np.concatenate([p.x_le[:0:-1], p.x_le])
+    c_full = np.concatenate([p.c[:0:-1], p.c])
+    tw_full = np.concatenate([wing_design.twists[:0:-1], wing_design.twists])
+    z_le_full = np.abs(y_full) * float(np.tan(np.radians(resolved_dihedral)))
+
+    xsecs = [
+        asb.WingXSec(
+            xyz_le=[float(xk), float(yk), float(zk)],
+            chord=float(ck),
+            twist=float(tk),
+            airfoil=main_airfoil,
+        )
+        for xk, yk, zk, ck, tk in zip(x_le_full, y_full, z_le_full, c_full, tw_full)
+    ]
+
+    if resolved_winglets is not None and resolved_winglets.enabled:
+        half_span = float(p.span) / 2.0
+        tip_chord = float(p.c[-1])
+        tip_x_le = float(p.x_le[-1])
+        tip_z = half_span * float(np.tan(np.radians(resolved_dihedral)))
+        cant_rad = float(np.radians(resolved_winglets.cant_angle_deg))
+        dy = float(resolved_winglets.height_m) / float(np.tan(cant_rad))
+        tip_wl_chord = tip_chord * float(resolved_winglets.taper_ratio)
+        winglet_airfoil = enforce_minimum_te_thickness(asb.Airfoil(name="naca0009"), min_te)
+
+        # Extend main wing xsecs continuously through both tips so wingtip chord/LE/twist serve
+        # directly as winglet root, avoiding any cant/toe-in gap or overlapping root caps.
+        left_wl_tip = asb.WingXSec(
+            xyz_le=[tip_x_le, -(half_span + dy), tip_z + float(resolved_winglets.height_m)],
+            chord=tip_wl_chord,
+            twist=float(resolved_winglets.toe_in_deg),
+            airfoil=winglet_airfoil,
+        )
+        right_wl_tip = asb.WingXSec(
+            xyz_le=[tip_x_le, half_span + dy, tip_z + float(resolved_winglets.height_m)],
+            chord=tip_wl_chord,
+            twist=float(resolved_winglets.toe_in_deg),
+            airfoil=winglet_airfoil,
+        )
+        xsecs = [left_wl_tip, *xsecs, right_wl_tip]
+
+    main_wing = asb.Wing(
+        name="Aile",
+        symmetric=False,
+        xsecs=xsecs,
+    )
+    wings: list[asb.Wing] = [main_wing]
+
+    x_ref = 0.30 * float(p.c[0])
+    return asb.Airplane(name=name, wings=wings, xyz_ref=[x_ref, 0.0, 0.0])
+
+
+def _ensure_airplane_te_thickness(
+    airplane: asb.Airplane,
+    minimum_airfoil_TE_thickness: float,
+) -> asb.Airplane:
+    """Return an Airplane whose wing airfoils satisfy minimum_airfoil_TE_thickness."""
+    min_te = _validate_finite_non_negative(minimum_airfoil_TE_thickness, "minimum_airfoil_TE_thickness")
+    if min_te == 0.0:
+        return airplane
+
+    changed = False
+    new_wings: list[asb.Wing] = []
+    for wing in airplane.wings:
+        new_xsecs: list[asb.WingXSec] = []
+        wing_changed = False
+        for xsec in wing.xsecs:
+            af = enforce_minimum_te_thickness(xsec.airfoil, min_te)
+            if af is not xsec.airfoil:
+                wing_changed = True
+                new_xsecs.append(
+                    asb.WingXSec(
+                        xyz_le=xsec.xyz_le,
+                        chord=xsec.chord,
+                        twist=xsec.twist,
+                        airfoil=af,
+                    )
+                )
+            else:
+                new_xsecs.append(xsec)
+        if wing_changed:
+            changed = True
+            new_wings.append(
+                asb.Wing(
+                    name=wing.name,
+                    symmetric=wing.symmetric,
+                    xsecs=new_xsecs,
+                )
+            )
+        else:
+            new_wings.append(wing)
+
+    if not changed:
+        return airplane
+    return asb.Airplane(
+        name=airplane.name,
+        wings=new_wings,
+        fuselages=airplane.fuselages,
+        xyz_ref=airplane.xyz_ref,
+    )
+
+
+def airplane_to_polydata(
+    airplane: asb.Airplane,
+    *,
+    clean_tolerance: float = 1e-7,
+) -> pv.PolyData:
+    """Extract a 3D surface mesh from an AeroSandbox Airplane and return a cleaned PyVista PolyData."""
+    tol = _validate_finite_non_negative(clean_tolerance, "clean_tolerance")
+    points, faces = airplane.mesh_body(thin_wings=False, stack_meshes=True)
+
+    pts_arr = np.asarray(points, dtype=np.float64)
+    faces_arr = np.asarray(faces, dtype=np.int64)
+    if pts_arr.ndim != 2 or pts_arr.shape[1] != 3 or pts_arr.shape[0] == 0:
+        raise ValueError("Le maillage extrait par mesh_body() ne contient pas de sommets 3D valides.")
+    if faces_arr.ndim != 2 or faces_arr.shape[0] == 0 or faces_arr.shape[1] < 3:
+        raise ValueError("Le maillage extrait par mesh_body() ne contient pas de faces valides.")
+    if not np.all(np.isfinite(pts_arr)):
+        raise ValueError("Le maillage extrait contient des coordonnées non finies.")
+
+    n_verts = faces_arr.shape[1]
+    pv_faces = np.hstack(
+        [np.full((faces_arr.shape[0], 1), n_verts, dtype=np.int64), faces_arr]
+    ).ravel()
+
+    mesh = pv.PolyData(pts_arr, pv_faces)
+    mesh = mesh.clean(tolerance=tol, absolute=True)
+    if not mesh.is_all_triangles:
+        mesh = mesh.triangulate()
+        mesh = mesh.clean(tolerance=tol, absolute=True)
+    mesh = mesh.compute_normals(
+        cell_normals=True,
+        point_normals=True,
+        consistent_normals=True,
+        auto_orient_normals=True,
+        split_vertices=False,
+    )
+    return mesh
+
+
+def build_wing_mesh(
+    design: Any,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    minimum_airfoil_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    n_airfoil_points: int = 60,
+    clean_tolerance: float = 1e-7,
+) -> pv.PolyData:
+    """Build and clean a triangulated PyVista PolyData surface mesh for a wing design or Airplane."""
+    if isinstance(design, pv.PolyData):
+        return design.copy(deep=True)
+    if isinstance(design, asb.Airplane):
+        airplane = _ensure_airplane_te_thickness(design, minimum_airfoil_TE_thickness)
+    else:
+        airplane = build_airplane_3d(
+            design,
+            mission=mission,
+            param_mode=param_mode,
+            winglets=winglets,
+            dihedral_deg=dihedral_deg,
+            minimum_airfoil_TE_thickness=minimum_airfoil_TE_thickness,
+            n_airfoil_points=n_airfoil_points,
+        )
+    return airplane_to_polydata(airplane, clean_tolerance=clean_tolerance)
+
+
+def _referenced_point_indices(mesh: pv.PolyData) -> np.ndarray:
+    """Return unique vertex indices referenced by polygon faces in a PyVista PolyData."""
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    if faces.size == 0:
+        return np.empty(0, dtype=np.int64)
+    referenced: list[np.ndarray] = []
+    idx = 0
+    size = faces.size
+    while idx < size:
+        count = int(faces[idx])
+        referenced.append(faces[idx + 1 : idx + 1 + count])
+        idx += 1 + count
+    if not referenced:
+        return np.empty(0, dtype=np.int64)
+    return np.unique(np.concatenate(referenced))
+
+
+def validate_mesh(mesh: pv.PolyData) -> dict[str, Any]:
+    """Compute topological and geometric quality metrics for a PyVista PolyData surface mesh."""
+    if not isinstance(mesh, pv.PolyData):
+        raise ValueError(f"Un maillage pyvista.PolyData est attendu (reçu {type(mesh).__name__}).")
+
+    n_points = int(mesh.n_points)
+    n_cells = int(mesh.n_cells)
+    referenced = _referenced_point_indices(mesh)
+    n_isolated = int(max(0, n_points - int(referenced.size)))
+    is_all_triangles = bool(mesh.is_all_triangles) if n_cells > 0 else False
+    is_manifold = bool(mesh.is_manifold) if n_cells > 0 else False
+    n_open_edges = int(mesh.n_open_edges)
+    bounds = tuple(float(v) for v in mesh.bounds)
+    surface_area = float(mesh.area) if n_cells > 0 else 0.0
+
+    if n_cells > 0:
+        areas = np.asarray(
+            mesh.compute_cell_sizes(length=False, area=True, volume=False)["Area"],
+            dtype=float,
+        )
+        min_cell_area = float(np.min(areas)) if areas.size > 0 else 0.0
+        conn = mesh.connectivity()
+        region_ids = np.asarray(conn["RegionId"], dtype=np.int64)
+        n_connected_components = int(np.max(region_ids)) + 1 if region_ids.size > 0 else 0
+    else:
+        min_cell_area = 0.0
+        n_connected_components = 0
+
+    if is_manifold and n_open_edges == 0 and n_cells > 0:
+        volume = float(mesh.volume)
+    else:
+        volume = float("nan")
+
+    return {
+        "n_points": n_points,
+        "n_cells": n_cells,
+        "is_all_triangles": is_all_triangles,
+        "is_manifold": is_manifold,
+        "n_open_edges": n_open_edges,
+        "n_isolated_points": n_isolated,
+        "n_connected_components": n_connected_components,
+        "bounds": bounds,
+        "surface_area": surface_area,
+        "volume": volume,
+        "min_cell_area": min_cell_area,
+    }
+
+
+def export_stl(
+    design: Any,
+    filepath: str | Path,
+    minimum_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    n_airfoil_points: int = 60,
+    clean_tolerance: float = 1e-7,
+    scale: float = 1.0,
+    binary: bool = True,
+) -> Path:
+    """Build a watertight cleaned 3D mesh and export it to an STL file."""
+    min_te = _validate_finite_non_negative(minimum_TE_thickness, "minimum_TE_thickness")
+    scale_val = _validate_finite_positive(scale, "scale")
+
+    mesh = build_wing_mesh(
+        design,
+        mission=mission,
+        param_mode=param_mode,
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+        minimum_airfoil_TE_thickness=min_te,
+        n_airfoil_points=n_airfoil_points,
+        clean_tolerance=clean_tolerance,
+    )
+    if scale_val != 1.0:
+        mesh = mesh.scale([scale_val, scale_val, scale_val], inplace=False)
+
+    out_path = Path(filepath)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    mesh.save(str(out_path), binary=binary)
+    return out_path
+
+
+def export_stl_bytes(
+    design: Any,
+    minimum_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    n_airfoil_points: int = 60,
+    clean_tolerance: float = 1e-7,
+    scale: float = 1.0,
+    binary: bool = True,
+) -> bytes:
+    """Generate a watertight STL mesh and return its contents as raw bytes."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        stl_path = Path(tmpdir) / "wing.stl"
+        export_stl(
+            design,
+            stl_path,
+            minimum_TE_thickness=minimum_TE_thickness,
+            mission=mission,
+            param_mode=param_mode,
+            winglets=winglets,
+            dihedral_deg=dihedral_deg,
+            n_airfoil_points=n_airfoil_points,
+            clean_tolerance=clean_tolerance,
+            scale=scale,
+            binary=binary,
+        )
+        return stl_path.read_bytes()
+
+
+def _valid_xyz(point: Sequence[float] | None) -> tuple[float, float, float] | None:
+    """Return a finite 3D coordinate tuple or None when missing/non-finite."""
+    if point is None or len(point) != 3:
+        return None
+    coords = tuple(float(v) for v in point)
+    if not all(np.isfinite(v) for v in coords):
+        return None
+    return coords
+
+
+def build_3d_plotter(
+    design: Any,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    options: Viewer3DOptions | None = None,
+    cg_xyz: tuple[float, float, float] | None = None,
+    np_xyz: tuple[float, float, float] | None = None,
+    cfd_data: CFDFieldDataset | None = None,
+) -> pv.Plotter:
+    """Build a configured off-screen PyVista Plotter with wing mesh, CFD overlays, axes, CG, and NP."""
+    configure_headless_vtk(force_off_screen=True)
+    opts = options or Viewer3DOptions()
+
+    show_scalar_skin = (
+        opts.show_cp
+        and cfd_data is not None
+        and opts.scalar_field in cfd_data.surface_mesh.point_data
+        and not opts.wireframe
+    )
+
+    if show_scalar_skin and cfd_data is not None:
+        mesh = cfd_data.surface_mesh
+    else:
+        mesh = (
+            design
+            if isinstance(design, pv.PolyData)
+            else build_wing_mesh(
+                design,
+                mission=mission,
+                param_mode=param_mode,
+                winglets=winglets,
+                dihedral_deg=opts.dihedral_deg,
+                minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
+            )
+        )
+
+    plotter = pv.Plotter(off_screen=True, window_size=opts.window_size)
+    plotter.set_background(opts.background)
+
+    if opts.wireframe:
+        plotter.add_mesh(
+            mesh,
+            style="wireframe",
+            color="#1e40af",
+            line_width=1.2,
+            name="wing_mesh",
+        )
+    elif show_scalar_skin:
+        bar_title = _SCALAR_TITLES.get(opts.scalar_field, opts.scalar_field)
+        plotter.add_mesh(
+            mesh,
+            scalars=opts.scalar_field,
+            cmap=opts.cmap,
+            style="surface",
+            smooth_shading=True,
+            specular=0.20,
+            show_edges=False,
+            show_scalar_bar=True,
+            scalar_bar_args={"title": bar_title},
+            name="wing_mesh",
+        )
+    else:
+        plotter.add_mesh(
+            mesh,
+            style="surface",
+            color="#3b82f6",
+            smooth_shading=True,
+            specular=0.25,
+            show_edges=False,
+            name="wing_mesh",
+        )
+
+    span = max(0.2, float(mesh.bounds[3] - mesh.bounds[2]))
+    marker_radius = max(0.008, 0.015 * span)
+
+    if (
+        opts.show_streamlines
+        and cfd_data is not None
+        and cfd_data.streamlines_mesh is not None
+        and cfd_data.streamlines_mesh.n_cells > 0
+    ):
+        sl_mesh = cfd_data.streamlines_mesh
+        if not show_scalar_skin and "U_mag" in sl_mesh.point_data:
+            plotter.add_mesh(
+                sl_mesh,
+                scalars="U_mag",
+                cmap="viridis",
+                line_width=2.8,
+                show_scalar_bar=True,
+                scalar_bar_args={"title": "|U| (m/s)"},
+                name="cfd_streamlines",
+            )
+        else:
+            plotter.add_mesh(
+                sl_mesh,
+                color="#0284c7",
+                line_width=2.8,
+                show_scalar_bar=False,
+                name="cfd_streamlines",
+            )
+
+    if (
+        opts.show_friction_vectors
+        and cfd_data is not None
+        and "wall_friction" in cfd_data.surface_mesh.point_data
+        and cfd_data.surface_mesh.n_points > 0
+    ):
+        surf_vec = cfd_data.surface_mesh
+        step = max(1, surf_vec.n_points // 80)
+        sample_pts = surf_vec.points[::step]
+        sample_vecs = np.asarray(surf_vec.point_data["wall_friction"], dtype=float)[::step]
+        vec_cloud = pv.PolyData(sample_pts)
+        vec_cloud["wall_friction"] = sample_vecs
+        max_tau = float(np.max(np.linalg.norm(sample_vecs, axis=1))) if len(sample_vecs) else 0.0
+        if max_tau > 0.0:
+            glyph_scale = (0.04 * span) / max_tau
+            arrows = vec_cloud.glyph(
+                orient="wall_friction",
+                scale="wall_friction",
+                factor=glyph_scale,
+            )
+            if arrows.n_cells > 0:
+                plotter.add_mesh(
+                    arrows,
+                    color="#ea580c",
+                    show_scalar_bar=False,
+                    name="friction_glyphs",
+                )
+
+    if opts.show_axes:
+        plotter.add_axes(xlabel="X", ylabel="Y", zlabel="Z")
+        axis_len = 0.20 * span
+        for axis_name, direction, color in (
+            ("axis_x", (1.0, 0.0, 0.0), "#dc2626"),
+            ("axis_y", (0.0, 1.0, 0.0), "#16a34a"),
+            ("axis_z", (0.0, 0.0, 1.0), "#2563eb"),
+        ):
+            plotter.add_mesh(
+                pv.Arrow(start=(0.0, 0.0, 0.0), direction=direction, scale=axis_len),
+                color=color,
+                name=axis_name,
+            )
+
+    if opts.show_grid and mesh.n_cells > 0:
+        plotter.show_grid(color="#64748b", font_size=10)
+
+    cg_pt = _valid_xyz(cg_xyz)
+    if opts.show_cg and cg_pt is not None:
+        plotter.add_mesh(
+            pv.Sphere(radius=marker_radius, center=cg_pt),
+            color="#dc2626",
+            smooth_shading=True,
+            name="cg_marker",
+        )
+
+    np_pt = _valid_xyz(np_xyz)
+    if opts.show_np and np_pt is not None:
+        np_solid = pv.PlatonicSolid(
+            "octahedron",
+            radius=marker_radius * 1.25,
+            center=np_pt,
+        )
+        np_solid.clear_data()
+        plotter.add_mesh(
+            np_solid,
+            color="#d97706",
+            smooth_shading=False,
+            show_scalar_bar=False,
+            name="np_marker",
+        )
+
+    plotter.view_isometric()
+    plotter.reset_camera()
+    return plotter
+
+
+# --------------------------------------------------------------------------- #
+# Post-traitement CFD VTK / VTU & génération de données synthétiques
+# --------------------------------------------------------------------------- #
+_SCALAR_P_ALIASES = ("p", "Pressure", "pressure", "Static_Pressure", "p_static")
+_SCALAR_CP_ALIASES = ("Cp", "Pressure_Coefficient", "cp", "C_p")
+_SCALAR_MACH_ALIASES = ("Mach", "mach", "Ma", "M")
+_VECTOR_U_ALIASES = ("U", "Velocity", "velocity")
+_VECTOR_FRICTION_ALIASES = (
+    "wall_friction",
+    "wallShearStress",
+    "WallShearStress",
+    "Skin_Friction_Coefficient",
+    "tau_w",
+)
+
+
+def select_cfd_result_file(results_dir: str | Path) -> dict[str, Any] | None:
+    """Locate the highest-detail CFD VTU/VTK file in a case or results directory, prioritizing flow.vtu."""
+    base = Path(results_dir)
+    if not base.exists() or not base.is_dir():
+        return None
+    target_dir = base / "results" if (base / "results").is_dir() else base
+
+    flow_path = target_dir / "flow.vtu"
+    surf_path = target_dir / "surface_flow.vtu"
+    hybrid_path = target_dir / "flow_solution.vtu"
+
+    if flow_path.is_file() and flow_path.stat().st_size > 0:
+        companion = surf_path if (surf_path.is_file() and surf_path.stat().st_size > 0) else None
+        return {
+            "path": flow_path,
+            "kind": "volume",
+            "companion_surface_path": companion,
+            "file_size_bytes": int(flow_path.stat().st_size),
+        }
+
+    if surf_path.is_file() and surf_path.stat().st_size > 0:
+        return {
+            "path": surf_path,
+            "kind": "surface",
+            "companion_surface_path": None,
+            "file_size_bytes": int(surf_path.stat().st_size),
+        }
+
+    if hybrid_path.is_file() and hybrid_path.stat().st_size > 0:
+        return {
+            "path": hybrid_path,
+            "kind": "hybrid",
+            "companion_surface_path": None,
+            "file_size_bytes": int(hybrid_path.stat().st_size),
+        }
+
+    candidates = [
+        p
+        for pattern in ("*.vtu", "*.vtk")
+        for p in target_dir.glob(pattern)
+        if p.is_file() and p.stat().st_size > 0
+    ]
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda p: p.stat().st_size)
+    return {
+        "path": best,
+        "kind": "hybrid",
+        "companion_surface_path": None,
+        "file_size_bytes": int(best.stat().st_size),
+    }
+
+
+def recommend_render_strategy(
+    n_cells: int,
+    *,
+    threshold: int = DEFAULT_WEB_MAX_CELLS,
+) -> dict[str, Any]:
+    """Recommend embedded web rendering or detached native PyVista rendering based on mesh density."""
+    cells = max(0, int(n_cells))
+    limit = max(1, int(threshold))
+    use_native = cells > limit
+    mode: Literal["web", "native_recommended"] = "native_recommended" if use_native else "web"
+    reason = (
+        f"Maillage volumique dense ({cells:,} cellules > seuil {limit:,}) : "
+        "fenêtre graphique native PyVista recommandée pour 60 FPS."
+        if use_native
+        else f"Maillage léger ({cells:,} cellules ≤ {limit:,}) : affichage web intégré fluide."
+    ).replace(",", " ")
+    return {
+        "mode": mode,
+        "n_cells": cells,
+        "threshold": limit,
+        "use_native_recommended": use_native,
+        "reason": reason,
+    }
+
+
+def _pick_field_array(data_attrs: Any, aliases: tuple[str, ...]) -> np.ndarray | None:
+    """Return the first matching field array for a list of canonical aliases."""
+    for name in aliases:
+        if name in data_attrs:
+            return np.asarray(data_attrs[name], dtype=float)
+    return None
+
+
+def _normalize_cfd_fields(
+    dataset: pv.DataSet,
+    *,
+    p_inf_pa: float,
+    rho_inf_kg_m3: float,
+    u_inf_ms: float,
+    a_inf_ms: float = 340.0,
+) -> pv.DataSet:
+    """Normalize scalar (p, Cp, Mach, U_mag) and vector (U, wall_friction) arrays on point_data."""
+    ds = dataset.copy(deep=True)
+    if ds.n_cells > 0 and ds.cell_data.keys():
+        ds = ds.cell_data_to_point_data(pass_cell_data=True)
+
+    q_inf = 0.5 * float(rho_inf_kg_m3) * float(u_inf_ms) ** 2
+
+    p_arr = _pick_field_array(ds.point_data, _SCALAR_P_ALIASES)
+    cp_arr = _pick_field_array(ds.point_data, _SCALAR_CP_ALIASES)
+    if cp_arr is None and p_arr is not None and q_inf > 0.0:
+        cp_arr = (p_arr - float(p_inf_pa)) / q_inf
+    if p_arr is None and cp_arr is not None and q_inf > 0.0:
+        p_arr = float(p_inf_pa) + cp_arr * q_inf
+
+    if p_arr is not None:
+        ds.point_data["p"] = np.asarray(p_arr, dtype=float)
+    if cp_arr is not None:
+        ds.point_data["Cp"] = np.asarray(cp_arr, dtype=float)
+
+    u_arr = _pick_field_array(ds.point_data, _VECTOR_U_ALIASES)
+    if u_arr is None and "Momentum" in ds.point_data and "Density" in ds.point_data:
+        rho_arr = np.clip(np.asarray(ds.point_data["Density"], dtype=float), 1e-6, None)
+        u_arr = np.asarray(ds.point_data["Momentum"], dtype=float) / rho_arr[:, None]
+    if u_arr is not None and u_arr.ndim == 2 and u_arr.shape[1] == 3:
+        ds.point_data["U"] = np.asarray(u_arr, dtype=float)
+        ds.point_data["U_mag"] = np.linalg.norm(u_arr, axis=1)
+
+    mach_arr = _pick_field_array(ds.point_data, _SCALAR_MACH_ALIASES)
+    if mach_arr is None and "U_mag" in ds.point_data and float(a_inf_ms) > 1.0:
+        mach_arr = np.asarray(ds.point_data["U_mag"], dtype=float) / float(a_inf_ms)
+    if mach_arr is not None:
+        ds.point_data["Mach"] = np.asarray(mach_arr, dtype=float)
+
+    tau_arr = _pick_field_array(ds.point_data, _VECTOR_FRICTION_ALIASES)
+    if tau_arr is not None and tau_arr.ndim == 2 and tau_arr.shape[1] == 3:
+        ds.point_data["wall_friction"] = np.asarray(tau_arr, dtype=float)
+        ds.point_data["tau_w_mag"] = np.linalg.norm(tau_arr, axis=1)
+
+    return ds
+
+
+def integrate_surface_forces(
+    surface_mesh: pv.PolyData,
+    *,
+    rho_inf_kg_m3: float = 1.213,
+    u_inf_ms: float = 16.0,
+    alpha_deg: float = 3.0,
+    s_ref_m2: float | None = None,
+    c_ref_m: float | None = None,
+    x_cg_m: float = 0.18,
+) -> dict[str, float]:
+    """Integrate pressure and wall-friction forces over a wing skin PolyData."""
+    if not isinstance(surface_mesh, pv.PolyData) or surface_mesh.n_cells == 0:
+        raise ValueError("Un maillage surfacique PolyData non vide est requis pour l'intégration.")
+
+    surf = surface_mesh.extract_surface(algorithm="dataset_surface")
+    if "Normals" not in surf.cell_data:
+        surf = surf.compute_normals(
+            cell_normals=True,
+            point_normals=False,
+            consistent_normals=True,
+            auto_orient_normals=True,
+            split_vertices=False,
+        )
+    if "Cp" not in surf.cell_data and "Cp" in surf.point_data:
+        surf = surf.point_data_to_cell_data(pass_point_data=True)
+
+    areas = np.asarray(
+        surf.compute_cell_sizes(length=False, area=True, volume=False)["Area"],
+        dtype=float,
+    )
+    normals = np.asarray(surf.cell_data["Normals"], dtype=float)
+    centers = np.asarray(surf.cell_centers().points, dtype=float)
+    q_inf = 0.5 * float(rho_inf_kg_m3) * float(u_inf_ms) ** 2
+
+    if "Cp" in surf.cell_data:
+        cp_cell = np.asarray(surf.cell_data["Cp"], dtype=float)
+    else:
+        cp_cell = np.zeros(surf.n_cells, dtype=float)
+
+    f_press = -q_inf * cp_cell[:, None] * areas[:, None] * normals
+    if "wall_friction" in surf.cell_data:
+        tau_cell = np.asarray(surf.cell_data["wall_friction"], dtype=float)
+        f_visc = tau_cell * areas[:, None]
+    else:
+        f_visc = np.zeros_like(f_press)
+
+    f_cells = f_press + f_visc
+    f_tot = np.sum(f_cells, axis=0)
+
+    alpha_rad = float(np.radians(alpha_deg))
+    lift_n = float(-f_tot[0] * np.sin(alpha_rad) + f_tot[2] * np.cos(alpha_rad))
+    drag_n = float(f_tot[0] * np.cos(alpha_rad) + f_tot[2] * np.sin(alpha_rad))
+    my_nm = float(
+        np.sum((float(x_cg_m) - centers[:, 0]) * f_cells[:, 2] - centers[:, 2] * f_cells[:, 0])
+    )
+
+    xmin, xmax, _, _, _, _ = surf.bounds
+    s_ref = float(s_ref_m2) if (s_ref_m2 is not None and s_ref_m2 > 0.0) else max(1e-4, 0.5 * float(np.sum(areas)))
+    c_ref = float(c_ref_m) if (c_ref_m is not None and c_ref_m > 0.0) else max(0.05, 0.7 * float(xmax - xmin))
+
+    denom = max(1e-9, q_inf * s_ref)
+    cl_val = float(lift_n / denom)
+    cd_val = float(drag_n / denom)
+    cm_val = float(my_nm / (denom * c_ref))
+    finesse = float(cl_val / cd_val) if cd_val > 1e-9 else 0.0
+
+    return {
+        "CL": cl_val,
+        "CD": cd_val,
+        "Cm": cm_val,
+        "finesse": finesse,
+        "alpha_deg": float(alpha_deg),
+        "v_inf_ms": float(u_inf_ms),
+        "rho_inf_kg_m3": float(rho_inf_kg_m3),
+    }
+
+
+def _read_scalar_field_data(dataset: pv.DataSet, key: str) -> float | None:
+    """Read a scalar float stored in VTK field_data if present and finite."""
+    if key not in dataset.field_data:
+        return None
+    arr = np.asarray(dataset.field_data[key], dtype=float).ravel()
+    if arr.size == 0 or not np.isfinite(arr[0]):
+        return None
+    return float(arr[0])
+
+
+def ingest_cfd_vtk(
+    filepath: str | Path,
+    *,
+    p_inf_pa: float | None = None,
+    rho_inf_kg_m3: float | None = None,
+    u_inf_ms: float | None = None,
+    alpha_deg: float | None = None,
+    s_ref_m2: float | None = None,
+    c_ref_m: float | None = None,
+    x_cg_m: float | None = None,
+    wing_mesh: pv.PolyData | None = None,
+    companion_surface_path: str | Path | None = None,
+    n_streamlines: int = 24,
+) -> CFDFieldDataset:
+    """Read a VTK/VTU CFD file or results directory and normalize scalars, vectors, and streamlines."""
+    raw_path = Path(filepath)
+    if not raw_path.exists():
+        raise FileNotFoundError(f"Fichier CFD introuvable : {raw_path}")
+
+    companion_path = Path(companion_surface_path) if companion_surface_path is not None else None
+    source_kind: Literal["volume", "surface", "hybrid"] = "surface"
+    if raw_path.is_dir():
+        picked = select_cfd_result_file(raw_path)
+        if picked is None:
+            raise FileNotFoundError(f"Aucun résultat CFD (.vtu / .vtk) trouvé dans : {raw_path}")
+        path = Path(picked["path"])
+        source_kind = picked["kind"]
+        if companion_path is None and picked.get("companion_surface_path") is not None:
+            companion_path = Path(picked["companion_surface_path"])
+    else:
+        path = raw_path
+        if (
+            companion_path is None
+            and path.name == "flow.vtu"
+            and (path.parent / "surface_flow.vtu").is_file()
+            and (path.parent / "surface_flow.vtu").stat().st_size > 0
+        ):
+            companion_path = path.parent / "surface_flow.vtu"
+
+    raw = pv.read(str(path))
+    if isinstance(raw, pv.MultiBlock):
+        blocks = [blk for blk in raw if blk is not None and blk.n_cells > 0]
+        if not blocks:
+            raise ValueError(f"Le fichier MultiBlock {path} ne contient aucun bloc non vide.")
+        dataset = pv.merge(blocks, merge_points=False)
+    else:
+        dataset = raw
+
+    if dataset.n_points == 0 or dataset.n_cells == 0:
+        raise ValueError(f"Le fichier CFD {path} est vide.")
+
+    fd_p = _read_scalar_field_data(dataset, "p_inf_pa")
+    fd_rho = _read_scalar_field_data(dataset, "rho_inf_kg_m3")
+    fd_u = _read_scalar_field_data(dataset, "v_inf_ms")
+    fd_alpha = _read_scalar_field_data(dataset, "alpha_deg")
+    fd_sref = _read_scalar_field_data(dataset, "s_ref_m2")
+    fd_cref = _read_scalar_field_data(dataset, "c_ref_m")
+    fd_xcg = _read_scalar_field_data(dataset, "x_cg_m")
+
+    p_inf = float(p_inf_pa if p_inf_pa is not None else (fd_p if fd_p is not None else 100129.0))
+    rho_inf = float(rho_inf_kg_m3 if rho_inf_kg_m3 is not None else (fd_rho if fd_rho is not None else 1.213))
+    u_inf = float(u_inf_ms if u_inf_ms is not None else (fd_u if fd_u is not None else 16.0))
+    alpha = float(alpha_deg if alpha_deg is not None else (fd_alpha if fd_alpha is not None else 3.0))
+    s_ref = s_ref_m2 if s_ref_m2 is not None else fd_sref
+    c_ref = c_ref_m if c_ref_m is not None else fd_cref
+    xcg = float(x_cg_m if x_cg_m is not None else (fd_xcg if fd_xcg is not None else 0.18))
+
+    volume_mesh: pv.DataSet | None = None
+    streamlines_mesh: pv.PolyData | None = None
+
+    if "region_id" in dataset.cell_data:
+        source_kind = "hybrid"
+        region_ids = np.asarray(dataset.cell_data["region_id"], dtype=int)
+        skin_idx = np.where(region_ids == 1)[0]
+        if skin_idx.size == 0:
+            raise ValueError(f"Le fichier {path} contient region_id sans surface de peau (region_id == 1).")
+        surface_raw = dataset.extract_cells(skin_idx).extract_surface(algorithm="dataset_surface")
+        surface_mesh = _normalize_cfd_fields(surface_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+
+        stream_idx = np.where(region_ids == 2)[0]
+        if stream_idx.size > 0:
+            stream_raw = dataset.extract_cells(stream_idx).extract_surface(algorithm="dataset_surface")
+            streamlines_mesh = _normalize_cfd_fields(stream_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+    else:
+        has_3d_cells = False
+        if not isinstance(dataset, pv.PolyData):
+            cell_types = getattr(dataset, "celltypes", np.empty(0))
+            if len(cell_types) > 0:
+                has_3d_cells = bool(np.any(np.asarray(cell_types) >= 10))
+        if has_3d_cells:
+            source_kind = "volume"
+            norm_vol = _normalize_cfd_fields(dataset, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+            volume_mesh = norm_vol
+            if companion_path is not None and companion_path.is_file() and companion_path.stat().st_size > 0:
+                comp_surf = pv.read(str(companion_path)).extract_surface(algorithm="dataset_surface")
+                surface_mesh = _normalize_cfd_fields(comp_surf, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+            elif wing_mesh is not None:
+                sampled = wing_mesh.sample(norm_vol)
+                surface_mesh = _normalize_cfd_fields(sampled, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+            else:
+                surface_mesh = norm_vol.extract_surface(algorithm="dataset_surface")
+
+            if "U" in norm_vol.point_data:
+                vxmin, vxmax, vymin, vymax, vzmin, vzmax = (float(v) for v in norm_vol.bounds)
+                if surface_mesh.n_cells > 0:
+                    sxmin, sxmax, symin, symax, szmin, szmax = (float(v) for v in surface_mesh.bounds)
+                else:
+                    sxmin, sxmax, symin, symax, szmin, szmax = vxmin, vxmax, vymin, vymax, vzmin, vzmax
+                wing_span = max(0.2, symax - symin)
+                wing_chord = max(0.05, sxmax - sxmin)
+                x_seed = max(vxmin + 0.05, sxmin - 0.30 * wing_chord)
+                y_lo = max(vymin + 0.05, symin - 0.05 * wing_span)
+                y_hi = min(vymax - 0.05, symax + 0.05 * wing_span)
+                if y_hi <= y_lo:
+                    y_lo, y_hi = vymin + 0.1 * (vymax - vymin), vymax - 0.1 * (vymax - vymin)
+                z_seed = float(np.clip(0.5 * (szmin + szmax) + 0.02 * wing_chord, vzmin + 0.02, vzmax - 0.02))
+                seed_line = pv.Line(
+                    (x_seed, y_lo, z_seed),
+                    (x_seed, y_hi, z_seed),
+                    resolution=max(4, int(n_streamlines) - 1),
+                )
+                sl = norm_vol.streamlines_from_source(
+                    seed_line,
+                    vectors="U",
+                    integration_direction="both",
+                    max_length=max(1.5, 4.0 * max(wing_span, wing_chord)),
+                )
+                if sl.n_cells > 0:
+                    streamlines_mesh = _normalize_cfd_fields(sl, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+        else:
+            source_kind = "surface"
+            surf_raw = dataset if isinstance(dataset, pv.PolyData) else dataset.extract_surface(algorithm="dataset_surface")
+            surface_mesh = _normalize_cfd_fields(surf_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
+
+    fd_cl = _read_scalar_field_data(dataset, "CL")
+    fd_cd = _read_scalar_field_data(dataset, "CD")
+    fd_cm = _read_scalar_field_data(dataset, "Cm")
+    if fd_cl is not None and fd_cd is not None and fd_cm is not None:
+        fd_fin = _read_scalar_field_data(dataset, "finesse")
+        global_metrics = {
+            "CL": fd_cl,
+            "CD": fd_cd,
+            "Cm": fd_cm,
+            "finesse": fd_fin if fd_fin is not None else (fd_cl / fd_cd if fd_cd > 1e-9 else 0.0),
+            "alpha_deg": alpha,
+            "v_inf_ms": u_inf,
+            "p_inf_pa": p_inf,
+            "rho_inf_kg_m3": rho_inf,
+        }
+    else:
+        global_metrics = integrate_surface_forces(
+            surface_mesh,
+            rho_inf_kg_m3=rho_inf,
+            u_inf_ms=u_inf,
+            alpha_deg=alpha,
+            s_ref_m2=s_ref,
+            c_ref_m=c_ref,
+            x_cg_m=xcg,
+        )
+        global_metrics["p_inf_pa"] = p_inf
+
+    scalars = [k for k in ("Cp", "p", "Mach", "U_mag", "tau_w_mag") if k in surface_mesh.point_data]
+    vectors = [k for k in ("U", "wall_friction") if k in surface_mesh.point_data]
+    vol_cells = int(volume_mesh.n_cells) if volume_mesh is not None else 0
+    surf_cells = int(surface_mesh.n_cells) if surface_mesh is not None else 0
+    return CFDFieldDataset(
+        surface_mesh=surface_mesh,
+        streamlines_mesh=streamlines_mesh,
+        volume_mesh=volume_mesh,
+        available_scalars=scalars,
+        available_vectors=vectors,
+        global_metrics=global_metrics,
+        source_path=str(path),
+        source_kind=source_kind,
+        volume_n_cells=vol_cells,
+        surface_n_cells=surf_cells,
+    )
+
+
+def generate_synthetic_cfd_vtu(
+    design: Any,
+    output_path: str | Path | None = None,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float = 0.0,
+    alpha_deg: float = 3.0,
+    v_inf_ms: float = 16.0,
+    altitude_m: float = 100.0,
+    x_cg_m: float | None = None,
+    n_streamlines: int = 26,
+    override_summary: Mapping[str, Any] | None = None,
+) -> pv.UnstructuredGrid:
+    """Generate a lightweight synthetic RANS k-omega SST VTU dataset with skin Cp, friction, and 3D streamlines."""
+    from .aero import isa, profile_cd0
+
+    wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
+        design,
+        mission=mission,
+        param_mode=param_mode,
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+    )
+    pf = planform(wing_design)
+    eff_mission = mission or Mission(
+        thickness_ratio=thickness_ratio,
+        altitude_m=float(altitude_m),
+        v_cruise=float(v_inf_ms),
+    )
+    xcg = float(x_cg_m) if (x_cg_m is not None and np.isfinite(x_cg_m)) else 0.30 * float(pf.c[0])
+
+    # Compute physically calibrated aerodynamic reference metrics via VLM + viscous drag
+    t_inf = 288.15 - 0.0065 * float(altitude_m)
+    p_inf = float(101325.0 * (t_inf / 288.15) ** 5.25588)
+    rho_inf, mu_inf = isa(float(altitude_m))
+    q_inf = 0.5 * rho_inf * float(v_inf_ms) ** 2
+
+    if override_summary is not None and all(k in override_summary for k in ("CL", "CD", "Cm")):
+        cl_target = float(override_summary["CL"])
+        cd_target = float(override_summary["CD"])
+        cm_target = float(override_summary["Cm"])
+    else:
+        airplane = build_airplane_3d(
+            wing_design,
+            mission=eff_mission,
+            winglets=resolved_winglets,
+            dihedral_deg=resolved_dihedral,
+        )
+        airplane.xyz_ref = [xcg, 0.0, 0.0]
+        op = asb.OperatingPoint(
+            atmosphere=asb.Atmosphere(altitude=float(altitude_m)),
+            velocity=float(v_inf_ms),
+            alpha=float(alpha_deg),
+            beta=0.0,
+        )
+        vlm_res = asb.VortexLatticeMethod(
+            airplane=airplane,
+            op_point=op,
+            spanwise_resolution=6,
+            chordwise_resolution=4,
+        ).run()
+        cl_vlm = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
+        cdi_vlm = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
+        cm_vlm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
+        cd0 = float(profile_cd0(pf, eff_mission, float(v_inf_ms))[0])
+        cl_target = 0.94 * cl_vlm
+        cd_target = 1.08 * cd0 + max(0.0, 1.05 * cdi_vlm + 0.0025 * (cl_target**2))
+        cm_target = 0.96 * cm_vlm
+
+    finesse_target = float(cl_target / cd_target) if cd_target > 1e-9 else 0.0
+
+    # Build clean wing surface mesh (including winglets if enabled)
+    surf = build_wing_mesh(
+        wing_design,
+        mission=eff_mission,
+        winglets=resolved_winglets,
+        dihedral_deg=resolved_dihedral,
+        minimum_airfoil_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+    )
+    pts = np.asarray(surf.points, dtype=float)
+    pt_norms = np.asarray(surf.point_data["Normals"], dtype=float)
+    half_span = 0.5 * float(pf.span)
+    y_abs = np.abs(pts[:, 1])
+    y_clamped = np.clip(y_abs, 0.0, half_span)
+    c_loc = np.interp(y_clamped, pf.y, pf.c)
+    x_le_loc = np.interp(y_clamped, pf.y, pf.x_le)
+    xi = np.clip((pts[:, 0] - x_le_loc) / np.maximum(c_loc, 1e-4), 0.0, 1.0)
+
+    ell = np.sqrt(np.clip(1.0 - (y_clamped / max(half_span, 1e-4)) ** 2, 0.05, 1.0))
+    load_scale = max(0.25, abs(cl_target) / 0.35)
+    nz = pt_norms[:, 2]
+    upper_weight = 0.5 * (1.0 + np.tanh(3.5 * nz))
+
+    cp_stag = 0.95 * np.exp(-xi / 0.025)
+    cp_upper = -1.25 * load_scale * ell * (xi**0.25) * np.exp(-2.8 * xi) + 0.22 * (xi**3)
+    cp_lower = 0.32 * load_scale * ell * np.exp(-1.8 * xi) + 0.08 * (1.0 - xi)
+    cp_skin = cp_stag + (1.0 - np.exp(-xi / 0.03)) * (
+        upper_weight * cp_upper + (1.0 - upper_weight) * cp_lower
+    )
+
+    if resolved_winglets is not None and resolved_winglets.enabled:
+        wl_mask = (y_abs > half_span - 1e-4) & (pts[:, 2] > 0.005)
+        wl_side = np.sign(pts[:, 1]) * pt_norms[:, 1]
+        cp_skin[wl_mask] = cp_stag[wl_mask] - 0.38 * load_scale * wl_side[wl_mask] * np.exp(-2.2 * xi[wl_mask])
+
+    p_skin = p_inf + cp_skin * q_inf
+
+    alpha_rad = float(np.radians(alpha_deg))
+    u_dir_inf = np.array([np.cos(alpha_rad), 0.0, np.sin(alpha_rad)], dtype=float)
+    dot_un = np.sum(pt_norms * u_dir_inf[None, :], axis=1, keepdims=True)
+    u_tan = u_dir_inf[None, :] - dot_un * pt_norms
+    u_tan_norm = np.linalg.norm(u_tan, axis=1, keepdims=True)
+    u_tan = np.divide(u_tan, u_tan_norm, out=np.broadcast_to(u_dir_inf, u_tan.shape).copy(), where=u_tan_norm > 1e-8)
+
+    u_mag_skin = float(v_inf_ms) * np.sqrt(np.clip(1.0 - cp_skin, 0.04, 2.5))
+    u_skin = u_tan * u_mag_skin[:, None]
+    re_loc = np.clip(rho_inf * float(v_inf_ms) * c_loc / mu_inf, 1e4, None)
+    cf_loc = 0.058 * (re_loc**-0.2)
+    tau_skin = (0.5 * rho_inf * cf_loc * (u_mag_skin**2))[:, None] * u_tan
+
+    surf.point_data["Cp"] = cp_skin
+    surf.point_data["p"] = p_skin
+    surf.point_data["U"] = u_skin
+    surf.point_data["U_mag"] = u_mag_skin
+    surf.point_data["wall_friction"] = tau_skin
+    surf.point_data["tau_w_mag"] = np.linalg.norm(tau_skin, axis=1)
+    surf.cell_data["region_id"] = np.ones(surf.n_cells, dtype=np.int32)
+
+    # Lightweight 3D velocity grid for realistic streamlines around main wing & winglets
+    xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf.bounds)
+    dx_dom = max(0.4, xmax - xmin)
+    pad_x_up = 0.55 * float(pf.c[0])
+    pad_x_dn = 1.35 * float(pf.c[0])
+    pad_y = 0.18 * float(pf.span)
+    pad_z = max(0.18, 0.25 * float(pf.span))
+
+    nx, ny, nz_grid = 28, 36, 20
+    gx0, gx1 = xmin - pad_x_up, xmax + pad_x_dn
+    gy0, gy1 = ymin - pad_y, ymax + pad_y
+    gz0, gz1 = zmin - pad_z, zmax + pad_z
+    grid = pv.ImageData(
+        dimensions=(nx, ny, nz_grid),
+        spacing=((gx1 - gx0) / (nx - 1), (gy1 - gy0) / (ny - 1), (gz1 - gz0) / (nz_grid - 1)),
+        origin=(gx0, gy0, gz0),
+    )
+    gpts = np.asarray(grid.points, dtype=float)
+    gy_c = np.clip(np.abs(gpts[:, 1]), 0.0, half_span)
+    gx_v = np.interp(gy_c, pf.y, pf.x_le) + 0.25 * np.interp(gy_c, pf.y, pf.c)
+    gz_v = gy_c * float(np.tan(np.radians(resolved_dihedral)))
+
+    dx_v = gpts[:, 0] - gx_v
+    dz_v = gpts[:, 2] - gz_v
+    r2_bound = dx_v**2 + dz_v**2 + (0.08 * float(pf.mac)) ** 2
+    gamma_bound = 0.5 * float(v_inf_ms) * float(pf.mac) * max(0.15, abs(cl_target))
+    span_decay = np.exp(-np.maximum(0.0, np.abs(gpts[:, 1]) - half_span) ** 2 / (0.08 * float(pf.span)) ** 2)
+    u_bound_x = (gamma_bound / (2.0 * np.pi)) * (dz_v / r2_bound) * span_decay
+    u_bound_z = -(gamma_bound / (2.0 * np.pi)) * (dx_v / r2_bound) * span_decay
+
+    # Tip / winglet trailing vortices (Lamb-Oseen) producing 3D tip roll-up
+    tip_x_q = float(pf.x_le[-1]) + 0.25 * float(pf.c[-1])
+    tip_z = half_span * float(np.tan(np.radians(resolved_dihedral)))
+    if resolved_winglets is not None and resolved_winglets.enabled:
+        tip_y = half_span + float(resolved_winglets.height_m) / float(np.tan(np.radians(resolved_winglets.cant_angle_deg)))
+        tip_z += float(resolved_winglets.height_m)
+    else:
+        tip_y = half_span
+    rc2 = (0.055 * float(pf.span)) ** 2
+    gamma_tip = 0.65 * gamma_bound
+    stream_factor = 0.5 * (1.0 + np.tanh((gpts[:, 0] - tip_x_q) / (0.15 * float(pf.mac))))
+
+    dy_r, dz_r = gpts[:, 1] - tip_y, gpts[:, 2] - tip_z
+    r2_r = dy_r**2 + dz_r**2 + rc2
+    dy_l, dz_l = gpts[:, 1] + tip_y, gpts[:, 2] - tip_z
+    r2_l = dy_l**2 + dz_l**2 + rc2
+
+    u_tip_y = stream_factor * (gamma_tip / (2.0 * np.pi)) * (-dz_r / r2_r + dz_l / r2_l)
+    u_tip_z = stream_factor * (gamma_tip / (2.0 * np.pi)) * (dy_r / r2_r - dy_l / r2_l)
+
+    u_grid = np.column_stack(
+        [
+            float(v_inf_ms) * np.cos(alpha_rad) + u_bound_x,
+            u_tip_y,
+            float(v_inf_ms) * np.sin(alpha_rad) + u_bound_z + u_tip_z,
+        ]
+    )
+    grid.point_data["U"] = u_grid
+
+    n_main = max(8, int(round(0.6 * n_streamlines)))
+    n_tip = max(3, int(round(0.2 * n_streamlines)))
+    x_seed_main = xmin - 0.35 * float(pf.c[0])
+    rake_main = pv.Line(
+        (x_seed_main, -0.82 * half_span, 0.015 * float(pf.mac)),
+        (x_seed_main, 0.82 * half_span, 0.015 * float(pf.mac)),
+        resolution=n_main - 1,
+    )
+    rake_right = pv.Line(
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), 0.88 * tip_y, tip_z - 0.06),
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), 1.06 * tip_y, tip_z + 0.04),
+        resolution=n_tip - 1,
+    )
+    rake_left = pv.Line(
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), -1.06 * tip_y, tip_z + 0.04),
+        (float(pf.x_le[-1]) - 0.35 * float(pf.c[-1]), -0.88 * tip_y, tip_z - 0.06),
+        resolution=n_tip - 1,
+    )
+    seeds = pv.merge([rake_main, rake_right, rake_left], merge_points=False)
+    streamlines = grid.streamlines_from_source(
+        seeds,
+        vectors="U",
+        integration_direction="forward",
+        max_length=1.8 * dx_dom + 1.2 * float(pf.c[0]),
+    )
+    sl_pts = np.asarray(streamlines.points, dtype=float)
+    sl_u = np.asarray(streamlines.point_data["U"], dtype=float)
+    sl_umag = np.linalg.norm(sl_u, axis=1)
+    sl_cp = 1.0 - (sl_umag / float(v_inf_ms)) ** 2
+    streamlines.point_data["Cp"] = sl_cp
+    streamlines.point_data["p"] = p_inf + sl_cp * q_inf
+    streamlines.point_data["U_mag"] = sl_umag
+    streamlines.point_data["wall_friction"] = np.zeros_like(sl_u)
+    streamlines.point_data["tau_w_mag"] = np.zeros(len(sl_pts), dtype=float)
+    if "Normals" not in streamlines.point_data:
+        streamlines.point_data["Normals"] = np.tile([0.0, 0.0, 1.0], (len(sl_pts), 1))
+    streamlines.cell_data["region_id"] = np.full(streamlines.n_cells, 2, dtype=np.int32)
+
+    # Keep only aligned point/cell arrays for clean VTU merge
+    keep_point_keys = ("Cp", "p", "U", "U_mag", "wall_friction", "tau_w_mag")
+    surf_clean = surf.copy(deep=True)
+    for k in list(surf_clean.point_data.keys()):
+        if k not in keep_point_keys:
+            del surf_clean.point_data[k]
+    for k in list(surf_clean.cell_data.keys()):
+        if k != "region_id":
+            del surf_clean.cell_data[k]
+
+    sl_clean = streamlines.copy(deep=True)
+    for k in list(sl_clean.point_data.keys()):
+        if k not in keep_point_keys:
+            del sl_clean.point_data[k]
+    for k in list(sl_clean.cell_data.keys()):
+        if k != "region_id":
+            del sl_clean.cell_data[k]
+
+    combined = pv.merge([surf_clean.cast_to_unstructured_grid(), sl_clean.cast_to_unstructured_grid()], merge_points=False)
+    combined.field_data["CL"] = np.array([cl_target], dtype=float)
+    combined.field_data["CD"] = np.array([cd_target], dtype=float)
+    combined.field_data["Cm"] = np.array([cm_target], dtype=float)
+    combined.field_data["finesse"] = np.array([finesse_target], dtype=float)
+    combined.field_data["alpha_deg"] = np.array([float(alpha_deg)], dtype=float)
+    combined.field_data["v_inf_ms"] = np.array([float(v_inf_ms)], dtype=float)
+    combined.field_data["p_inf_pa"] = np.array([p_inf], dtype=float)
+    combined.field_data["rho_inf_kg_m3"] = np.array([rho_inf], dtype=float)
+    combined.field_data["s_ref_m2"] = np.array([float(pf.S)], dtype=float)
+    combined.field_data["c_ref_m"] = np.array([float(pf.mac)], dtype=float)
+    combined.field_data["x_cg_m"] = np.array([xcg], dtype=float)
+
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        combined.save(str(out), binary=True)
+    return combined
+
+
+def _check_and_orient_su2_mesh(
+    su2_path: Path,
+    *,
+    fix_in_place: bool = False,
+) -> dict[str, Any]:
+    """Validate (and optionally fix in place) SU2 tetrahedra signed volumes and boundary face normals."""
+    lines = su2_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    n_lines = len(lines)
+    idx = 0
+
+    points: list[list[float]] = []
+    tet_rows: list[tuple[int, int, int, int, int]] = []  # (line_idx, v0, v1, v2, v3)
+    marker_faces: list[tuple[str, int, int, int, int]] = []  # (tag, line_idx, v0, v1, v2)
+
+    while idx < n_lines:
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("%"):
+            idx += 1
+            continue
+        if stripped.startswith("NELEM="):
+            nelem = int(stripped.split("=", 1)[1].strip().split()[0])
+            for k in range(nelem):
+                li = idx + 1 + k
+                if li >= n_lines:
+                    break
+                parts = lines[li].split()
+                if len(parts) >= 5 and int(parts[0]) == 10:
+                    tet_rows.append((li, int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])))
+            idx += 1 + nelem
+            continue
+        if stripped.startswith("NPOIN="):
+            npoin = int(stripped.split("=", 1)[1].strip().split()[0])
+            for k in range(npoin):
+                li = idx + 1 + k
+                if li >= n_lines:
+                    break
+                parts = lines[li].split()
+                if len(parts) >= 3:
+                    points.append([float(parts[0]), float(parts[1]), float(parts[2])])
+            idx += 1 + npoin
+            continue
+        if stripped.startswith("MARKER_TAG="):
+            tag = stripped.split("=", 1)[1].strip()
+            if idx + 1 < n_lines and lines[idx + 1].strip().startswith("MARKER_ELEMS="):
+                ne_mark = int(lines[idx + 1].strip().split("=", 1)[1].strip().split()[0])
+                for k in range(ne_mark):
+                    li = idx + 2 + k
+                    if li >= n_lines:
+                        break
+                    parts = lines[li].split()
+                    if len(parts) >= 4 and int(parts[0]) == 5:
+                        marker_faces.append((tag, li, int(parts[1]), int(parts[2]), int(parts[3])))
+                idx += 2 + ne_mark
+                continue
+        idx += 1
+
+    if not points or not tet_rows:
+        return {
+            "n_negative_volume_tets": 0,
+            "n_zero_volume_tets": 0,
+            "min_tet_volume": 0.0,
+            "n_misoriented_boundary_faces": 0,
+            "n_reoriented_tets": 0,
+            "n_reoriented_faces": 0,
+        }
+
+    pts_arr = np.asarray(points, dtype=float)
+    tet_idx = np.asarray([[v0, v1, v2, v3] for _, v0, v1, v2, v3 in tet_rows], dtype=np.int64)
+    p0 = pts_arr[tet_idx[:, 0]]
+    p1 = pts_arr[tet_idx[:, 1]]
+    p2 = pts_arr[tet_idx[:, 2]]
+    p3 = pts_arr[tet_idx[:, 3]]
+    signed_vols = np.einsum("ij,ij->i", np.cross(p1 - p0, p2 - p0), p3 - p0) / 6.0
+
+    neg_mask = signed_vols < 0.0
+    zero_mask = signed_vols == 0.0
+    n_reoriented_tets = 0
+
+    if fix_in_place and np.any(neg_mask):
+        for i in np.flatnonzero(neg_mask):
+            li, v0, v1, v2, v3 = tet_rows[int(i)]
+            parts = lines[li].split()
+            parts[2], parts[3] = parts[3], parts[2]
+            ending = "\n" if lines[li].endswith("\n") else ""
+            lines[li] = " ".join(parts) + ending
+            tet_rows[int(i)] = (li, v0, v2, v1, v3)
+            signed_vols[int(i)] = -signed_vols[int(i)]
+            n_reoriented_tets += 1
+        neg_mask = signed_vols < 0.0
+
+    # Map each boundary-touching triangular face to the 4th opposite vertex of its fluid tetrahedron
+    boundary_verts = {v for _, _, a, b, c in marker_faces for v in (a, b, c)}
+    face_to_opp: dict[tuple[int, int, int], int] = {}
+    for _, v0, v1, v2, v3 in tet_rows:
+        if (
+            (v0 in boundary_verts)
+            + (v1 in boundary_verts)
+            + (v2 in boundary_verts)
+            + (v3 in boundary_verts)
+        ) >= 3:
+            for tri, opp in (((v0, v1, v2), v3), ((v0, v1, v3), v2), ((v0, v2, v3), v1), ((v1, v2, v3), v0)):
+                face_to_opp[tuple(sorted(tri))] = opp
+
+    n_misoriented_faces = 0
+    n_reoriented_faces = 0
+    for _tag, li, a, b, c in marker_faces:
+        opp = face_to_opp.get(tuple(sorted((a, b, c))))
+        if opp is None:
+            continue
+        pa, pb, pc, popp = pts_arr[a], pts_arr[b], pts_arr[c], pts_arr[opp]
+        # SU2 expects boundary face normals to point into the fluid domain (toward the opposite tet vertex)
+        dot_inward = float(np.dot(np.cross(pb - pa, pc - pa), popp - pa))
+        if dot_inward <= 0.0:
+            if fix_in_place and dot_inward < 0.0:
+                parts = lines[li].split()
+                parts[2], parts[3] = parts[3], parts[2]
+                ending = "\n" if lines[li].endswith("\n") else ""
+                lines[li] = " ".join(parts) + ending
+                n_reoriented_faces += 1
+            else:
+                n_misoriented_faces += 1
+
+    if fix_in_place and (n_reoriented_tets > 0 or n_reoriented_faces > 0):
+        tmp_path = su2_path.with_suffix(".su2.tmp")
+        tmp_path.write_text("".join(lines), encoding="utf-8")
+        tmp_path.replace(su2_path)
+
+    return {
+        "n_negative_volume_tets": int(np.sum(neg_mask)),
+        "n_zero_volume_tets": int(np.sum(zero_mask)),
+        "min_tet_volume": float(np.min(signed_vols)) if signed_vols.size else 0.0,
+        "n_misoriented_boundary_faces": int(n_misoriented_faces),
+        "n_reoriented_tets": int(n_reoriented_tets),
+        "n_reoriented_faces": int(n_reoriented_faces),
+    }
+
+
+def inspect_su2_mesh(
+    su2_path: str | Path,
+    *,
+    check_orientation: bool = False,
+) -> dict[str, Any]:
+    """Parse an ASCII SU2 mesh header and return element, point, marker, and optional orientation metrics."""
+    path = Path(su2_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Maillage SU2 introuvable : {path}")
+    file_size = int(path.stat().st_size)
+    if file_size <= 0:
+        raise ValueError(f"Le maillage SU2 est vide (0 octet) : {path}")
+
+    ndime = 0
+    nelem = 0
+    npoin = 0
+    nmark = 0
+    markers: dict[str, int] = {}
+    current_tag: str | None = None
+
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("%"):
+                continue
+            if line.startswith("NDIME="):
+                ndime = int(line.split("=", 1)[1].strip())
+            elif line.startswith("NELEM="):
+                nelem = int(line.split("=", 1)[1].strip().split()[0])
+            elif line.startswith("NPOIN="):
+                npoin = int(line.split("=", 1)[1].strip().split()[0])
+            elif line.startswith("NMARK="):
+                nmark = int(line.split("=", 1)[1].strip().split()[0])
+            elif line.startswith("MARKER_TAG="):
+                current_tag = line.split("=", 1)[1].strip()
+                markers.setdefault(current_tag, 0)
+            elif line.startswith("MARKER_ELEMS=") and current_tag is not None:
+                markers[current_tag] = int(line.split("=", 1)[1].strip().split()[0])
+                current_tag = None
+
+    result: dict[str, Any] = {
+        "path": str(path),
+        "file_size_bytes": file_size,
+        "ndime": ndime,
+        "nelem": nelem,
+        "npoin": npoin,
+        "nmark": nmark,
+        "markers": markers,
+    }
+    if check_orientation:
+        result.update(_check_and_orient_su2_mesh(path, fix_in_place=False))
+    return result
+
+
+def _add_farfield_box_geo(
+    gmsh_mod: Any,
+    center: tuple[float, float, float],
+    radius: float,
+    far_size: float,
+) -> list[int]:
+    """Create the six planar faces of the outer fluid farfield box in gmsh.model.geo."""
+    cx, cy, cz = center
+    x0, x1 = cx - radius, cx + radius
+    y0, y1 = cy - radius, cy + radius
+    z0, z1 = cz - radius, cz + radius
+
+    pts = [
+        gmsh_mod.model.geo.addPoint(x, y, z, far_size)
+        for z in (z0, z1)
+        for y in (y0, y1)
+        for x in (x0, x1)
+    ]
+    edges = [
+        gmsh_mod.model.geo.addLine(pts[0], pts[1]),
+        gmsh_mod.model.geo.addLine(pts[1], pts[3]),
+        gmsh_mod.model.geo.addLine(pts[3], pts[2]),
+        gmsh_mod.model.geo.addLine(pts[2], pts[0]),
+        gmsh_mod.model.geo.addLine(pts[4], pts[5]),
+        gmsh_mod.model.geo.addLine(pts[5], pts[7]),
+        gmsh_mod.model.geo.addLine(pts[7], pts[6]),
+        gmsh_mod.model.geo.addLine(pts[6], pts[4]),
+        gmsh_mod.model.geo.addLine(pts[0], pts[4]),
+        gmsh_mod.model.geo.addLine(pts[1], pts[5]),
+        gmsh_mod.model.geo.addLine(pts[3], pts[7]),
+        gmsh_mod.model.geo.addLine(pts[2], pts[6]),
+    ]
+    loops = [
+        [-edges[0], -edges[3], -edges[2], -edges[1]],
+        [edges[4], edges[5], edges[6], edges[7]],
+        [edges[0], edges[9], -edges[4], -edges[8]],
+        [edges[1], edges[10], -edges[5], -edges[9]],
+        [edges[2], edges[11], -edges[6], -edges[10]],
+        [edges[3], edges[8], -edges[7], -edges[11]],
+    ]
+    return [
+        gmsh_mod.model.geo.addPlaneSurface([gmsh_mod.model.geo.addCurveLoop(loop)])
+        for loop in loops
+    ]
+
+
+def generate_volume_mesh(
+    stl_path: str | Path,
+    output_su2_path: str | Path,
+    farfield_radius: float = 10.0,
+    *,
+    wall_mesh_size: float | None = None,
+    farfield_mesh_size: float | None = None,
+    wall_marker: str = "WALL",
+    farfield_marker: str = "FARFIELD",
+    fluid_marker: str = "FLUID",
+    algorithm_3d: int = 1,
+) -> Path:
+    """Generate a 3D CFD tetrahedral fluid volume mesh (.su2) around a watertight wing STL via Gmsh."""
+    import gmsh
+
+    stl = Path(stl_path)
+    if not stl.exists():
+        raise FileNotFoundError(f"Fichier STL introuvable : {stl}")
+    if stl.stat().st_size <= 0:
+        raise ValueError(f"Le fichier STL est vide : {stl}")
+
+    far_factor = float(farfield_radius)
+    if not np.isfinite(far_factor) or far_factor <= 1.0:
+        raise ValueError(f"farfield_radius doit être fini et > 1.0 (reçu {farfield_radius!r}).")
+
+    if not wall_marker or not farfield_marker:
+        raise ValueError("Les marqueurs wall_marker et farfield_marker doivent être non vides.")
+
+    surf_probe = pv.read(str(stl))
+    if surf_probe.n_cells <= 0 or surf_probe.n_points <= 0:
+        raise ValueError(f"Le maillage STL ne contient aucune face valide : {stl}")
+    xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf_probe.bounds)
+    if not all(np.isfinite(v) for v in (xmin, xmax, ymin, ymax, zmin, zmax)):
+        raise ValueError(f"Bornes STL non finies : {stl}")
+
+    center = (0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax))
+    ref_span = max(ymax - ymin, xmax - xmin, zmax - zmin, 1e-3)
+    domain_radius = far_factor * ref_span
+
+    wall_size = (
+        _validate_finite_positive(wall_mesh_size, "wall_mesh_size")
+        if wall_mesh_size is not None
+        else max(0.025 * ref_span, 1e-4)
+    )
+    far_size = (
+        _validate_finite_positive(farfield_mesh_size, "farfield_mesh_size")
+        if farfield_mesh_size is not None
+        else max(0.35 * domain_radius, 5.0 * wall_size)
+    )
+
+    out_path = Path(output_su2_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    was_initialized = bool(gmsh.isInitialized())
+    if not was_initialized:
+        gmsh.initialize(interruptible=False)
+
+    model_name = "droneopt_cfd_volume"
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add(model_name)
+        gmsh.merge(str(stl))
+        gmsh.model.mesh.removeDuplicateNodes()
+
+        wing_surfs = [int(tag) for _dim, tag in gmsh.model.getEntities(2)]
+        if not wing_surfs:
+            raise ValueError(f"Aucune surface 2D importée depuis {stl}")
+
+        far_surfs = _add_farfield_box_geo(gmsh, center, domain_radius, far_size)
+        sl_far = gmsh.model.geo.addSurfaceLoop(far_surfs)
+        sl_wing = gmsh.model.geo.addSurfaceLoop(wing_surfs)
+        fluid_vol = gmsh.model.geo.addVolume([sl_far, sl_wing])
+        gmsh.model.geo.synchronize()
+
+        # Box size field centered tightly on the wing and near wake; expands smoothly to farfield
+        box_field = gmsh.model.mesh.field.add("Box")
+        gmsh.model.mesh.field.setNumber(box_field, "VIn", wall_size)
+        gmsh.model.mesh.field.setNumber(box_field, "VOut", far_size)
+        gmsh.model.mesh.field.setNumber(box_field, "XMin", xmin - 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "XMax", xmax + 0.25 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "YMin", ymin - 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "YMax", ymax + 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "ZMin", zmin - 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "ZMax", zmax + 0.05 * ref_span)
+        gmsh.model.mesh.field.setNumber(box_field, "Thickness", 0.45 * domain_radius)
+        gmsh.model.mesh.field.setAsBackgroundMesh(box_field)
+
+        # Force linear 4-node tetrahedra (SU2 type 10) and quality optimization; Gmsh 4.x has no
+        # Mesh.ReorientVolumeElements option, so orientation of tets & markers is enforced below.
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.Algorithm3D", int(algorithm_3d))
+        gmsh.option.setNumber("Mesh.Optimize", 1)
+        gmsh.option.setNumber("Mesh.OptimizeThreshold", 0.3)
+        gmsh.option.setNumber("Mesh.SaveAll", 0)
+
+        pg_wall = gmsh.model.addPhysicalGroup(2, wing_surfs)
+        gmsh.model.setPhysicalName(2, pg_wall, wall_marker)
+        pg_far = gmsh.model.addPhysicalGroup(2, far_surfs)
+        gmsh.model.setPhysicalName(2, pg_far, farfield_marker)
+        pg_fluid = gmsh.model.addPhysicalGroup(3, [fluid_vol])
+        gmsh.model.setPhysicalName(3, pg_fluid, fluid_marker)
+
+        gmsh.model.mesh.generate(3)
+        # Re-orient outer farfield triangles inward into the fluid domain (matching WALL orientation for SU2)
+        gmsh.model.mesh.reverse([(2, tag) for tag in far_surfs])
+        gmsh.write(str(out_path))
+    finally:
+        try:
+            gmsh.model.remove()
+        except Exception:  # noqa: BLE001
+            pass
+        if not was_initialized and gmsh.isInitialized():
+            gmsh.finalize()
+
+    orient_info = _check_and_orient_su2_mesh(out_path, fix_in_place=True)
+    if (
+        orient_info["n_negative_volume_tets"] > 0
+        or orient_info["n_zero_volume_tets"] > 0
+        or orient_info["n_misoriented_boundary_faces"] > 0
+    ):
+        raise RuntimeError(f"Échec de ré-orientation du maillage SU2 {out_path} : {orient_info}")
+
+    su2_info = inspect_su2_mesh(out_path)
+    if su2_info["nelem"] <= 0 or su2_info["npoin"] <= 0:
+        raise RuntimeError(f"Le maillage SU2 généré ne contient aucun élément : {out_path}")
+    if wall_marker not in su2_info["markers"] or farfield_marker not in su2_info["markers"]:
+        raise RuntimeError(
+            f"Marqueurs attendus ({wall_marker}, {farfield_marker}) absents dans {out_path} : {su2_info['markers']}"
+        )
+    return out_path
+
+
+def build_native_cfd_plotter(
+    vtu_path: str | Path,
+    *,
+    scalar_field: str = "Cp",
+    cmap: str = "coolwarm",
+    show_streamlines: bool = True,
+    show_volume_slice: bool = True,
+    show_axes: bool = True,
+    show_grid: bool = True,
+    off_screen: bool = False,
+    window_size: tuple[int, int] = (1280, 800),
+) -> pv.Plotter:
+    """Build a dedicated high-FPS native PyVista Plotter for dense volumetric CFD results."""
+    if scalar_field not in ALLOWED_CFD_SCALARS:
+        raise ValueError(f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {scalar_field!r}).")
+    if cmap not in ALLOWED_CFD_CMAPS:
+        raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {cmap!r}).")
+
+    configure_headless_vtk(force_off_screen=off_screen)
+    cfd_data = ingest_cfd_vtk(vtu_path)
+    surf = cfd_data.surface_mesh
+
+    active_field = scalar_field if scalar_field in surf.point_data else (
+        cfd_data.available_scalars[0] if cfd_data.available_scalars else None
+    )
+    bar_title = _SCALAR_TITLES.get(active_field or "", active_field or "Champ")
+
+    plotter = pv.Plotter(off_screen=off_screen, window_size=window_size)
+    plotter.set_background("#f7f9fc")
+
+    if active_field is not None:
+        plotter.add_mesh(
+            surf,
+            scalars=active_field,
+            cmap=cmap,
+            smooth_shading=True,
+            specular=0.2,
+            show_scalar_bar=True,
+            scalar_bar_args={"title": bar_title},
+            name="wing_mesh",
+        )
+    else:
+        plotter.add_mesh(surf, color="#3b82f6", smooth_shading=True, name="wing_mesh")
+
+    if (
+        show_volume_slice
+        and cfd_data.volume_mesh is not None
+        and active_field is not None
+        and active_field in cfd_data.volume_mesh.point_data
+    ):
+        xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf.bounds)
+        span = max(0.2, ymax - ymin)
+        chord = max(0.1, xmax - xmin)
+        clip_bounds = (
+            xmin - 0.5 * chord,
+            xmax + 1.5 * chord,
+            ymin - 0.25 * span,
+            ymax + 0.25 * span,
+            zmin - 0.5 * chord,
+            zmax + 0.5 * chord,
+        )
+        near_vol = cfd_data.volume_mesh.clip_box(clip_bounds, invert=False)
+        if near_vol.n_cells > 0:
+            sym_slice = near_vol.slice(normal="y", origin=(0.0, 0.0, 0.0))
+            if sym_slice.n_cells > 0:
+                plotter.add_mesh(
+                    sym_slice,
+                    scalars=active_field,
+                    cmap=cmap,
+                    opacity=0.65,
+                    show_scalar_bar=False,
+                    name="volume_slice_y0",
+                )
+
+    if (
+        show_streamlines
+        and cfd_data.streamlines_mesh is not None
+        and cfd_data.streamlines_mesh.n_cells > 0
+    ):
+        plotter.add_mesh(
+            cfd_data.streamlines_mesh,
+            color="#0284c7",
+            line_width=2.5,
+            show_scalar_bar=False,
+            name="cfd_streamlines",
+        )
+
+    if show_axes:
+        plotter.add_axes(xlabel="X", ylabel="Y", zlabel="Z")
+    if show_grid and surf.n_cells > 0:
+        plotter.show_grid(color="#64748b", font_size=10)
+
+    plotter.view_isometric()
+    plotter.reset_camera()
+    return plotter
+
+
+def launch_native_cfd_viewer(
+    vtu_path: str | Path,
+    *,
+    scalar_field: str = "Cp",
+    cmap: str = "coolwarm",
+    show_streamlines: bool = True,
+    show_volume_slice: bool = True,
+    popen_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Spawn a detached native PyVista desktop window for responsive 60 FPS CFD inspection."""
+    if scalar_field not in ALLOWED_CFD_SCALARS:
+        raise ValueError(f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {scalar_field!r}).")
+    if cmap not in ALLOWED_CFD_CMAPS:
+        raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {cmap!r}).")
+
+    target = Path(vtu_path)
+    if not target.exists():
+        raise FileNotFoundError(f"Source CFD introuvable : {target}")
+    if target.is_dir():
+        picked = select_cfd_result_file(target)
+        if picked is None:
+            raise FileNotFoundError(f"Aucun fichier VTU/VTK valide dans : {target}")
+        resolved = Path(picked["path"])
+    else:
+        resolved = target
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "droneopt.geometry_3d",
+        "--view-vtu",
+        str(resolved),
+        "--scalar",
+        scalar_field,
+        "--cmap",
+        cmap,
+    ]
+    if not show_streamlines:
+        cmd.append("--no-streamlines")
+    if not show_volume_slice:
+        cmd.append("--no-slice")
+
+    project_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYVISTA_OFF_SCREEN="false")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else str(project_root)
+
+    launcher = popen_fn or subprocess.Popen
+    detach_kw = (
+        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+        if sys.platform.startswith("win")
+        else {"start_new_session": True}
+    )
+    proc = launcher(cmd, cwd=str(project_root), env=env, **detach_kw)
+    return {
+        "pid": int(getattr(proc, "pid", 0)),
+        "vtu_path": str(resolved),
+        "command": cmd,
+    }
+
+
+def _main_cli() -> None:
+    """CLI entrypoint for launching the standalone native PyVista CFD window."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Visionneuse 3D PyVista native pour résultats CFD")
+    parser.add_argument("--view-vtu", required=True, help="Chemin du fichier VTU/VTK ou du dossier de cas CFD")
+    parser.add_argument("--scalar", default="Cp", choices=list(ALLOWED_CFD_SCALARS))
+    parser.add_argument("--cmap", default="coolwarm", choices=list(ALLOWED_CFD_CMAPS))
+    parser.add_argument("--no-streamlines", action="store_true")
+    parser.add_argument("--no-slice", action="store_true")
+    args = parser.parse_args()
+
+    plotter = build_native_cfd_plotter(
+        Path(args.view_vtu),
+        scalar_field=args.scalar,
+        cmap=args.cmap,
+        show_streamlines=not args.no_streamlines,
+        show_volume_slice=not args.no_slice,
+        off_screen=False,
+    )
+    plotter.show(title=f"DroneOpt CFD — {Path(args.view_vtu).name}")
+
+
+if __name__ == "__main__":
+    _main_cli()

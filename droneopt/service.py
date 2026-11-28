@@ -1,0 +1,979 @@
+"""Service layer orchestrating configuration, evaluation, compromise analysis, and export.
+
+Keeps all numerical calculations, aerodynamic evaluations, mass-balance accounting,
+and file-system run orchestration out of the Streamlit UI layer (`app.py`).
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .config import (
+    BatteryBay,
+    EFFORT_PRESETS,
+    JobConfig,
+    OBJECTIVES,
+    decode,
+    infer_param_mode,
+    keys_for,
+    planform,
+    update_bounds_from_rows,
+    variables_for,
+    variables_near_bounds,
+)
+from .aero import profile_cd0
+from .cfd_runner import (
+    CFDConfig,
+    allocate_cfd_cpu_cores,
+    detect_cfd_solvers,
+    launch_cfd_case,
+    list_cfd_cases,
+    load_cfd_results,
+    read_cfd_status,
+    read_solver_log_tail,
+    stop_cfd_case,
+)
+from .evaluate import active_constraints, evaluate_design, violated_constraints
+from .geometry import sections_table, wing_triangles, write_stl
+from .geometry_3d import (
+    DEFAULT_MIN_TE_THICKNESS,
+    DEFAULT_WEB_MAX_CELLS,
+    CFDFieldDataset,
+    Viewer3DOptions,
+    build_3d_plotter,
+    build_airplane_3d,
+    build_wing_mesh,
+    export_stl_bytes,
+    ingest_cfd_vtk,
+    launch_native_cfd_viewer,
+    recommend_render_strategy,
+    select_cfd_result_file,
+    select_render_backend,
+    validate_mesh,
+)
+from .plots import METRIC_LABELS
+from .selection import apply_filters, pareto_front, rank_designs
+
+DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
+DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
+
+
+# --------------------------------------------------------------------------- #
+# Configuration & inventaire massique
+# --------------------------------------------------------------------------- #
+def import_job_config_bytes(raw_bytes: bytes) -> JobConfig:
+    """Decode UTF-8 JSON bytes and return a strictly validated JobConfig."""
+    import_data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(import_data, dict):
+        raise ValueError("Le fichier JSON doit contenir un objet de configuration.")
+    return JobConfig.from_dict(import_data)
+
+
+def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
+    """Build display rows for the design-variable bounds editor."""
+    rows: list[dict[str, Any]] = []
+    for v in variables_for(job.param_mode):
+        lo, hi, x0, fr = job.bounds_for(v.key)
+        rows.append(
+            dict(Variable=v.label, Unité=v.unit, Min=lo, Départ=x0, Max=hi, Figé=fr)
+        )
+    return rows
+
+
+def apply_bounds_rows(job: JobConfig, rows: list[dict[str, Any]]) -> list[str]:
+    """Validate and apply edited variable-bounds rows to job."""
+    return update_bounds_from_rows(job, rows)
+
+
+def apply_mass_inventory_rows(job: JobConfig, rows: list[dict[str, Any]]) -> str | None:
+    """Validate and apply edited component-inventory rows; return error message or None."""
+    try:
+        job.mass_breakdown.update_from_rows(rows)
+        job.mission.fixed_mass_kg = job.mass_breakdown.fixed_mass_kg()
+    except (KeyError, TypeError, ValueError) as exc:
+        return str(exc)
+    return None
+
+
+def load_hardware_config_file(job: JobConfig, path: Path) -> None:
+    """Load an external hardware JSON file into job."""
+    job.load_hardware_json(path)
+
+
+def import_hardware_config_bytes(
+    job: JobConfig,
+    raw_bytes: bytes,
+    source_name: str = DEFAULT_HARDWARE_CONFIG_NAME,
+) -> None:
+    """Decode UTF-8 JSON bytes and apply an external hardware configuration to job."""
+    data = json.loads(raw_bytes.decode("utf-8"))
+    job.apply_hardware_dict(data, source_path=source_name)
+
+
+def export_hardware_config_json(job: JobConfig) -> str:
+    """Serialize job's hardware inventory and battery bay to formatted JSON."""
+    return json.dumps(
+        job.mass_breakdown.to_hardware_dict(
+            cg_tolerance_mac=job.constraints.cg_tolerance_mac
+        ),
+        indent=2,
+        ensure_ascii=False,
+    )
+
+
+def save_hardware_config_file(job: JobConfig, path: Path) -> None:
+    """Validate and save job's hardware inventory and battery bay to a JSON file."""
+    job.mass_breakdown.validate()
+    job.mass_breakdown.to_hardware_json(
+        path, cg_tolerance_mac=job.constraints.cg_tolerance_mac
+    )
+
+
+def ensure_battery_bay(job: JobConfig) -> BatteryBay:
+    """Return the configured BatteryBay or initialize a default physical bay."""
+    if job.mass_breakdown.battery_bay is None:
+        bat = job.mass_breakdown.battery
+        job.mass_breakdown.battery_bay = BatteryBay(
+            x_min_m=max(0.0, float(bat.x_min_m) - 0.5 * float(bat.dim_x_m)),
+            x_max_m=float(bat.x_max_m) + 0.5 * float(bat.dim_x_m),
+            width_m=max(0.06, float(bat.dim_y_m) + 0.01),
+            height_m=max(0.035, float(bat.dim_z_m) + 0.005),
+        )
+    return job.mass_breakdown.battery_bay
+
+
+def validate_battery_envelope(job: JobConfig) -> str | None:
+    """Validate battery dimensions, travel bounds, and battery bay fit."""
+    try:
+        job.mass_breakdown.validate()
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Évaluation du design de départ & gestion des runs
+# --------------------------------------------------------------------------- #
+def evaluate_start_design(job: JobConfig) -> dict[str, Any]:
+    """Evaluate the starting design vector and attach violated constraint names."""
+    x_start = job.start()
+    result = evaluate_design(x_start, job)
+    result["violated_constraints"] = (
+        violated_constraints(result["g"]) if result.get("valid") else []
+    )
+    return result
+
+
+def list_run_dirs(runs_root: Path) -> list[Path]:
+    """List optimization-run directories in reverse-creation order."""
+    if not runs_root.exists():
+        return []
+    return sorted(
+        [p for p in runs_root.iterdir() if p.is_dir() and (p / "job.json").exists()],
+        reverse=True,
+    )
+
+
+def list_completed_runs(runs_root: Path) -> list[Path]:
+    """List run directories that have produced an optimization history CSV."""
+    return [d for d in list_run_dirs(runs_root) if (d / "history.csv").exists()]
+
+
+def read_progress(run_dir: Path) -> dict[str, Any] | None:
+    """Read a run's progress JSON if it exists and is valid."""
+    f = run_dir / "progress.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def read_run_log_tail(run_dir: Path, max_chars: int = 1500) -> str:
+    """Return the trailing characters of a run's log.txt if present."""
+    log = run_dir / "log.txt"
+    if not log.exists():
+        return ""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-max_chars:] if text.strip() else ""
+
+
+def parse_progress_metrics(progress: dict[str, Any]) -> dict[str, Any]:
+    """Compute display-ready progress metrics from raw progress.json content."""
+    gen = int(progress.get("gen", 0))
+    n_gen = max(1, int(progress.get("n_gen", 1)))
+    status = str(progress.get("status", ""))
+    detail = status.split(":", 1)[1].strip() if ":" in status else status
+    return {
+        "gen": gen,
+        "n_gen": n_gen,
+        "fraction": min(1.0, gen / n_gen),
+        "evals": int(progress.get("evals", 0)),
+        "n_valid": int(progress.get("n_valid", 0)),
+        "n_feasible": int(progress.get("n_feasible", 0)),
+        "elapsed_min": float(progress.get("elapsed_s", 0.0)) / 60.0,
+        "status": status,
+        "detail": detail,
+    }
+
+
+def launch_optimization_run(
+    job: JobConfig,
+    effort_name: str,
+    runs_root: Path,
+    project_root: Path,
+) -> str:
+    """Apply effort preset, persist job.json, and spawn the background optimizer."""
+    if effort_name in EFFORT_PRESETS:
+        job.apply_effort_preset(effort_name)
+    slug = "".join(ch for ch in job.name.lower() if ch.isalnum())[:20] or "projet"
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    run_dir = runs_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    job.to_json(str(run_dir / "job.json"))
+    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", PYTHONPATH=str(project_root))
+    with open(run_dir / "log.txt", "w", encoding="utf-8") as log_file:
+        subprocess.Popen(
+            [sys.executable, "-m", "droneopt.run", str(run_dir / "job.json"), str(run_dir)],
+            cwd=str(project_root),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return run_id
+
+
+def request_stop_run(run_dir: Path) -> None:
+    """Write the STOP sentinel file to gracefully stop an active run."""
+    (run_dir / "STOP").write_text("stop", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# Analyse des compromis (Pareto, sélection, ré-évaluation)
+# --------------------------------------------------------------------------- #
+SLIDER_METRICS = (
+    "endurance_min",
+    "vstall_ms",
+    "vmax_ms",
+    "mass_kg",
+    "span_m",
+    "static_margin_pct",
+)
+
+
+def load_run_analysis(run_dir: Path, hist: pd.DataFrame) -> dict[str, Any]:
+    """Prepare Pareto front, baseline design, and infeasible diagnostics for a run."""
+    rjob = JobConfig.from_json(str(run_dir / "job.json"))
+    history_param_mode = infer_param_mode(hist.columns, rjob.param_mode)
+    if history_param_mode != rjob.param_mode:
+        rjob.param_mode = history_param_mode
+    run_var_keys = keys_for(history_param_mode)
+    base_row = hist.iloc[0].to_dict() if len(hist) else None
+    base_valid = bool(base_row and base_row.get("valid"))
+    base_x = (
+        np.array([base_row[k] for k in run_var_keys], dtype=float)
+        if base_row and all(k in base_row for k in run_var_keys)
+        else None
+    )
+
+    feasible = hist[hist["feasible"]]
+    infeasible_info: dict[str, Any] = {"best_gmax": None, "top_errors": []}
+    if feasible.empty:
+        if "gmax" in hist and len(hist):
+            valid = hist[hist["valid"]]
+            if len(valid):
+                best_row = valid.sort_values("gmax").iloc[0]
+                infeasible_info["best_gmax"] = round(float(best_row["gmax"]), 3)
+            errs = hist[~hist["valid"]]["error"].dropna().value_counts().head(3)
+            infeasible_info["top_errors"] = [(str(e), int(n)) for e, n in errs.items()]
+        return {
+            "run_dir": run_dir,
+            "job": rjob,
+            "hist": hist,
+            "run_var_keys": run_var_keys,
+            "base_row": base_row,
+            "base_valid": base_valid,
+            "base_x": base_x,
+            "feasible": feasible,
+            "front": pd.DataFrame(),
+            "infeasible_info": infeasible_info,
+            "slider_ranges": [],
+        }
+
+    front = pareto_front(hist, rjob.objectives)
+    slider_ranges: list[dict[str, Any]] = []
+    for key in SLIDER_METRICS:
+        lab, unit, _ = METRIC_LABELS.get(key, (key, "", 2))
+        lo_all, hi_all = float(front[key].min()), float(front[key].max())
+        if hi_all - lo_all < 1e-9:
+            continue
+        slider_ranges.append(
+            {
+                "key": key,
+                "label": f"{lab} ({unit})" if unit else lab,
+                "lo": lo_all,
+                "hi": hi_all,
+            }
+        )
+
+    return {
+        "run_dir": run_dir,
+        "job": rjob,
+        "hist": hist,
+        "run_var_keys": run_var_keys,
+        "base_row": base_row,
+        "base_valid": base_valid,
+        "base_x": base_x,
+        "feasible": feasible,
+        "front": front,
+        "infeasible_info": infeasible_info,
+        "slider_ranges": slider_ranges,
+    }
+
+
+def select_compromise(
+    analysis: dict[str, Any],
+    weights: dict[str, float],
+    method: str,
+    limits: dict[str, tuple[float, float]],
+) -> dict[str, Any] | None:
+    """Filter Pareto front, rank designs, recompute VLM/mass balance, and format outputs."""
+    front: pd.DataFrame = analysis["front"]
+    sel = apply_filters(front, limits)
+    if sel.empty:
+        return None
+
+    rjob: JobConfig = analysis["job"]
+    objs = rjob.objectives
+    run_var_keys: list[str] = analysis["run_var_keys"]
+    base_row = analysis["base_row"]
+    base_valid: bool = analysis["base_valid"]
+    feasible: pd.DataFrame = analysis["feasible"]
+
+    ranked = rank_designs(sel, objs, weights, method)
+    best = ranked.iloc[0].to_dict()
+    chosen_x = np.array([best[k] for k in run_var_keys], dtype=float)
+    recomputed = evaluate_design(chosen_x, rjob)
+
+    endurance_delta_pct: float | None = None
+    if base_valid and base_row and base_row.get("endurance_min"):
+        endurance_delta_pct = (
+            float(best["endurance_min"]) / float(base_row["endurance_min"]) - 1.0
+        ) * 100.0
+
+    mass_inventory_rows: list[dict[str, Any]] = []
+    battery_travel_m: tuple[float, float] | None = None
+    if rjob.mass_breakdown.enabled:
+        mass_inventory_rows = rjob.mass_breakdown.to_rows(
+            battery_x_override_m=recomputed.get("battery_x_opt_m")
+        )
+        battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
+        if rjob.winglets.enabled:
+            plan = planform(decode(chosen_x, rjob.param_mode))
+            for comp in rjob.winglets.components(
+                float(plan["c"][-1]),
+                float(plan["x_le"][-1]),
+                float(plan["span"]) / 2.0,
+            ):
+                mass_inventory_rows.append(
+                    {
+                        "Composant": comp.name,
+                        "Masse (kg)": comp.mass_kg,
+                        "X (m)": comp.x_m,
+                        "Y (m)": comp.y_m,
+                        "Z (m)": comp.z_m,
+                    }
+                )
+
+    near_bounds = variables_near_bounds(rjob, chosen_x)
+    active = active_constraints(recomputed["g"])
+    degrades_endurance = bool(
+        base_valid
+        and base_row is not None
+        and float(best["endurance_min"]) < float(base_row["endurance_min"])
+    )
+
+    axes = [OBJECTIVES[k]["metric"] for k in objs]
+    ax_opts = list(METRIC_LABELS)
+    feasible_sample = feasible.sample(min(1500, len(feasible)), random_state=0)
+
+    top = ranked.head(5)
+    show = ["rang"] + [OBJECTIVES[k]["metric"] for k in objs] + [
+        "mass_kg",
+        "span_m",
+        "area_m2",
+        "aspect_ratio",
+    ]
+    show = list(dict.fromkeys(show))
+    top_df = top[show].rename(
+        columns={k: METRIC_LABELS[k][0] if k in METRIC_LABELS else k for k in show}
+    ).round(2)
+
+    return {
+        "sel": sel,
+        "ranked": ranked,
+        "best": best,
+        "chosen_x": chosen_x,
+        "chosen_state": {
+            "best": best,
+            "run": analysis["run_dir"].name,
+            "x": [float(v) for v in chosen_x],
+            "job": rjob.to_dict(),
+        },
+        "recomputed": recomputed,
+        "endurance_delta_pct": endurance_delta_pct,
+        "mass_inventory_rows": mass_inventory_rows,
+        "battery_travel_m": battery_travel_m,
+        "near_bounds": near_bounds,
+        "active_constraints": active,
+        "degrades_endurance": degrades_endurance,
+        "default_axes": {
+            "opts": ax_opts,
+            "x_idx": ax_opts.index(axes[0]),
+            "y_idx": ax_opts.index(axes[1]),
+            "c_idx": ax_opts.index(axes[min(2, len(axes) - 1)]),
+        },
+        "feasible_sample": feasible_sample,
+        "top_df": top_df,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Préparation de l'export (JSON, CSV, STL)
+# --------------------------------------------------------------------------- #
+def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, Any]:
+    """Generate JSON, CAD section CSV, and STL mesh bytes for the selected design."""
+    x = np.array(chosen["x"], dtype=float)
+    rjob = JobConfig.from_dict(chosen["job"])
+    best = chosen["best"]
+
+    design_json = json.dumps(
+        {
+            "variables": {k: float(v) for k, v in zip(keys_for(rjob.param_mode), x)},
+            "metriques": {
+                k: (None if (isinstance(v, float) and not np.isfinite(v)) else v)
+                for k, v in best.items()
+                if k in METRIC_LABELS or k in ("static_margin_pct", "x_cg_m", "x_np_m")
+            },
+            "mission": rjob.mission.__dict__,
+            "contraintes": rjob.constraints.__dict__,
+        },
+        indent=2,
+        ensure_ascii=False,
+        default=float,
+    )
+    secs_df = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
+    stl_path = runs_root / chosen["run"] / "aile.stl"
+    write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
+    return {
+        "design_json": design_json,
+        "sections_df": secs_df,
+        "sections_csv": secs_df.to_csv(index=False),
+        "stl_bytes": stl_path.read_bytes(),
+        "cg_mm": float(best["x_cg_m"]) * 1000.0,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Visionneuse 3D interactive & export STL PyVista
+# --------------------------------------------------------------------------- #
+def build_viewer_3d_options(
+    *,
+    wireframe: bool = False,
+    show_axes: bool = True,
+    show_cg: bool = True,
+    show_np: bool = True,
+    minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    dihedral_deg: float = 0.0,
+    show_cp: bool = False,
+    scalar_field: str = "Cp",
+    show_streamlines: bool = False,
+    show_friction_vectors: bool = False,
+    cmap: str = "coolwarm",
+    show_grid: bool = True,
+) -> Viewer3DOptions:
+    """Construct validated 3D viewer rendering options."""
+    return Viewer3DOptions(
+        wireframe=wireframe,
+        show_axes=show_axes,
+        show_cg=show_cg,
+        show_np=show_np,
+        minimum_te_thickness=minimum_te_thickness,
+        dihedral_deg=dihedral_deg,
+        show_cp=show_cp,
+        scalar_field=scalar_field,
+        show_streamlines=show_streamlines,
+        show_friction_vectors=show_friction_vectors,
+        cmap=cmap,
+        show_grid=show_grid,
+    )
+
+
+def list_available_cfd_results(
+    cases_root: Path,
+    sample_vtu_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Discover CFD result files, prioritizing flow.vtu over surface_flow.vtu in each case."""
+    entries: list[dict[str, Any]] = []
+    if sample_vtu_path is not None and Path(sample_vtu_path).is_file():
+        sp = Path(sample_vtu_path)
+        entries.append(
+            {
+                "label": f"Échantillon intégré ({sp.name})",
+                "path": sp,
+                "kind": "hybrid",
+                "case_dir": None,
+                "companion_surface_path": None,
+                "file_size_bytes": int(sp.stat().st_size),
+            }
+        )
+
+    for cdir in list_cfd_cases(cases_root):
+        picked = select_cfd_result_file(cdir / "results")
+        if picked is None:
+            continue
+        kind_desc = {
+            "volume": f"Volumique 3D ({Path(picked['path']).name})",
+            "surface": f"Surface ({Path(picked['path']).name})",
+            "hybrid": Path(picked["path"]).name,
+        }.get(picked["kind"], Path(picked["path"]).name)
+        entries.append(
+            {
+                "label": f"Calcul CFD : {cdir.name} — {kind_desc}",
+                "path": Path(picked["path"]),
+                "kind": picked["kind"],
+                "case_dir": cdir,
+                "companion_surface_path": picked.get("companion_surface_path"),
+                "file_size_bytes": int(picked["file_size_bytes"]),
+            }
+        )
+    return entries
+
+
+def open_native_cfd_viewer(
+    vtu_source: Path | str,
+    *,
+    scalar_field: str = "Cp",
+    cmap: str = "coolwarm",
+    show_streamlines: bool = True,
+    show_volume_slice: bool = True,
+) -> dict[str, Any]:
+    """Launch a detached native PyVista desktop window for responsive 60 FPS CFD exploration."""
+    return launch_native_cfd_viewer(
+        vtu_source,
+        scalar_field=scalar_field,
+        cmap=cmap,
+        show_streamlines=show_streamlines,
+        show_volume_slice=show_volume_slice,
+    )
+
+
+def load_cfd_postprocessing_data(
+    vtu_source: Path | str | bytes,
+    *,
+    job: JobConfig,
+    chosen: dict[str, Any] | None = None,
+    source: str = "auto",
+) -> CFDFieldDataset:
+    """Ingest a VTK/VTU path or uploaded file bytes into a normalized CFDFieldDataset."""
+    if chosen is not None and source in {"auto", "chosen"}:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        x_cg = float(chosen.get("best", {}).get("x_cg_m", float("nan")))
+    else:
+        x = job.start()
+        rjob = job
+        x_cg = float("nan")
+
+    pf = planform(decode(x, rjob.param_mode))
+    if not np.isfinite(x_cg):
+        x_cg = 0.30 * float(pf.c[0])
+
+    if isinstance(vtu_source, (bytes, bytearray)):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir) / "uploaded_cfd.vtu"
+            tmp_path.write_bytes(bytes(vtu_source))
+            return ingest_cfd_vtk(
+                tmp_path,
+                s_ref_m2=float(pf.S),
+                c_ref_m=float(pf.mac),
+                x_cg_m=x_cg,
+            )
+
+    return ingest_cfd_vtk(
+        vtu_source,
+        s_ref_m2=float(pf.S),
+        c_ref_m=float(pf.mac),
+        x_cg_m=x_cg,
+    )
+
+
+def build_vlm_vs_cfd_comparison(
+    job: JobConfig,
+    chosen: dict[str, Any] | None = None,
+    *,
+    cfd_metrics: Mapping[str, Any],
+    source: str = "auto",
+) -> dict[str, Any]:
+    """Compute VLM aerodynamic coefficients at the CFD operating point and build a comparison table."""
+    import aerosandbox as asb
+
+    if chosen is not None and source in {"auto", "chosen"}:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        best = chosen.get("best") or {}
+        x_cg = float(best.get("x_cg_m", float("nan")))
+    else:
+        x = job.start()
+        rjob = job
+        x_cg = float("nan")
+
+    wing_design = decode(x, rjob.param_mode)
+    pf = planform(wing_design)
+    if not np.isfinite(x_cg):
+        x_cg = float(cfd_metrics.get("x_cg_m", 0.30 * float(pf.c[0])))
+
+    alpha_deg = float(cfd_metrics.get("alpha_deg", 3.0))
+    v_inf_ms = float(cfd_metrics.get("v_inf_ms", rjob.mission.v_cruise))
+    altitude_m = float(cfd_metrics.get("altitude_m", rjob.mission.altitude_m))
+
+    airplane = build_airplane_3d(
+        wing_design,
+        mission=rjob.mission,
+        winglets=rjob.winglets,
+    )
+    airplane.xyz_ref = [x_cg, 0.0, 0.0]
+
+    op = asb.OperatingPoint(
+        atmosphere=asb.Atmosphere(altitude=altitude_m),
+        velocity=v_inf_ms,
+        alpha=alpha_deg,
+        beta=float(cfd_metrics.get("beta_deg", 0.0)),
+    )
+    vlm_res = asb.VortexLatticeMethod(
+        airplane=airplane,
+        op_point=op,
+        spanwise_resolution=rjob.resolution.spanwise,
+        chordwise_resolution=rjob.resolution.chordwise,
+    ).run()
+    vlm_cl = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
+    vlm_cdi = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
+    vlm_cd0 = float(profile_cd0(pf, rjob.mission, v_inf_ms)[0])
+    vlm_cd = vlm_cd0 + vlm_cdi
+    vlm_cm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
+    vlm_finesse = float(vlm_cl / vlm_cd) if vlm_cd > 1e-9 else 0.0
+
+    cfd_cl = float(cfd_metrics.get("CL", float("nan")))
+    cfd_cd = float(cfd_metrics.get("CD", float("nan")))
+    cfd_cm = float(cfd_metrics.get("Cm", float("nan")))
+    cfd_finesse = float(
+        cfd_metrics.get(
+            "finesse",
+            cfd_cl / cfd_cd if (np.isfinite(cfd_cl) and np.isfinite(cfd_cd) and cfd_cd > 1e-9) else float("nan"),
+        )
+    )
+
+    def _row(label: str, vlm_val: float, cfd_val: float, digits: int) -> dict[str, Any]:
+        diff_abs = cfd_val - vlm_val if (np.isfinite(vlm_val) and np.isfinite(cfd_val)) else float("nan")
+        diff_pct = (
+            (diff_abs / abs(vlm_val)) * 100.0
+            if (np.isfinite(diff_abs) and abs(vlm_val) > 1e-6)
+            else float("nan")
+        )
+        return {
+            "Grandeur": label,
+            "VLM": round(vlm_val, digits) if np.isfinite(vlm_val) else None,
+            "CFD (RANS)": round(cfd_val, digits) if np.isfinite(cfd_val) else None,
+            "Écart absolu": round(diff_abs, digits) if np.isfinite(diff_abs) else None,
+            "Écart relatif (%)": round(diff_pct, 1) if np.isfinite(diff_pct) else None,
+        }
+
+    comparison_df = pd.DataFrame(
+        [
+            _row("Portance (CL)", vlm_cl, cfd_cl, 4),
+            _row("Traînée (CD)", vlm_cd, cfd_cd, 5),
+            _row("Finesse (L/D)", vlm_finesse, cfd_finesse, 2),
+            _row("Moment de tangage (Cm)", vlm_cm, cfd_cm, 4),
+        ]
+    )
+    return {
+        "comparison_df": comparison_df,
+        "vlm_metrics": {
+            "CL": vlm_cl,
+            "CD": vlm_cd,
+            "CD0": vlm_cd0,
+            "CDi": vlm_cdi,
+            "Cm": vlm_cm,
+            "finesse": vlm_finesse,
+            "alpha_deg": alpha_deg,
+            "v_inf_ms": v_inf_ms,
+        },
+        "cfd_metrics": {
+            "CL": cfd_cl,
+            "CD": cfd_cd,
+            "Cm": cfd_cm,
+            "finesse": cfd_finesse,
+            "alpha_deg": alpha_deg,
+            "v_inf_ms": v_inf_ms,
+        },
+    }
+
+
+def prepare_3d_viewer_context(
+    job: JobConfig,
+    chosen: dict[str, Any] | None = None,
+    start_eval: dict[str, Any] | None = None,
+    *,
+    source: str = "auto",
+    options: Viewer3DOptions | None = None,
+    vtu_source: Path | str | bytes | None = None,
+    include_cfd_comparison: bool = False,
+) -> dict[str, Any]:
+    """Build the 3D PyVista scene, mesh quality report, CFD overlays, comparison table, and STL bytes."""
+    if source not in {"auto", "chosen", "start"}:
+        raise ValueError(f"Source de géométrie 3D invalide : {source!r}.")
+
+    opts = options or Viewer3DOptions()
+    has_chosen = chosen is not None
+
+    if chosen is not None and source in {"auto", "chosen"}:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        best = chosen.get("best") or {}
+        x_cg_m = float(best.get("x_cg_m", float("nan")))
+        x_np_m = float(best.get("x_np_m", float("nan")))
+        markers_source = "vlm" if (np.isfinite(x_cg_m) and np.isfinite(x_np_m)) else "estimate"
+        source_used = "chosen"
+        design_label = f"Design retenu ({chosen.get('run', rjob.name)})"
+        file_name = "aile_retenue.stl"
+    else:
+        x = job.start()
+        rjob = job
+        source_used = "start"
+        design_label = f"Design de départ ({rjob.name})"
+        file_name = "aile_depart.stl"
+        if (
+            start_eval
+            and start_eval.get("valid")
+            and np.isfinite(start_eval.get("x_cg_m", float("nan")))
+            and np.isfinite(start_eval.get("x_np_m", float("nan")))
+        ):
+            x_cg_m = float(start_eval["x_cg_m"])
+            x_np_m = float(start_eval["x_np_m"])
+            markers_source = "vlm"
+        else:
+            x_cg_m = float("nan")
+            x_np_m = float("nan")
+            markers_source = "estimate"
+
+    pf = planform(decode(x, rjob.param_mode))
+    if markers_source == "estimate" or not (np.isfinite(x_cg_m) and np.isfinite(x_np_m)):
+        x_np_m = float(pf.x_mac_le + 0.25 * pf.mac)
+        x_cg_m = float(x_np_m - rjob.constraints.sm_min * pf.mac)
+        markers_source = "estimate"
+
+    static_margin_est_pct = float((x_np_m - x_cg_m) / pf.mac * 100.0)
+    mesh = build_wing_mesh(
+        x,
+        mission=rjob.mission,
+        param_mode=rjob.param_mode,
+        winglets=rjob.winglets,
+        dihedral_deg=opts.dihedral_deg,
+        minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
+    )
+    mesh_report = validate_mesh(mesh)
+    cg_xyz = (x_cg_m, 0.0, 0.0)
+    np_xyz = (x_np_m, 0.0, 0.0)
+
+    cfd_data: CFDFieldDataset | None = None
+    needs_cfd = (
+        opts.show_cp
+        or opts.show_streamlines
+        or opts.show_friction_vectors
+        or include_cfd_comparison
+    )
+    if needs_cfd and vtu_source is not None:
+        vtu_exists = (
+            isinstance(vtu_source, (bytes, bytearray))
+            or Path(vtu_source).exists()
+        )
+        if vtu_exists:
+            cfd_data = load_cfd_postprocessing_data(
+                vtu_source,
+                job=rjob,
+                chosen=chosen,
+                source=source_used,
+            )
+
+    comparison: dict[str, Any] | None = None
+    if include_cfd_comparison and cfd_data is not None:
+        comparison = build_vlm_vs_cfd_comparison(
+            rjob,
+            chosen if source_used == "chosen" else None,
+            cfd_metrics=cfd_data.global_metrics,
+            source=source_used,
+        )
+
+    plotter = build_3d_plotter(
+        mesh,
+        options=opts,
+        cg_xyz=cg_xyz,
+        np_xyz=np_xyz,
+        cfd_data=cfd_data,
+    )
+    stl_bytes = export_stl_bytes(mesh, minimum_TE_thickness=opts.minimum_te_thickness)
+
+    active_cells = (
+        cfd_data.volume_n_cells
+        if (cfd_data is not None and cfd_data.volume_n_cells > 0)
+        else (cfd_data.surface_n_cells if cfd_data is not None else int(mesh_report["n_cells"]))
+    )
+    render_strategy = recommend_render_strategy(active_cells, threshold=DEFAULT_WEB_MAX_CELLS)
+    cfd_source_info = (
+        {
+            "source_path": cfd_data.source_path,
+            "source_kind": cfd_data.source_kind,
+            "volume_n_cells": cfd_data.volume_n_cells,
+            "surface_n_cells": cfd_data.surface_n_cells,
+            "available_scalars": list(cfd_data.available_scalars),
+        }
+        if cfd_data is not None
+        else None
+    )
+
+    winglet_diagnostic: dict[str, Any] | None = None
+    if rjob.winglets.enabled:
+        tip_chord_m = float(pf.c[-1])
+        winglet_diagnostic = {
+            "tip_chord_m": tip_chord_m,
+            "winglet_root_chord_m": tip_chord_m,
+            "winglet_tip_chord_m": tip_chord_m * float(rjob.winglets.taper_ratio),
+            "cant_angle_deg": float(rjob.winglets.cant_angle_deg),
+            "toe_in_deg": float(rjob.winglets.toe_in_deg),
+            "height_m": float(rjob.winglets.height_m),
+            "n_connected_components": int(mesh_report["n_connected_components"]),
+        }
+
+    return {
+        "plotter": plotter,
+        "stl_bytes": stl_bytes,
+        "file_name": file_name,
+        "mesh_report": mesh_report,
+        "render_strategy": render_strategy,
+        "cfd_source_info": cfd_source_info,
+        "winglet_diagnostic": winglet_diagnostic,
+        "design_label": design_label,
+        "source_used": source_used,
+        "has_chosen": has_chosen,
+        "cg_xyz": cg_xyz,
+        "np_xyz": np_xyz,
+        "x_cg_m": x_cg_m,
+        "x_np_m": x_np_m,
+        "static_margin_est_pct": static_margin_est_pct,
+        "markers_source": markers_source,
+        "cfd_data": cfd_data,
+        "cfd_metrics": comparison["cfd_metrics"] if comparison else None,
+        "vlm_metrics": comparison["vlm_metrics"] if comparison else None,
+        "comparison_df": comparison["comparison_df"] if comparison else pd.DataFrame(),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Soufflerie numérique asynchrone (CFD RANS k-omega SST)
+# --------------------------------------------------------------------------- #
+def detect_available_cfd_solvers() -> dict[str, Any]:
+    """Return local availability of SU2_CFD, simpleFoam, Docker/WSL2, and meshing tools."""
+    return detect_cfd_solvers().to_dict()
+
+
+def get_runtime_environment_summary() -> dict[str, Any]:
+    """Return multi-OS CFD solver availability, PyVista GPU/headless backend, and CPU core budget."""
+    total_cores = os.cpu_count() or 1
+    return {
+        "solvers": detect_cfd_solvers().to_dict(),
+        "render_backend": select_render_backend(force_off_screen=True).to_dict(),
+        "recommended_cfd_cores": allocate_cfd_cpu_cores(0, cpu_count=total_cores),
+        "total_cpu_cores": int(total_cores),
+    }
+
+
+def launch_cfd_simulation(
+    job: JobConfig,
+    chosen: dict[str, Any] | None,
+    *,
+    cases_root: Path,
+    design_id: str,
+    v_inf_ms: float | None = None,
+    alpha_deg: float = 3.0,
+    beta_deg: float = 0.0,
+    max_iterations: int = 400,
+    preferred_solver: str = "auto",
+    n_procs: int = 0,
+    fallback_step_delay_s: float = 0.01,
+) -> dict[str, Any]:
+    """Launch an asynchronous CFD case for the chosen or starting wing design."""
+    if chosen is not None:
+        x = np.array(chosen["x"], dtype=float)
+        rjob = JobConfig.from_dict(chosen["job"])
+        x_cg = chosen.get("best", {}).get("x_cg_m")
+    else:
+        x = job.start()
+        rjob = job
+        x_cg = None
+
+    speed = float(v_inf_ms) if v_inf_ms is not None else float(rjob.mission.v_cruise)
+    cfg = CFDConfig(
+        design_id=design_id,
+        v_inf_ms=speed,
+        alpha_deg=float(alpha_deg),
+        beta_deg=float(beta_deg),
+        altitude_m=float(rjob.mission.altitude_m),
+        max_iterations=int(max_iterations),
+        preferred_solver=preferred_solver,  # type: ignore[arg-type]
+        n_procs=int(n_procs),
+    )
+    return launch_cfd_case(
+        x,
+        cfg,
+        cases_root=cases_root,
+        mission=rjob.mission,
+        param_mode=rjob.param_mode,
+        winglets=rjob.winglets,
+        x_cg_m=float(x_cg) if x_cg is not None and np.isfinite(x_cg) else None,
+        fallback_step_delay_s=fallback_step_delay_s,
+    )
+
+
+def get_cfd_simulation_status(case_dir: Path) -> dict[str, Any]:
+    """Return status metrics and trailing solver.log lines for a CFD case."""
+    status = read_cfd_status(case_dir)
+    status["log_tail"] = read_solver_log_tail(case_dir)
+    return status
+
+
+def stop_cfd_simulation(case_dir: Path) -> None:
+    """Request clean termination of an active CFD simulation."""
+    stop_cfd_case(case_dir)
+
+
+def get_cfd_simulation_results(case_dir: Path) -> dict[str, Any] | None:
+    """Load summary, convergence, and polar data for a completed CFD case."""
+    return load_cfd_results(case_dir)
+
+
+def list_cfd_case_dirs(cases_root: Path) -> list[Path]:
+    """List prepared CFD case directories under cases_root."""
+    return list_cfd_cases(cases_root)

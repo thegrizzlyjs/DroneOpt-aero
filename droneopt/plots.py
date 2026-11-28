@@ -22,6 +22,9 @@ METRIC_LABELS: dict[str, tuple[str, str, int]] = {
     "wing_loading_Npm2": ("Charge alaire", "N/m²", 1),
     "CL_cruise": ("CL de croisière", "", 3),
     "alpha_trim_deg": ("Incidence de trim", "°", 2),
+    "cm_trim": ("Cm au trim", "", 4),
+    "cnb": ("Cn_beta", "", 3),
+    "cl_ratio_max_cruise": ("cl/clmax maximal en croisière", "", 3),
     "finesse": ("Finesse L/D", "", 1),
     "oswald": ("Facteur d'Oswald", "", 2),
     "power_W": ("Puissance électrique en croisière", "W", 1),
@@ -32,6 +35,7 @@ METRIC_LABELS: dict[str, tuple[str, str, int]] = {
     "CLmax_wing": ("CLmax de l'aile (estimé)", "", 2),
     "static_margin_pct": ("Marge statique", "% CMA", 1),
     "x_cg_frac_root": ("Position du CG / corde d'emplanture", "", 2),
+    "battery_x_opt_m": ("Position batterie optimale", "m", 3),
 }
 
 

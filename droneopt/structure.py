@@ -42,6 +42,7 @@ def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
     t = mission.thickness_ratio
     y = np.linspace(0.0, h, 81)
     c = np.interp(y, plan["y"], plan["c"])
+    x_le = np.interp(y, plan["y"], plan["x_le"])
     S = plan["S"]
 
     # Peau + nervures
@@ -69,11 +70,27 @@ def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
     m_web = mission.web_fraction * m_caps
     m_misc = mission.misc_fraction * (m_skin + m_caps + m_web)
     total = m_skin + m_caps + m_web + m_misc
+    skin_line_mass = mission.skin_density_kg_m2 * 4.0 * (1.0 + 0.25 * t) * c
+    caps_line_mass = (
+        mission.spar_knockdown * mission.cap_density * 4.0 * area
+    )
+    web_line_mass = mission.web_fraction * caps_line_mass
+    misc_line_mass = mission.misc_fraction * (skin_line_mass + caps_line_mass + web_line_mass)
+    line_mass = skin_line_mass + caps_line_mass + web_line_mass + misc_line_mass
+    x_centroid = x_le + 0.4 * c
+    cg_x = trapz(x_centroid * line_mass, y) / trapz(line_mass, y)
+    ixx_cg = float(trapz(line_mass * y**2, y))
+    iyy_cg = float(trapz(line_mass * (x_centroid - cg_x) ** 2, y))
+    izz_cg = float(ixx_cg + iyy_cg)
     return dict(total=total, skin=m_skin, caps=m_caps, web=m_web, misc=m_misc,
-                root_moment_Nm=float(moment[0]))
+                root_moment_Nm=float(moment[0]), cg_x_m=float(cg_x), cg_y_m=0.0, cg_z_m=0.0,
+                Ixx_cg_kg_m2=ixx_cg, Iyy_cg_kg_m2=iyy_cg, Izz_cg_kg_m2=izz_cg)
 
 
-def converge_mass(plan: dict, mission: Mission, n_iter: int = 8) -> tuple[float, dict]:
+def converge_mass(plan: dict, mission: Mission, n_iter: int = 8,
+                  fixed_mass_kg: float | None = None,
+                  structure_mass_override_kg: float | None = None,
+                  structure_cg_m: tuple[float, float, float] | None = None) -> tuple[float, dict]:
     """Solve the fixed-point relation between aircraft mass and wing structural mass.
 
     Args:
@@ -85,11 +102,28 @@ def converge_mass(plan: dict, mission: Mission, n_iter: int = 8) -> tuple[float,
         The converged total mass and final structural-mass dictionary.
     """
     assert n_iter >= 1
-    m = mission.fixed_mass_kg + 0.3
+    fixed_mass = mission.fixed_mass_kg if fixed_mass_kg is None else float(fixed_mass_kg)
+    if not np.isfinite(fixed_mass) or fixed_mass <= 0:
+        raise ValueError("Fixed aircraft mass must be positive and finite.")
+    if structure_mass_override_kg is not None:
+        if not np.isfinite(structure_mass_override_kg) or structure_mass_override_kg <= 0:
+            raise ValueError("Manual structure mass must be positive and finite.")
+        st = structure_mass(plan, mission, fixed_mass + structure_mass_override_kg)
+        if st["total"] > 0:
+            scale = float(structure_mass_override_kg) / float(st["total"])
+            for inertia_key in ("Ixx_cg_kg_m2", "Iyy_cg_kg_m2", "Izz_cg_kg_m2"):
+                st[inertia_key] = float(st[inertia_key]) * scale
+        st["total"] = float(structure_mass_override_kg)
+        if structure_cg_m is not None:
+            st.update(cg_x_m=float(structure_cg_m[0]), cg_y_m=float(structure_cg_m[1]),
+                      cg_z_m=float(structure_cg_m[2]))
+        return fixed_mass + float(structure_mass_override_kg), st
+
+    m = fixed_mass + 0.3
     st = structure_mass(plan, mission, m)
     for _ in range(n_iter):
         st = structure_mass(plan, mission, m)
-        m_new = mission.fixed_mass_kg + st["total"]
+        m_new = fixed_mass + st["total"]
         if abs(m_new - m) < 1e-5:
             m = m_new
             break

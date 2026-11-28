@@ -21,16 +21,21 @@ CONSTRAINT_NAMES = [
     "Masse excessive",
     "Stabilité en lacet insuffisante",
     "Rapport cl/crlmax de croisière excessif",
+    "Allongement insuffisant",
+    "Centrage physique incompatible avec le trim",
 ]
 N_CONS = len(CONSTRAINT_NAMES)
 PENALTY = 1e3
 
 METRIC_KEYS = [
     "span_m", "area_m2", "aspect_ratio", "mac_m", "tip_chord_m", "mass_kg", "struct_mass_kg",
-    "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "CLa_per_rad", "x_np_m", "x_cg_m",
+    "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "cm_trim", "CLa_per_rad", "x_np_m", "x_cg_m",
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
     "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
+    "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+    "winglet_mass_kg", "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+    "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
 ]
 
 
@@ -146,11 +151,32 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     g[8] = (m["wing_loading_Npm2"] - c.wing_loading_max) / c.wing_loading_max
     if c.mass_max_kg > 0:
         g[9] = (m["mass_kg"] - c.mass_max_kg) / c.mass_max_kg
-    if c.check_directional and np.isfinite(m["cnb"]):
-        g[10] = (c.cnb_min - m["cnb"]) / max(abs(c.cnb_min), 0.02)
+    check_directional = c.check_directional or (
+        job.param_mode == "smooth" and job.winglets.enabled
+    )
+    cnb_min = max(c.cnb_min, job.winglets.cnb_min) if (
+        job.param_mode == "smooth" and job.winglets.enabled
+    ) else c.cnb_min
+    if check_directional:
+        if np.isfinite(m["cnb"]):
+            g[10] = (cnb_min - m["cnb"]) / max(abs(cnb_min), 0.02)
+        else:
+            g[10] = PENALTY
     g[11] = (
         m["cl_ratio_max_cruise"] - c.cl_ratio_cruise_max
     ) / c.cl_ratio_cruise_max
+    if c.check_ar:
+        g[12] = (c.ar_min - m["aspect_ratio"]) / c.ar_min
+    if job.mass_breakdown.enabled:
+        if np.isfinite(m["cg_error_mac"]):
+            val = (
+                m["cg_error_mac"] - c.cg_tolerance_mac
+            ) / max(c.cg_tolerance_mac, 1e-3)
+            if m.get("battery_position_feasible") is False:
+                val = max(val, 1.0)
+            g[13] = val
+        else:
+            g[13] = PENALTY
     return np.nan_to_num(g, nan=PENALTY)
 
 
@@ -189,10 +215,49 @@ def evaluate_design(x, job: JobConfig) -> dict:
     m = _nan_metrics()
     m["valid"] = False
     m["error"] = ""
+    m["warnings"] = []
     try:
         d = decode(x, job.param_mode)
         plan = planform(d)
-        mass, st = converge_mass(plan, mission)
+        mass_breakdown = job.mass_breakdown
+        mass_inventory_enabled = mass_breakdown.enabled
+        winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
+        winglet_components = []
+        if job.winglets.enabled:
+            half_span = float(plan["span"]) / 2.0
+            winglet_mass, winglet_x, winglet_y, winglet_z = job.winglets.mass_properties(
+                float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
+            )
+            winglet_components = job.winglets.components(
+                float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
+            )
+        if mass_inventory_enabled:
+            inventory_mass = mass_breakdown.fixed_mass_kg()
+            fixed_mass = inventory_mass + winglet_mass
+            structure_override = (
+                mass_breakdown.manual_wing_structure_mass_kg
+                if mass_breakdown.structure_mode == "manual" else None
+            )
+            structure_cg = (
+                (
+                    mass_breakdown.manual_wing_structure_cg_x_m,
+                    mass_breakdown.manual_wing_structure_cg_y_m,
+                    mass_breakdown.manual_wing_structure_cg_z_m,
+                )
+                if mass_breakdown.structure_mode == "manual" else None
+            )
+        else:
+            inventory_mass = mission.fixed_mass_kg
+            fixed_mass = inventory_mass + winglet_mass
+            structure_override = None
+            structure_cg = None
+        mass, st = converge_mass(
+            plan,
+            mission,
+            fixed_mass_kg=fixed_mass,
+            structure_mass_override_kg=structure_override,
+            structure_cg_m=structure_cg,
+        )
         W = mass * mission.g
         rho, _ = isa(mission.altitude_m)
         V = mission.v_cruise
@@ -200,8 +265,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
         S = plan["S"]
         CL_req = W / (q * S)
 
-        airplane, _, _ = build_airplane(x, mission, job.param_mode)
-        a = vlm_trim(airplane, mission, job.resolution, CL_req, job.constraints.check_directional)
+        airplane, _, _ = build_airplane(
+            x, mission, job.param_mode, winglets=job.winglets
+        )
+        check_directional = job.constraints.check_directional or (
+            job.param_mode == "smooth" and job.winglets.enabled
+        )
+        a = vlm_trim(airplane, mission, job.resolution, CL_req, check_directional)
 
         stall = stall_estimate(d, plan, mission)
         vstall = float(np.sqrt(2.0 * W / (rho * S * stall["CLmax"])))
@@ -210,6 +280,54 @@ def evaluate_design(x, job: JobConfig) -> dict:
         cl_ratio_index = int(np.nanargmax(cl_ratio_local_cruise))
         cl_ratio_max_cruise = float(cl_ratio_local_cruise[cl_ratio_index])
         eta_cl_ratio_max = float(stall["y"][cl_ratio_index] / (plan["span"] / 2.0))
+
+        physical_cg_x = physical_cg_y = physical_cg_z = cg_error_mac = float("nan")
+        battery_x_required = battery_x_opt = float("nan")
+        battery_position_feasible = float("nan")
+        ixx_kg_m2 = iyy_kg_m2 = izz_kg_m2 = ixz_kg_m2 = float("nan")
+        cg_res = None
+        if mass_inventory_enabled:
+            cg_res = mass_breakdown.solve_cg_alignment(
+                trim_cg_x_m=float(a["x_cg"]),
+                mac_m=float(plan["mac"]),
+                structure_mass_kg=float(st["total"]),
+                structure_cg_m=(
+                    float(st["cg_x_m"]),
+                    float(st["cg_y_m"]),
+                    float(st["cg_z_m"]),
+                ),
+                winglet_mass_kg=winglet_mass,
+                winglet_cg_m=(winglet_x, winglet_y, winglet_z),
+                cg_tolerance_mac=job.constraints.cg_tolerance_mac,
+            )
+            physical_cg_x = cg_res.physical_cg_x_m
+            physical_cg_y = cg_res.physical_cg_y_m
+            physical_cg_z = cg_res.physical_cg_z_m
+            cg_error_mac = cg_res.cg_error_mac
+            battery_x_required = cg_res.battery_x_required_m
+            battery_x_opt = cg_res.battery_x_opt_m
+            battery_position_feasible = bool(cg_res.battery_fits_bay and cg_res.cg_aligned)
+            if cg_res.battery_fits_bay:
+                inertia = mass_breakdown.compute_inertia(
+                    cg_m=(physical_cg_x, physical_cg_y, physical_cg_z),
+                    structure_mass_kg=float(st["total"]),
+                    structure_cg_m=(
+                        float(st["cg_x_m"]),
+                        float(st["cg_y_m"]),
+                        float(st["cg_z_m"]),
+                    ),
+                    structure_inertia_cg=(
+                        float(st.get("Ixx_cg_kg_m2", 0.0)),
+                        float(st.get("Iyy_cg_kg_m2", 0.0)),
+                        float(st.get("Izz_cg_kg_m2", 0.0)),
+                    ),
+                    extra_components=winglet_components,
+                    battery_x_override_m=battery_x_opt,
+                )
+                ixx_kg_m2 = inertia.Ixx_kg_m2
+                iyy_kg_m2 = inertia.Iyy_kg_m2
+                izz_kg_m2 = inertia.Izz_kg_m2
+                ixz_kg_m2 = inertia.Ixz_kg_m2
 
         CD0_cruise = float(profile_cd0(plan, mission, V)[0])
         CDi_cruise = a["CDi"]
@@ -258,6 +376,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             span_m=d["span"], area_m2=S, aspect_ratio=plan["AR"], mac_m=plan["mac"],
             tip_chord_m=float(d["chords"][-1]), mass_kg=mass, struct_mass_kg=st["total"],
             wing_loading_Npm2=W / S, CL_cruise=CL_req, alpha_trim_deg=a["alpha_trim"],
+            cm_trim=a["cm_trim"],
             CLa_per_rad=a["CLa"], x_np_m=a["x_np"], x_cg_m=a["x_cg"],
             x_cg_frac_root=a["x_cg"] / float(d["chords"][0]),
             static_margin_pct=100.0 * a["static_margin"], CD0=CD0, CDi=CDi, CD=CD,
@@ -266,8 +385,53 @@ def evaluate_design(x, job: JobConfig) -> dict:
             v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
             cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
             cnb=a["cnb"],
+            physical_cg_x_m=physical_cg_x,
+            physical_cg_y_m=physical_cg_y,
+            physical_cg_z_m=physical_cg_z,
+            cg_error_mac=cg_error_mac,
+            winglet_mass_kg=winglet_mass,
+            battery_position_feasible=battery_position_feasible,
+            battery_x_required_m=battery_x_required,
+            battery_x_opt_m=battery_x_opt,
+            Ixx_kg_m2=ixx_kg_m2,
+            Iyy_kg_m2=iyy_kg_m2,
+            Izz_kg_m2=izz_kg_m2,
+            Ixz_kg_m2=ixz_kg_m2,
         )
-        m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k != "cnb"))
+        if check_directional and not np.isfinite(m["cnb"]):
+            m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
+        optional_metrics = {"cnb"}
+        if not mass_inventory_enabled:
+            optional_metrics.update({
+                "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+                "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+                "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
+            })
+        elif cg_res is not None and not cg_res.battery_fits_bay:
+            optional_metrics.update({
+                "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
+                "battery_x_opt_m",
+                "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
+            })
+        m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
+        m["mass_inventory_enabled"] = mass_inventory_enabled
+        m["mass_data_provisional"] = mass_breakdown.source_is_provisional
+        if cg_res is not None and not cg_res.battery_fits_bay:
+            m["warnings"].append(
+                "La batterie dépasse les dimensions physiques de sa baie."
+            )
+        elif cg_res is not None and not cg_res.cg_aligned:
+            m["warnings"].append(
+                f"CG physique écarté du CG de trim de {cg_error_mac:.1%} CMA "
+                f"(tolérance {job.constraints.cg_tolerance_mac:.1%}) même en butée de baie "
+                f"[{cg_res.battery_x_travel_min_m:.3f}, {cg_res.battery_x_travel_max_m:.3f}] m "
+                f"(position requise {cg_res.battery_x_required_m:.3f} m)."
+            )
+        elif cg_res is not None and not cg_res.battery_within_travel:
+            m["warnings"].append(
+                f"Batterie en butée de baie ({cg_res.battery_x_opt_m:.3f} m, requis {cg_res.battery_x_required_m:.3f} m) "
+                f"mais écart CG de {cg_error_mac:.1%} CMA dans la tolérance ({job.constraints.cg_tolerance_mac:.1%})."
+            )
     except Exception as e:  # noqa: BLE001 - un design invalide ne doit jamais interrompre l'optimisation
         m["error"] = f"{type(e).__name__}: {e}"
     if m["valid"]:
@@ -280,3 +444,16 @@ def evaluate_design(x, job: JobConfig) -> dict:
     m["F"] = F
     m["feasible"] = bool(m["valid"] and np.all(g <= 1e-9))
     return m
+
+
+def violated_constraints(g: np.ndarray, tol: float = 1e-9) -> list[str]:
+    """Return human-readable names of constraints violated beyond tolerance."""
+    return [name for name, val in zip(CONSTRAINT_NAMES, g) if np.isfinite(val) and float(val) > tol]
+
+
+def active_constraints(g: np.ndarray, tol: float = 0.02) -> list[str]:
+    """Return human-readable names of constraints within normalized tolerance of zero."""
+    return [
+        name for name, val in zip(CONSTRAINT_NAMES, g)
+        if np.isfinite(val) and abs(float(val)) < tol
+    ]

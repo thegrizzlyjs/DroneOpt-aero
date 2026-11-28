@@ -1,13 +1,12 @@
-"""Tests de plomberie (sans AeroSandbox réel) : python -m pytest tests -q   ou   python tests/test_pipeline.py"""
+"""Pipeline and AeroSandbox integration tests: python -m pytest tests -q."""
 import os, sys, tempfile
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
-import fake_asb; fake_asb.install()
 
-from droneopt.config import JobConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
+from droneopt.config import JobConfig, WingletConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
 from droneopt.structure import converge_mass
 from droneopt.aero import profile_cd0, stall_estimate, isa
 from droneopt.evaluate import evaluate_design, min_power_speed, N_CONS, constraint_vector
@@ -55,6 +54,142 @@ def test_evaluate_and_constraints_shapes():
     assert len(r["g"]) == N_CONS and len(r["F"]) == len(job.objectives)
     assert r["endurance_min"] > 0 and r["vstall_ms"] > 0
     assert r["v_endurance_ms"] == job.mission.v_cruise
+    assert np.isfinite(r["oswald"]) and r["oswald"] > 0
+
+
+def test_explicit_trim_metric_is_zero_by_construction():
+    """The computed CG makes Cm at cruise equal to zero without a redundant trim constraint."""
+    job = JobConfig(param_mode="smooth")
+    r = evaluate_design(default_vector("smooth"), job)
+    assert r["valid"], r["error"]
+    assert np.isfinite(r["cm_trim"])
+    assert abs(r["cm_trim"]) <= job.constraints.cm_trim_tol
+    assert np.isfinite(r["alpha_trim_deg"])
+    assert len(r["g"]) == N_CONS
+
+
+def test_directional_stability_defaults_and_nan_handling():
+    """Smooth jobs check directional stability; legacy jobs and NaN VLM results stay safe."""
+    smooth = JobConfig(param_mode="smooth")
+    legacy = JobConfig(param_mode="legacy")
+    assert smooth.constraints.check_directional
+    assert not legacy.constraints.check_directional
+
+    x = default_vector("smooth")
+    x[6] = 0.0
+    x[7] = 0.0
+    r = evaluate_design(x, smooth)
+    assert r["valid"], r["error"]
+    assert np.isfinite(r["cnb"])
+
+    m = r.copy()
+    m["cnb"] = np.nan
+    g = constraint_vector(m, smooth)
+    assert g[10] == 1e3
+
+    m["cnb"] = 0.01
+    m_safe = m.copy()
+    m_safe["cnb"] = 0.01
+    smooth.constraints.cnb_min = 0.02
+    g = constraint_vector(m_safe, smooth)
+    assert g[10] > 0.0
+
+
+def test_minimum_aspect_ratio_constraint():
+    """A root chord of 0.55 m and 1 m span violate the AR minimum."""
+    job = JobConfig(param_mode="smooth")
+    job.mission.endurance_speed_mode = "fixed"
+    x = default_vector("smooth")
+    x[0] = 1.0
+    x[1] = 0.55
+    r = evaluate_design(x, job)
+    assert r["valid"], r["error"]
+    assert r["aspect_ratio"] < job.constraints.ar_min
+    assert r["g"][12] > 0.0
+
+
+def test_recommended_new_metrics_are_available_for_ui():
+    """The UI can recompute cl/clmax, cnb, Cm trim, and aspect ratio independently."""
+    job = JobConfig(param_mode="smooth")
+    r = evaluate_design(default_vector("smooth"), job)
+    assert r["valid"], r["error"]
+    for key in ("cl_ratio_max_cruise", "cnb", "cm_trim", "aspect_ratio"):
+        assert key in r
+
+
+def test_mass_breakdown_centroid_constraint_and_legacy_default():
+    """Provisional component masses slide the battery within bounds and reject unreachable CGs."""
+    job = JobConfig(param_mode="smooth")
+    assert not job.mass_breakdown.enabled
+    assert not job.constraints.check_physical_cg
+    assert np.isclose(job.mass_breakdown.fixed_mass_kg(), job.mission.fixed_mass_kg)
+
+    job.mass_breakdown.enabled = True
+    job.constraints.cg_tolerance_mac = 0.01
+    x = default_vector("smooth")
+
+    # Plage trop avancée : même en butée arrière (0.20 m), le CG de trim (~0.204 m) est inatteignable
+    job.mass_breakdown.battery.x_min_m = 0.05
+    job.mass_breakdown.battery.x_max_m = 0.20
+    short_bay = evaluate_design(x, job)
+    assert short_bay["valid"], short_bay["error"]
+    assert short_bay["mass_inventory_enabled"]
+    assert short_bay["mass_data_provisional"]
+    assert short_bay["cg_error_mac"] > job.constraints.cg_tolerance_mac
+    assert short_bay["g"][13] > 0
+    assert not short_bay["battery_position_feasible"]
+    assert any("CG physique écarté" in warning for warning in short_bay["warnings"])
+
+    # Plage suffisamment large : la batterie coulisse pour aligner exactement le CG physique sur le trim
+    job.mass_breakdown.battery.x_max_m = 0.45
+    aligned = evaluate_design(x, job)
+    assert aligned["valid"], aligned["error"]
+    assert aligned["cg_error_mac"] <= job.constraints.cg_tolerance_mac
+    assert aligned["g"][13] <= 0.0
+    assert aligned["battery_position_feasible"]
+    assert job.mass_breakdown.battery.x_min_m <= aligned["battery_x_opt_m"] <= job.mass_breakdown.battery.x_max_m
+
+
+def test_real_vlm_winglets_improve_directional_stability_and_add_mass():
+    """Optional AeroSandbox winglets raise Cn_beta and activate their safety threshold."""
+    x = default_vector("smooth")
+    without_winglets = evaluate_design(x, JobConfig(param_mode="smooth"))
+
+    job = JobConfig(param_mode="smooth")
+    job.winglets.enabled = True
+    job.mass_breakdown.enabled = True
+    with_winglets = evaluate_design(x, job)
+
+    assert without_winglets["valid"], without_winglets["error"]
+    assert with_winglets["valid"], with_winglets["error"]
+    assert with_winglets["winglet_mass_kg"] > 0
+    assert with_winglets["mass_kg"] > without_winglets["mass_kg"]
+    assert np.isfinite(with_winglets["physical_cg_x_m"])
+    assert with_winglets["cnb"] >= job.winglets.cnb_min
+    assert with_winglets["g"][10] <= 0.0
+    assert with_winglets["cnb"] > without_winglets["cnb"]
+    job.winglets.cnb_min = 0.02
+    stricter = evaluate_design(x, job)
+    assert stricter["valid"], stricter["error"]
+    assert stricter["g"][10] > 0.0
+
+
+def test_winglet_configuration_round_trips_and_legacy_default_is_unchanged():
+    """Old job dictionaries remain winglet-free; configured winglets survive serialization."""
+    old_job = JobConfig.from_dict({"param_mode": "smooth"})
+    assert not old_job.winglets.enabled
+
+    job = JobConfig(param_mode="smooth")
+    job.winglets = WingletConfig(
+        enabled=True, height_m=0.1, cant_angle_deg=82.0, toe_in_deg=6.0
+    )
+    restored = JobConfig.from_dict(job.to_dict())
+    assert restored.winglets.enabled
+    assert restored.winglets.height_m == 0.1
+    assert restored.winglets.cant_angle_deg == 82.0
+    assert restored.winglets.toe_in_deg == 6.0
+    assert restored.constraints.check_directional
+    assert restored.constraints.cnb_min >= restored.winglets.cnb_min
 
 
 def test_smooth_random_vectors_are_valid_and_monotone():
