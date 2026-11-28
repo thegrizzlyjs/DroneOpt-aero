@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,10 @@ from .config import (
 )
 from .aero import profile_cd0
 from .cfd_runner import (
+    BatchCfdCandidateResult,
     CFDConfig,
+    CandidateResult,
+    CfdOptions,
     allocate_cfd_cpu_cores,
     detect_cfd_solvers,
     launch_cfd_case,
@@ -41,6 +44,7 @@ from .cfd_runner import (
     load_cfd_results,
     read_cfd_status,
     read_solver_log_tail,
+    run_cfd_batch,
     stop_cfd_case,
 )
 from .evaluate import active_constraints, evaluate_design, violated_constraints
@@ -977,3 +981,109 @@ def get_cfd_simulation_results(case_dir: Path) -> dict[str, Any] | None:
 def list_cfd_case_dirs(cases_root: Path) -> list[Path]:
     """List prepared CFD case directories under cases_root."""
     return list_cfd_cases(cases_root)
+
+
+def build_cfd_batch_candidates(
+    candidates_source: pd.DataFrame | Sequence[Any],
+    job: JobConfig,
+    *,
+    top_n: int = 3,
+) -> list[CandidateResult]:
+    """Convert ranked Pareto rows or mappings into typed CandidateResult objects for CFD batching."""
+    if int(top_n) < 1:
+        raise ValueError(f"top_n doit être >= 1 (reçu {top_n!r}).")
+
+    var_keys = keys_for(job.param_mode)
+    if isinstance(candidates_source, pd.DataFrame):
+        raw_items: list[Any] = candidates_source.head(int(top_n)).to_dict(orient="records")
+    else:
+        raw_items = list(candidates_source)[: int(top_n)]
+
+    candidates: list[CandidateResult] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, CandidateResult):
+            candidates.append(item)
+            continue
+        if isinstance(item, Mapping):
+            design_id = str(item.get("id") or item.get("design_id") or f"pareto_{idx + 1:02d}")
+            design_obj = item.get("design")
+            if design_obj is None and all(k in item for k in var_keys):
+                design_obj = decode([float(item[k]) for k in var_keys], job.param_mode)
+            elif design_obj is None:
+                design_obj = dict(item)
+
+            cl_val = float(item.get("cl", item.get("CL_cruise", 0.0)) or 0.0)
+            cd_val = float(item.get("cd", item.get("CD", 0.0)) or 0.0)
+            eff_raw = item.get("efficiency", item.get("finesse"))
+            eff_val = float(eff_raw) if eff_raw is not None and np.isfinite(float(eff_raw)) else (
+                float(cl_val / cd_val) if abs(cd_val) > 1e-12 else 0.0
+            )
+            alpha_val = float(item.get("alpha_deg", item.get("alpha_trim_deg", 3.0)) or 3.0)
+            beta_val = float(item.get("beta_deg", 0.0) or 0.0)
+            raw_cg = item.get("x_cg_m")
+            cg_val = float(raw_cg) if raw_cg is not None and np.isfinite(float(raw_cg)) else None
+            cmy_val = float(item.get("cmy_vlm", item.get("cm_trim", 0.0)) or 0.0)
+            candidates.append(
+                CandidateResult(
+                    id=design_id,
+                    design=design_obj,
+                    cl=cl_val,
+                    cd=cd_val,
+                    efficiency=eff_val,
+                    alpha_deg=alpha_val,
+                    beta_deg=beta_val,
+                    x_cg_m=cg_val,
+                    cmy_vlm=cmy_val,
+                    param_mode=str(item.get("param_mode", job.param_mode)),
+                    winglets=item.get("winglets", job.winglets),
+                    metrics=dict(item),
+                )
+            )
+        else:
+            raise TypeError(
+                f"Type de candidat non pris en charge pour le batch CFD : {type(item).__name__}."
+            )
+    return candidates
+
+
+def run_pareto_cfd_batch(
+    job: JobConfig,
+    candidates_source: pd.DataFrame | Sequence[Any],
+    *,
+    output_dir: Path | str,
+    top_n: int = 3,
+    cfd_options: CfdOptions | None = None,
+    progress_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Run sequential RANS CFD validation for the top-N selected Pareto candidates."""
+    out_path = Path(output_dir)
+    candidates = build_cfd_batch_candidates(candidates_source, job, top_n=top_n)
+    results = run_cfd_batch(
+        candidates=candidates,
+        mission_config=job,
+        cfd_options=cfd_options or CfdOptions(),
+        output_dir=out_path,
+        top_n=top_n,
+        progress_callback=progress_callback,
+    )
+    results_df = pd.DataFrame([r.to_dict() for r in results])
+    return {
+        "output_dir": out_path,
+        "summary_path": out_path / "cfd_batch_summary.json",
+        "results": results,
+        "results_df": results_df,
+        "n_success": sum(1 for r in results if r.status == "SUCCESS"),
+        "n_skipped": sum(1 for r in results if r.status == "SKIPPED"),
+        "n_failed": sum(1 for r in results if r.status == "FAILED"),
+    }
+
+
+def load_cfd_batch_summary(output_dir: Path | str) -> list[BatchCfdCandidateResult]:
+    """Reload consolidated BatchCfdCandidateResult entries from cfd_batch_summary.json if present."""
+    summary_path = Path(output_dir) / "cfd_batch_summary.json"
+    if not summary_path.exists():
+        return []
+    raw_list = json.loads(summary_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_list, list):
+        raise ValueError(f"cfd_batch_summary.json doit contenir une liste JSON : {summary_path}")
+    return [BatchCfdCandidateResult(**entry) for entry in raw_list]
