@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .aero import isa
-from .config import OBJECTIVES
+from .config import CfdSelectionCriteria, OBJECTIVES
 
 
 def pareto_mask(F: np.ndarray, chunk: int = 256) -> np.ndarray:
@@ -98,30 +98,6 @@ PRESETS: dict[str, dict[str, float]] = {
 # --------------------------------------------------------------------------- #
 # Bloc 6 — Sélection hybride VLM / CFD & recalibrage du front de Pareto
 # --------------------------------------------------------------------------- #
-@dataclass
-class CfdSelectionCriteria:
-    """Hard guardrails and hybrid VLM/CFD recalibration settings for compromise selection."""
-
-    max_cl_drop_pct: float = 25.0       # Seuil d'élimination décollement (%)
-    require_cauchy_convergence: bool = True
-    sm_min: float = 0.03
-    sm_max: float = 0.15
-    use_direct_cfd_metrics: bool = True
-    apply_delta_calibration: bool = True
-
-    def __post_init__(self) -> None:
-        if not np.isfinite(self.max_cl_drop_pct) or not (0.0 < self.max_cl_drop_pct <= 100.0):
-            raise ValueError("max_cl_drop_pct doit être fini et compris dans ]0, 100].")
-        if not (np.isfinite(self.sm_min) and np.isfinite(self.sm_max)) or self.sm_min > self.sm_max:
-            raise ValueError("sm_min et sm_max doivent être finis avec sm_min <= sm_max.")
-        self.max_cl_drop_pct = float(self.max_cl_drop_pct)
-        self.require_cauchy_convergence = bool(self.require_cauchy_convergence)
-        self.sm_min = float(self.sm_min)
-        self.sm_max = float(self.sm_max)
-        self.use_direct_cfd_metrics = bool(self.use_direct_cfd_metrics)
-        self.apply_delta_calibration = bool(self.apply_delta_calibration)
-
-
 @dataclass
 class RankedCandidate:
     """Hybrid VLM/CFD evaluation and ranking outcome for a Pareto candidate."""

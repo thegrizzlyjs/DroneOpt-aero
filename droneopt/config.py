@@ -17,6 +17,7 @@ trapz = getattr(np, "trapezoid", None) or np.trapz
 ParamMode = Literal["smooth", "legacy"]
 EnduranceSpeedMode = Literal["fixed", "optimal"]
 StructureMode = Literal["estimated", "manual"]
+FinLayout = Literal["central", "twin"]
 
 
 def _require_finite(value: float, name: str) -> float:
@@ -315,6 +316,23 @@ class Planform(_MappingDataclassMixin):
         object.__setattr__(self, "AR", _require_positive(self.AR, "AR"))
         object.__setattr__(self, "taper", _require_positive(self.taper, "taper"))
 
+    def get_y_at_span(self, span_fraction: float) -> float:
+        """Return spanwise Y coordinate (m) for a signed fraction in [-1.0, 1.0]."""
+        eta = _require_range(span_fraction, -1.0, 1.0, "span_fraction")
+        return float(eta * (float(self.span) / 2.0))
+
+    def get_x_at_span(self, span_fraction: float) -> float:
+        """Return leading-edge X coordinate (m) at normalized spanwise station |eta| in [0, 1]."""
+        eta_abs = abs(_require_range(span_fraction, -1.0, 1.0, "span_fraction"))
+        y_abs = eta_abs * (float(self.span) / 2.0)
+        return float(np.interp(y_abs, self.y, self.x_le))
+
+    def get_chord_at_span(self, span_fraction: float) -> float:
+        """Return local wing chord (m) at normalized spanwise station |eta| in [0, 1]."""
+        eta_abs = abs(_require_range(span_fraction, -1.0, 1.0, "span_fraction"))
+        y_abs = eta_abs * (float(self.span) / 2.0)
+        return float(np.interp(y_abs, self.y, self.c))
+
 
 @dataclass(frozen=True)
 class BoundSpec:
@@ -595,6 +613,11 @@ class Mission:
             or self.misc_fraction < 0.0
         ):
             raise ValueError("Paramètres structurels de mission invalides.")
+
+    @property
+    def areal_structural_density(self) -> float:
+        """Surface structural density (kg/m^2) used for wing skin and vertical fins."""
+        return float(self.skin_density_kg_m2)
 
     def to_profile(self, camber: float = 0.0, reflex: float = 0.0) -> AirfoilProfile:
         """Build a validated AirfoilProfile from mission aerodynamic properties."""
@@ -1403,6 +1426,223 @@ class Algo:
 
 
 @dataclass
+class FinConfig:
+    """Parametric vertical stabilizer (central or twin fins) configuration."""
+
+    enabled: bool = False
+    layout: FinLayout = "central"
+    span_fraction: float = 0.0
+    x_offset_fraction: float = 0.5
+    height_m: float = 0.15
+    root_chord_m: float = 0.12
+    taper_ratio: float = 0.6
+    sweep_deg: float = 25.0
+    cant_deg: float = 0.0
+    toe_in_deg: float = 0.0
+    airfoil_name: str = "naca0009"
+    optimize_fins: bool = False
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if self.layout not in {"central", "twin"}:
+            raise ValueError(f"layout de dérive invalide : {self.layout!r} ('central' ou 'twin' attendu).")
+        self.span_fraction = _require_range(self.span_fraction, 0.0, 1.0, "FinConfig.span_fraction")
+        self.x_offset_fraction = _require_range(
+            self.x_offset_fraction, -0.5, 2.0, "FinConfig.x_offset_fraction"
+        )
+        self.height_m = _require_range(
+            self.height_m, 0.0, 2.0, "FinConfig.height_m", inclusive_lo=False
+        )
+        self.root_chord_m = _require_range(
+            self.root_chord_m, 0.0, 2.0, "FinConfig.root_chord_m", inclusive_lo=False
+        )
+        self.taper_ratio = _require_range(
+            self.taper_ratio, 0.0, 1.5, "FinConfig.taper_ratio", inclusive_lo=False
+        )
+        self.sweep_deg = _require_range(
+            self.sweep_deg, -75.0, 75.0, "FinConfig.sweep_deg", inclusive_lo=False, inclusive_hi=False
+        )
+        self.cant_deg = _require_range(
+            self.cant_deg, -75.0, 75.0, "FinConfig.cant_deg", inclusive_lo=False, inclusive_hi=False
+        )
+        self.toe_in_deg = _require_range(self.toe_in_deg, -30.0, 30.0, "FinConfig.toe_in_deg")
+        self.airfoil_name = str(self.airfoil_name).strip()
+        if not self.airfoil_name:
+            raise ValueError("FinConfig.airfoil_name ne peut pas être vide.")
+        self.optimize_fins = bool(self.optimize_fins)
+
+    @property
+    def num_fins(self) -> int:
+        """Number of fins defined by the layout (1 for central, 2 for twin)."""
+        return 1 if self.layout == "central" else 2
+
+    @property
+    def active_count(self) -> int:
+        """Active fin count (0 when disabled)."""
+        return self.num_fins if self.enabled else 0
+
+    @property
+    def effective_span_fraction(self) -> float:
+        """Effective spanwise fraction (always 0.0 for central layout)."""
+        return 0.0 if self.layout == "central" else float(self.span_fraction)
+
+    def single_fin_area_m2(self) -> float:
+        """Projected planform area S_fin = 0.5 * height * root_chord * (1 + taper) for one fin."""
+        return float(0.5 * self.height_m * self.root_chord_m * (1.0 + self.taper_ratio))
+
+    def wetted_area_m2(self) -> float:
+        """Total wetted surface area (2 sides x N_fins x S_fin), or 0.0 when disabled."""
+        if not self.enabled:
+            return 0.0
+        return float(2.0 * self.num_fins * self.single_fin_area_m2())
+
+    def mac_m(self) -> float:
+        """Mean aerodynamic chord of a single trapezoidal fin."""
+        lam = float(self.taper_ratio)
+        return float((2.0 / 3.0) * self.root_chord_m * (1.0 + lam + lam**2) / (1.0 + lam))
+
+    def mass_properties(
+        self,
+        plan: Planform | Mapping[str, Any],
+        surface_density_kg_m2: float,
+        *,
+        z_wing_surface_m: float = 0.0,
+    ) -> dict[str, Any]:
+        """Compute total fin mass, wetted area, and individual centroid coordinates."""
+        sigma = _require_positive(surface_density_kg_m2, "surface_density_kg_m2")
+        z_surf = _require_finite(z_wing_surface_m, "z_wing_surface_m")
+        if not self.enabled:
+            return {
+                "num_fins": 0,
+                "s_fin_m2": 0.0,
+                "s_wet_fins_m2": 0.0,
+                "mass_total_kg": 0.0,
+                "mass_single_kg": 0.0,
+                "x_le_fin_m": 0.0,
+                "x_cg_fin_m": 0.0,
+                "y_cg_abs_m": 0.0,
+                "z_cg_fin_m": 0.0,
+                "y_positions_m": [],
+            }
+
+        eta_eff = self.effective_span_fraction
+        if isinstance(plan, Planform):
+            x_wing_root = plan.get_x_at_span(eta_eff)
+            c_local = plan.get_chord_at_span(eta_eff)
+            half_span = float(plan.span) / 2.0
+        else:
+            half_span = float(plan["span"]) / 2.0
+            y_abs = eta_eff * half_span
+            x_wing_root = float(np.interp(y_abs, plan["y"], plan["x_le"]))
+            c_local = float(np.interp(y_abs, plan["y"], plan["c"]))
+
+        s_fin = self.single_fin_area_m2()
+        s_wet_fins = 2.0 * self.num_fins * s_fin
+        mass_total = float(s_wet_fins * sigma)
+        mass_single = float(mass_total / self.num_fins)
+
+        x_fin_le = float(x_wing_root + self.x_offset_fraction * c_local)
+        c_mac_fin = self.mac_m()
+        x_cg_fin = float(x_fin_le + 0.4 * c_mac_fin)
+
+        cant_rad = float(np.radians(self.cant_deg))
+        z_cg_fin = float(z_surf + 0.45 * self.height_m * np.cos(cant_rad))
+
+        if self.layout == "central":
+            y_cg_abs = 0.0
+            y_positions = [0.0]
+        else:
+            y_cg_abs = float(eta_eff * half_span + 0.45 * self.height_m * np.sin(cant_rad))
+            y_positions = [-y_cg_abs, y_cg_abs]
+
+        return {
+            "num_fins": self.num_fins,
+            "s_fin_m2": float(s_fin),
+            "s_wet_fins_m2": float(s_wet_fins),
+            "mass_total_kg": mass_total,
+            "mass_single_kg": mass_single,
+            "x_le_fin_m": x_fin_le,
+            "x_cg_fin_m": x_cg_fin,
+            "y_cg_abs_m": float(y_cg_abs),
+            "z_cg_fin_m": z_cg_fin,
+            "y_positions_m": y_positions,
+        }
+
+    def components(
+        self,
+        plan: Planform | Mapping[str, Any],
+        surface_density_kg_m2: float,
+        *,
+        z_wing_surface_m: float = 0.0,
+    ) -> list[MassComponent]:
+        """Return discrete MassComponent entries for enabled central or twin vertical fins."""
+        if not self.enabled:
+            return []
+        props = self.mass_properties(
+            plan,
+            surface_density_kg_m2,
+            z_wing_surface_m=z_wing_surface_m,
+        )
+        m_one = props["mass_single_kg"]
+        x_cg = props["x_cg_fin_m"]
+        z_cg = props["z_cg_fin_m"]
+        if self.layout == "central":
+            return [
+                MassComponent(
+                    name="Dérive centrale",
+                    mass_kg=m_one,
+                    x_m=x_cg,
+                    y_m=0.0,
+                    z_m=z_cg,
+                    provisional=False,
+                )
+            ]
+        y_abs = props["y_cg_abs_m"]
+        return [
+            MassComponent(
+                name="Dérive — gauche",
+                mass_kg=m_one,
+                x_m=x_cg,
+                y_m=-y_abs,
+                z_m=z_cg,
+                provisional=False,
+            ),
+            MassComponent(
+                name="Dérive — droit",
+                mass_kg=m_one,
+                x_m=x_cg,
+                y_m=y_abs,
+                z_m=z_cg,
+                provisional=False,
+            ),
+        ]
+
+
+@dataclass
+class CfdSelectionCriteria:
+    """Hard guardrails and hybrid VLM/CFD recalibration settings for compromise selection."""
+
+    max_cl_drop_pct: float = 25.0       # Seuil d'élimination décollement (%)
+    require_cauchy_convergence: bool = True
+    sm_min: float = 0.03
+    sm_max: float = 0.15
+    use_direct_cfd_metrics: bool = True
+    apply_delta_calibration: bool = True
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.max_cl_drop_pct) or not (0.0 < self.max_cl_drop_pct <= 100.0):
+            raise ValueError("max_cl_drop_pct doit être fini et compris dans ]0, 100].")
+        if not (np.isfinite(self.sm_min) and np.isfinite(self.sm_max)) or self.sm_min > self.sm_max:
+            raise ValueError("sm_min et sm_max doivent être finis avec sm_min <= sm_max.")
+        self.max_cl_drop_pct = float(self.max_cl_drop_pct)
+        self.require_cauchy_convergence = bool(self.require_cauchy_convergence)
+        self.sm_min = float(self.sm_min)
+        self.sm_max = float(self.sm_max)
+        self.use_direct_cfd_metrics = bool(self.use_direct_cfd_metrics)
+        self.apply_delta_calibration = bool(self.apply_delta_calibration)
+
+
+@dataclass
 class JobConfig:
     """Aggregate mission, constraint, resolution, objective, and bound settings."""
 
@@ -1410,6 +1650,8 @@ class JobConfig:
     constraints: Constraints = field(default_factory=Constraints)
     mass_breakdown: MassBreakdown = field(default_factory=MassBreakdown)
     winglets: WingletConfig = field(default_factory=WingletConfig)
+    fins: FinConfig = field(default_factory=FinConfig)
+    cfd_criteria: CfdSelectionCriteria = field(default_factory=CfdSelectionCriteria)
     resolution: Resolution = field(default_factory=Resolution)
     algo: Algo = field(default_factory=Algo)
     objectives: list[str] = field(default_factory=lambda: ["endurance", "stability", "vmax", "vstall"])
@@ -1597,6 +1839,8 @@ class JobConfig:
             constraints=build(Constraints, d.get("constraints")),
             mass_breakdown=build_mass_breakdown(d.get("mass_breakdown")),
             winglets=build(WingletConfig, d.get("winglets")),
+            fins=build(FinConfig, d.get("fins")),
+            cfd_criteria=build(CfdSelectionCriteria, d.get("cfd_criteria")),
             resolution=build(Resolution, d.get("resolution")),
             algo=build(Algo, d.get("algo")),
             objectives=list(d.get("objectives", ["endurance", "stability", "vmax", "vstall"])),
@@ -1617,6 +1861,9 @@ class JobConfig:
         """
         with open(path, encoding="utf-8") as f:
             return JobConfig.from_dict(json.load(f))
+
+
+OptimizationConfig = JobConfig
 
 
 # --------------------------------------------------------------------------- #

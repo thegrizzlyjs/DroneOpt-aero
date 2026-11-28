@@ -2,9 +2,23 @@
 en résistance et en rigidité (charge elliptique, facteur de charge ultime)."""
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
 import numpy as np
 
-from .config import Mission, trapz
+from .config import (
+    FinConfig,
+    MassBreakdown,
+    Mission,
+    Planform,
+    WingDesign,
+    _MappingDataclassMixin,
+    decode,
+    planform,
+    trapz,
+)
 
 
 def _tail_integral(f: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -129,3 +143,238 @@ def converge_mass(plan: dict, mission: Mission, n_iter: int = 8,
             break
         m = m_new
     return m, st
+
+
+# --------------------------------------------------------------------------- #
+# Bloc 6 — Bilan massique, centrage et inertie 3D avec dérives verticales
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class AircraftMassBreakdown(_MappingDataclassMixin):
+    """Consolidated aircraft mass, 3D center of gravity, and inertia tensor about CG."""
+
+    total_mass: float
+    wing_mass: float
+    payload_mass: float
+    fin_mass: float
+    x_cg: float
+    y_cg: float
+    z_cg: float
+    i_xx: float
+    i_yy: float
+    i_zz: float
+    i_xz: float = 0.0
+    s_fin_m2: float = 0.0
+    s_wet_fins_m2: float = 0.0
+    x_cg_fin_m: float = 0.0
+    z_cg_fin_m: float = 0.0
+
+
+BaseMassBreakdown = AircraftMassBreakdown
+
+
+def _resolve_planform(wing_geom: Any) -> Planform:
+    """Normalize Planform, WingDesign, design dict, or variable vector into Planform."""
+    if isinstance(wing_geom, Planform):
+        return wing_geom
+    if isinstance(wing_geom, WingDesign):
+        return planform(wing_geom)
+    if isinstance(wing_geom, Mapping):
+        plan_keys = {"y", "c", "x_le", "S", "mac", "x_mac_le", "span", "AR", "taper"}
+        if plan_keys.issubset(wing_geom.keys()):
+            return Planform(
+                y=np.asarray(wing_geom["y"], dtype=float),
+                c=np.asarray(wing_geom["c"], dtype=float),
+                x_le=np.asarray(wing_geom["x_le"], dtype=float),
+                S=float(wing_geom["S"]),
+                mac=float(wing_geom["mac"]),
+                x_mac_le=float(wing_geom["x_mac_le"]),
+                span=float(wing_geom["span"]),
+                AR=float(wing_geom["AR"]),
+                taper=float(wing_geom["taper"]),
+            )
+        if {"span", "chords", "sweeps"}.issubset(wing_geom.keys()):
+            return planform(dict(wing_geom))
+    if isinstance(wing_geom, (Sequence, np.ndarray)) and not isinstance(wing_geom, (str, bytes)):
+        return planform(decode(wing_geom, "smooth"))
+    raise ValueError(f"Géométrie d'aile non prise en charge : {type(wing_geom).__name__}.")
+
+
+def compute_base_wing_mass(
+    wing_geom: Any,
+    mission: Mission | None = None,
+    *,
+    payload_x_cg_m: float | None = None,
+    payload_z_cg_m: float = 0.0,
+    mass_breakdown: MassBreakdown | None = None,
+) -> AircraftMassBreakdown:
+    """Compute baseline wing + payload mass, 3D CG, and inertia without vertical fins."""
+    pf = _resolve_planform(wing_geom)
+    mission_obj = mission or Mission()
+
+    if mass_breakdown is not None and mass_breakdown.enabled:
+        payload_mass = float(mass_breakdown.fixed_mass_kg())
+        px, py, pz = mass_breakdown.fixed_cg()
+        struct_override = (
+            float(mass_breakdown.manual_wing_structure_mass_kg)
+            if mass_breakdown.structure_mode == "manual"
+            else None
+        )
+        struct_cg = (
+            (
+                float(mass_breakdown.manual_wing_structure_cg_x_m),
+                float(mass_breakdown.manual_wing_structure_cg_y_m),
+                float(mass_breakdown.manual_wing_structure_cg_z_m),
+            )
+            if mass_breakdown.structure_mode == "manual"
+            else None
+        )
+        total_mass, st = converge_mass(
+            pf,
+            mission_obj,
+            fixed_mass_kg=payload_mass,
+            structure_mass_override_kg=struct_override,
+            structure_cg_m=struct_cg,
+        )
+        wing_mass = float(st["total"])
+        x_cg = float((wing_mass * float(st["cg_x_m"]) + payload_mass * px) / total_mass)
+        y_cg = float((wing_mass * float(st["cg_y_m"]) + payload_mass * py) / total_mass)
+        z_cg = float((wing_mass * float(st["cg_z_m"]) + payload_mass * pz) / total_mass)
+        inertia = mass_breakdown.compute_inertia(
+            cg_m=(x_cg, y_cg, z_cg),
+            structure_mass_kg=wing_mass,
+            structure_cg_m=(float(st["cg_x_m"]), float(st["cg_y_m"]), float(st["cg_z_m"])),
+            structure_inertia_cg=(
+                float(st["Ixx_cg_kg_m2"]),
+                float(st["Iyy_cg_kg_m2"]),
+                float(st["Izz_cg_kg_m2"]),
+            ),
+        )
+        return AircraftMassBreakdown(
+            total_mass=float(total_mass),
+            wing_mass=wing_mass,
+            payload_mass=payload_mass,
+            fin_mass=0.0,
+            x_cg=x_cg,
+            y_cg=y_cg,
+            z_cg=z_cg,
+            i_xx=inertia.Ixx_kg_m2,
+            i_yy=inertia.Iyy_kg_m2,
+            i_zz=inertia.Izz_kg_m2,
+            i_xz=inertia.Ixz_kg_m2,
+        )
+
+    payload_mass = float(mission_obj.fixed_mass_kg)
+    total_mass, st = converge_mass(pf, mission_obj, fixed_mass_kg=payload_mass)
+    wing_mass = float(st["total"])
+    x_wing = float(st["cg_x_m"])
+    z_wing = float(st["cg_z_m"])
+    x_payload = float(payload_x_cg_m) if payload_x_cg_m is not None else 0.30 * float(pf.c[0])
+    z_payload = float(payload_z_cg_m)
+
+    x_cg = float((wing_mass * x_wing + payload_mass * x_payload) / total_mass)
+    z_cg = float((wing_mass * z_wing + payload_mass * z_payload) / total_mass)
+
+    dx_w, dz_w = x_wing - x_cg, z_wing - z_cg
+    dx_p, dz_p = x_payload - x_cg, z_payload - z_cg
+
+    i_xx = float(st["Ixx_cg_kg_m2"] + wing_mass * (dz_w**2) + payload_mass * (dz_p**2))
+    i_yy = float(
+        st["Iyy_cg_kg_m2"]
+        + wing_mass * (dx_w**2 + dz_w**2)
+        + payload_mass * (dx_p**2 + dz_p**2)
+    )
+    i_zz = float(st["Izz_cg_kg_m2"] + wing_mass * (dx_w**2) + payload_mass * (dx_p**2))
+    i_xz = float(wing_mass * dx_w * dz_w + payload_mass * dx_p * dz_p)
+
+    return AircraftMassBreakdown(
+        total_mass=float(total_mass),
+        wing_mass=wing_mass,
+        payload_mass=payload_mass,
+        fin_mass=0.0,
+        x_cg=x_cg,
+        y_cg=0.0,
+        z_cg=z_cg,
+        i_xx=i_xx,
+        i_yy=i_yy,
+        i_zz=i_zz,
+        i_xz=i_xz,
+    )
+
+
+def compute_mass_breakdown(
+    wing_geom: Any,
+    fin_config: FinConfig | None = None,
+    mission: Mission | None = None,
+    *,
+    payload_x_cg_m: float | None = None,
+    payload_z_cg_m: float = 0.0,
+    z_wing_surface_m: float = 0.0,
+    mass_breakdown: MassBreakdown | None = None,
+) -> AircraftMassBreakdown:
+    """Compute aircraft mass, 3D CG, and parallel-axis inertia including optional vertical fins."""
+    pf = _resolve_planform(wing_geom)
+    mission_obj = mission or Mission()
+    base = compute_base_wing_mass(
+        pf,
+        mission_obj,
+        payload_x_cg_m=payload_x_cg_m,
+        payload_z_cg_m=payload_z_cg_m,
+        mass_breakdown=mass_breakdown,
+    )
+
+    if fin_config is None or not fin_config.enabled:
+        return base
+
+    fin_props = fin_config.mass_properties(
+        pf,
+        mission_obj.areal_structural_density,
+        z_wing_surface_m=z_wing_surface_m,
+    )
+    mass_fins = float(fin_props["mass_total_kg"])
+    mass_one = float(fin_props["mass_single_kg"])
+    x_cg_fin = float(fin_props["x_cg_fin_m"])
+    z_cg_fin = float(fin_props["z_cg_fin_m"])
+    y_positions = fin_props["y_positions_m"]
+
+    m_base = float(base.total_mass)
+    m_total = float(m_base + mass_fins)
+    x_cg_total = float((m_base * base.x_cg + mass_fins * x_cg_fin) / m_total)
+    y_cg_total = float((m_base * base.y_cg + sum(mass_one * y_k for y_k in y_positions)) / m_total)
+    z_cg_total = float((m_base * base.z_cg + mass_fins * z_cg_fin) / m_total)
+
+    # Parallel-axis (Huygens-Steiner) transfer from base CG and each fin centroid to global CG
+    dx_b = base.x_cg - x_cg_total
+    dy_b = base.y_cg - y_cg_total
+    dz_b = base.z_cg - z_cg_total
+
+    i_xx_total = float(base.i_xx + m_base * (dy_b**2 + dz_b**2))
+    i_yy_total = float(base.i_yy + m_base * (dx_b**2 + dz_b**2))
+    i_zz_total = float(base.i_zz + m_base * (dx_b**2 + dy_b**2))
+    i_xz_total = float(base.i_xz + m_base * dx_b * dz_b)
+
+    dx_f = x_cg_fin - x_cg_total
+    dz_f = z_cg_fin - z_cg_total
+    for y_k in y_positions:
+        dy_f = float(y_k) - y_cg_total
+        i_xx_total += mass_one * (dy_f**2 + dz_f**2)
+        i_yy_total += mass_one * (dx_f**2 + dz_f**2)
+        i_zz_total += mass_one * (dx_f**2 + dy_f**2)
+        i_xz_total += mass_one * dx_f * dz_f
+
+    return AircraftMassBreakdown(
+        total_mass=m_total,
+        wing_mass=base.wing_mass,
+        payload_mass=base.payload_mass,
+        fin_mass=mass_fins,
+        x_cg=x_cg_total,
+        y_cg=y_cg_total,
+        z_cg=z_cg_total,
+        i_xx=float(i_xx_total),
+        i_yy=float(i_yy_total),
+        i_zz=float(i_zz_total),
+        i_xz=float(i_xz_total),
+        s_fin_m2=float(fin_props["s_fin_m2"]),
+        s_wet_fins_m2=float(fin_props["s_wet_fins_m2"]),
+        x_cg_fin_m=x_cg_fin,
+        z_cg_fin_m=z_cg_fin,
+    )
