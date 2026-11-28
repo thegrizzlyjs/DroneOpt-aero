@@ -57,6 +57,7 @@ from .geometry_3d import (
     build_3d_plotter,
     build_airplane_3d,
     build_wing_mesh,
+    export_stl,
     export_stl_bytes,
     ingest_cfd_vtk,
     launch_native_cfd_viewer,
@@ -576,7 +577,19 @@ def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, 
     )
     secs_df = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
     stl_path = runs_root / chosen["run"] / "aile.stl"
-    write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
+    if rjob.fins.enabled:
+        export_stl(
+            x,
+            stl_path,
+            minimum_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+            mission=rjob.mission,
+            param_mode=rjob.param_mode,
+            winglets=rjob.winglets,
+            fins=rjob.fins,
+            scale=1000.0,
+        )
+    else:
+        write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
     return {
         "design_json": design_json,
         "sections_df": secs_df,
@@ -753,6 +766,7 @@ def build_vlm_vs_cfd_comparison(
         wing_design,
         mission=rjob.mission,
         winglets=rjob.winglets,
+        fins=rjob.fins,
     )
     airplane.xyz_ref = [x_cg, 0.0, 0.0]
 
@@ -770,7 +784,7 @@ def build_vlm_vs_cfd_comparison(
     ).run()
     vlm_cl = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
     vlm_cdi = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
-    vlm_cd0 = float(profile_cd0(pf, rjob.mission, v_inf_ms)[0])
+    vlm_cd0 = float(profile_cd0(pf, rjob.mission, v_inf_ms, fins=rjob.fins)[0])
     vlm_cd = vlm_cd0 + vlm_cdi
     vlm_cm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
     vlm_finesse = float(vlm_cl / vlm_cd) if vlm_cd > 1e-9 else 0.0
@@ -890,6 +904,7 @@ def prepare_3d_viewer_context(
         mission=rjob.mission,
         param_mode=rjob.param_mode,
         winglets=rjob.winglets,
+        fins=rjob.fins,
         dihedral_deg=opts.dihedral_deg,
         minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
     )

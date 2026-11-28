@@ -20,13 +20,14 @@ import numpy as np
 import pandas as pd
 
 from .aero import isa, profile_cd0
-from .config import Mission, WingDesign, WingletConfig, planform
+from .config import FinConfig, Mission, WingDesign, WingletConfig, planform
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
     _normalize_design_inputs,
     build_airplane_3d,
     build_wing_mesh,
     export_stl,
+    generate_su2_mesh_with_fins,
     generate_synthetic_cfd_vtu,
     generate_volume_mesh,
     inspect_su2_mesh,
@@ -2167,6 +2168,7 @@ class CandidateResult:
     cmy_vlm: float = 0.0
     param_mode: str = "smooth"
     winglets: WingletConfig | Mapping[str, Any] | None = None
+    fins: FinConfig | Mapping[str, Any] | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
@@ -2377,6 +2379,26 @@ def build_su2_mesh(
     """Build a watertight STL from an AeroSandbox Airplane (or reuse STL) and mesh the SU2 fluid volume."""
     out_su2 = Path(output_su2_path)
     out_su2.parent.mkdir(parents=True, exist_ok=True)
+
+    fin_ctx = getattr(airplane_or_stl, "_droneopt_fins_ctx", None) if not isinstance(airplane_or_stl, (str, Path)) else None
+    if isinstance(fin_ctx, Mapping) and fin_ctx.get("fins") is not None and fin_ctx["fins"].enabled:
+        stl_file = Path(stl_path) if stl_path is not None else (out_su2.parent / "geometry.stl")
+        stl_file.parent.mkdir(parents=True, exist_ok=True)
+        generate_su2_mesh_with_fins(
+            stl_file,
+            out_su2,
+            mesh_size_farfield=farfield_mesh_size,
+            mesh_size_wall=wall_mesh_size,
+            wing_geom=fin_ctx["wing_design"],
+            fin_config=fin_ctx["fins"],
+            mission=Mission(thickness_ratio=float(fin_ctx["thickness_ratio"])),
+            winglets=fin_ctx.get("winglets"),
+            dihedral_deg=float(fin_ctx.get("dihedral_deg", 0.0)),
+            farfield_radius=farfield_radius,
+            minimum_te_thickness=minimum_te_thickness,
+            algorithm_3d=algorithm_3d,
+        )
+        return out_su2
 
     if isinstance(airplane_or_stl, (str, Path)):
         stl_file = Path(airplane_or_stl)
@@ -2789,13 +2811,23 @@ def _execute_single_cfd_case(
         for folder in (geom_dir, zero_dir, results_dir):
             folder.mkdir(parents=True, exist_ok=True)
 
-        airplane = build_airplane_3d(
-            wing_design,
-            mission=effective_mission,
-            winglets=resolved_winglets,
-            dihedral_deg=resolved_dihedral,
-            minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
-        )
+        cand_fins = getattr(mission, "fins", None)
+        if isinstance(cand, CandidateResult) and cand.fins is not None:
+            cand_fins = cand.fins
+        elif isinstance(cand, Mapping) and cand.get("fins") is not None:
+            cand_fins = cand["fins"]
+        elif getattr(cand, "fins", None) is not None:
+            cand_fins = getattr(cand, "fins")
+
+        airplane_kw: dict[str, Any] = {
+            "mission": effective_mission,
+            "winglets": resolved_winglets,
+            "dihedral_deg": resolved_dihedral,
+            "minimum_airfoil_TE_thickness": opts.minimum_te_thickness,
+        }
+        if cand_fins is not None:
+            airplane_kw["fins"] = cand_fins
+        airplane = build_airplane_3d(wing_design, **airplane_kw)
 
         metadata = {
             "config": asdict(cfd_cfg),
