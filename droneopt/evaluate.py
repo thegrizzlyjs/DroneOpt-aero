@@ -32,9 +32,9 @@ METRIC_KEYS = [
     "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "cm_trim", "CLa_per_rad", "x_np_m", "x_cg_m",
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
-    "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb",
+    "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb", "clb",
     "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-    "winglet_mass_kg", "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+    "winglet_mass_kg", "fin_mass_kg", "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
     "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
 ]
 
@@ -81,7 +81,7 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
     def total_power(V: float) -> float:
         q = 0.5 * rho * V**2
         CL = W / (q * plan["S"])
-        CD0 = float(profile_cd0(plan, mission, V)[0])
+        CD0 = float(profile_cd0(plan, mission, V, fins=job.fins)[0])
         CDi = CD_i_factor * CL**2
         drag = q * plan["S"] * (CD0 + CDi)
         return drag * V / mission.eta_total + mission.p_avionics_w
@@ -96,7 +96,7 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
     return speed
 
 
-def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power) -> float:
+def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power, fins=None) -> float:
     """Estimate maximum speed where required power does not exceed available power.
 
     Args:
@@ -105,6 +105,7 @@ def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power) -> float:
         W: Aircraft weight in newtons.
         CD_i_factor: Induced-drag coefficient relative to CL squared.
         eta_mech_power: Available mechanical power in watts.
+        fins: Optional vertical fin configuration.
 
     Returns:
         Estimated maximum flight speed in meters per second.
@@ -114,7 +115,7 @@ def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power) -> float:
     V = np.linspace(mission.v_cruise, 90.0, 400)
     q = 0.5 * rho * V**2
     CL = W / (q * plan["S"])
-    cd = profile_cd0(plan, mission, V) + CD_i_factor * CL**2
+    cd = profile_cd0(plan, mission, V, fins=fins) + CD_i_factor * CL**2
     power = q * plan["S"] * cd * V
     ok = power <= eta_mech_power
     if not ok[0]:
@@ -151,12 +152,15 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
     g[8] = (m["wing_loading_Npm2"] - c.wing_loading_max) / c.wing_loading_max
     if c.mass_max_kg > 0:
         g[9] = (m["mass_kg"] - c.mass_max_kg) / c.mass_max_kg
-    check_directional = c.check_directional or (
-        job.param_mode == "smooth" and job.winglets.enabled
-    )
-    cnb_min = max(c.cnb_min, job.winglets.cnb_min) if (
-        job.param_mode == "smooth" and job.winglets.enabled
-    ) else c.cnb_min
+    winglets_active = job.param_mode == "smooth" and job.winglets.enabled
+    fins_active = bool(job.fins.enabled)
+    check_directional = c.check_directional or winglets_active or fins_active
+    cnb_candidates = [c.cnb_min]
+    if winglets_active:
+        cnb_candidates.append(job.winglets.cnb_min)
+    if fins_active:
+        cnb_candidates.append(job.fins.cnb_min)
+    cnb_min = max(cnb_candidates)
     if check_directional:
         if np.isfinite(m["cnb"]):
             g[10] = (cnb_min - m["cnb"]) / max(abs(cnb_min), 0.02)
@@ -231,9 +235,18 @@ def evaluate_design(x, job: JobConfig) -> dict:
             winglet_components = job.winglets.components(
                 float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
             )
+        fin_mass = 0.0
+        fin_components = []
+        if job.fins.enabled:
+            fin_props = job.fins.mass_properties(plan, mission.areal_structural_density)
+            fin_mass = float(fin_props["mass_total_kg"])
+            fin_components = job.fins.components(plan, mission.areal_structural_density)
         if mass_inventory_enabled:
             inventory_mass = mass_breakdown.fixed_mass_kg()
-            fixed_mass = inventory_mass + winglet_mass
+            fixed_mass = (
+                inventory_mass + winglet_mass + fin_mass
+                if job.fins.enabled else inventory_mass + winglet_mass
+            )
             structure_override = (
                 mass_breakdown.manual_wing_structure_mass_kg
                 if mass_breakdown.structure_mode == "manual" else None
@@ -248,7 +261,10 @@ def evaluate_design(x, job: JobConfig) -> dict:
             )
         else:
             inventory_mass = mission.fixed_mass_kg
-            fixed_mass = inventory_mass + winglet_mass
+            fixed_mass = (
+                inventory_mass + winglet_mass + fin_mass
+                if job.fins.enabled else inventory_mass + winglet_mass
+            )
             structure_override = None
             structure_cg = None
         mass, st = converge_mass(
@@ -266,12 +282,17 @@ def evaluate_design(x, job: JobConfig) -> dict:
         CL_req = W / (q * S)
 
         airplane, _, _ = build_airplane(
-            x, mission, job.param_mode, winglets=job.winglets
+            x, mission, job.param_mode, winglets=job.winglets, fins=job.fins
         )
-        check_directional = job.constraints.check_directional or (
-            job.param_mode == "smooth" and job.winglets.enabled
+        check_directional = (
+            job.constraints.check_directional
+            or (job.param_mode == "smooth" and job.winglets.enabled)
+            or job.fins.enabled
         )
-        a = vlm_trim(airplane, mission, job.resolution, CL_req, check_directional)
+        beta_probe = 2.0 if job.fins.enabled else 3.0
+        a = vlm_trim(
+            airplane, mission, job.resolution, CL_req, check_directional, beta_probe=beta_probe
+        )
 
         stall = stall_estimate(d, plan, mission)
         vstall = float(np.sqrt(2.0 * W / (rho * S * stall["CLmax"])))
@@ -298,6 +319,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 ),
                 winglet_mass_kg=winglet_mass,
                 winglet_cg_m=(winglet_x, winglet_y, winglet_z),
+                extra_components=fin_components if job.fins.enabled else None,
                 cg_tolerance_mac=job.constraints.cg_tolerance_mac,
             )
             physical_cg_x = cg_res.physical_cg_x_m
@@ -308,6 +330,10 @@ def evaluate_design(x, job: JobConfig) -> dict:
             battery_x_opt = cg_res.battery_x_opt_m
             battery_position_feasible = bool(cg_res.battery_fits_bay and cg_res.cg_aligned)
             if cg_res.battery_fits_bay:
+                inertia_extra = (
+                    [*winglet_components, *fin_components]
+                    if job.fins.enabled else winglet_components
+                )
                 inertia = mass_breakdown.compute_inertia(
                     cg_m=(physical_cg_x, physical_cg_y, physical_cg_z),
                     structure_mass_kg=float(st["total"]),
@@ -321,7 +347,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
                         float(st.get("Iyy_cg_kg_m2", 0.0)),
                         float(st.get("Izz_cg_kg_m2", 0.0)),
                     ),
-                    extra_components=winglet_components,
+                    extra_components=inertia_extra,
                     battery_x_override_m=battery_x_opt,
                 )
                 ixx_kg_m2 = inertia.Ixx_kg_m2
@@ -329,10 +355,12 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 izz_kg_m2 = inertia.Izz_kg_m2
                 ixz_kg_m2 = inertia.Ixz_kg_m2
 
-        CD0_cruise = float(profile_cd0(plan, mission, V)[0])
+        CD0_cruise = float(profile_cd0(plan, mission, V, fins=job.fins)[0])
         CDi_cruise = a["CDi"]
         k_i = CDi_cruise / CL_req**2
-        vmax = vmax_estimate(plan, mission, W, k_i, mission.p_max_elec_w * mission.eta_total)
+        vmax = vmax_estimate(
+            plan, mission, W, k_i, mission.p_max_elec_w * mission.eta_total, fins=job.fins
+        )
 
         if mission.endurance_speed_mode == "fixed":
             v_endurance = V
@@ -346,7 +374,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             )
             q_endurance = 0.5 * rho * v_endurance**2
             CL_endurance = W / (q_endurance * S)
-            CD0 = float(profile_cd0(plan, mission, v_endurance)[0])
+            CD0 = float(profile_cd0(plan, mission, v_endurance, fins=job.fins)[0])
             CDi = k_i * CL_endurance**2
 
             lower = vstall * job.constraints.stall_margin
@@ -384,12 +412,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
             finesse=CL_endurance / CD, drag_N=drag, power_W=power, endurance_min=endurance,
             v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
             cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
-            cnb=a["cnb"],
+            cnb=a["cnb"], clb=a["clb"],
             physical_cg_x_m=physical_cg_x,
             physical_cg_y_m=physical_cg_y,
             physical_cg_z_m=physical_cg_z,
             cg_error_mac=cg_error_mac,
             winglet_mass_kg=winglet_mass,
+            fin_mass_kg=fin_mass,
             battery_position_feasible=battery_position_feasible,
             battery_x_required_m=battery_x_required,
             battery_x_opt_m=battery_x_opt,
@@ -400,7 +429,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         )
         if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
-        optional_metrics = {"cnb"}
+        optional_metrics = {"cnb", "clb"}
         if not mass_inventory_enabled:
             optional_metrics.update({
                 "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",

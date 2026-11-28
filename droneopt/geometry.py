@@ -5,7 +5,7 @@ import struct
 
 import numpy as np
 
-from .config import AirfoilProfile, decode, planform, ETA, WingletConfig
+from .config import AirfoilProfile, FinConfig, WingletConfig, decode, planform, ETA
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -35,11 +35,73 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     return np.column_stack([X, Y])
 
 
+def build_fin_wing(plan, fins: FinConfig):
+    """Build an AeroSandbox vertical stabilizer wing (central or symmetric twin fins)."""
+    import aerosandbox as asb
+
+    fin_airfoil = asb.Airfoil(name=fins.airfoil_name.lower())
+    half_span = float(plan["span"]) / 2.0
+    dx_sweep = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
+    tip_chord = float(fins.root_chord_m) * float(fins.taper_ratio)
+
+    if fins.layout == "central":
+        x_wing_le = float(np.interp(0.0, plan["y"], plan["x_le"]))
+        c_wing_local = float(np.interp(0.0, plan["y"], plan["c"]))
+        x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+        return asb.Wing(
+            name="FinCentral",
+            symmetric=False,
+            xsecs=[
+                asb.WingXSec(
+                    xyz_le=[x_root_le, 0.0, 0.0],
+                    chord=float(fins.root_chord_m),
+                    twist=0.0,
+                    airfoil=fin_airfoil,
+                ),
+                asb.WingXSec(
+                    xyz_le=[x_root_le + dx_sweep, 0.0, float(fins.height_m)],
+                    chord=tip_chord,
+                    twist=0.0,
+                    airfoil=fin_airfoil,
+                ),
+            ],
+        )
+
+    eta = float(fins.span_fraction)
+    y_wing = eta * half_span
+    x_wing_le = float(np.interp(y_wing, plan["y"], plan["x_le"]))
+    c_wing_local = float(np.interp(y_wing, plan["y"], plan["c"]))
+    x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+    cant_rad = float(np.radians(fins.cant_deg))
+    dy_tip = float(fins.height_m) * float(np.sin(cant_rad))
+    dz_tip = float(fins.height_m) * float(np.cos(cant_rad))
+    y_root = max(y_wing, 1e-3) if (y_wing == 0.0 and abs(fins.cant_deg) < 1e-6) else y_wing
+    return asb.Wing(
+        name="FinTwin",
+        symmetric=True,
+        xsecs=[
+            asb.WingXSec(
+                xyz_le=[x_root_le, y_root, 0.0],
+                chord=float(fins.root_chord_m),
+                twist=float(fins.toe_in_deg),
+                airfoil=fin_airfoil,
+            ),
+            asb.WingXSec(
+                xyz_le=[x_root_le + dx_sweep, y_root + dy_tip, dz_tip],
+                chord=tip_chord,
+                twist=float(fins.toe_in_deg),
+                airfoil=fin_airfoil,
+            ),
+        ],
+    )
+
+
 def build_airplane(
     x_vec,
     mission,
     param_mode: str = "smooth",
     winglets: WingletConfig | None = None,
+    fins: FinConfig | None = None,
 ):
     """Build an AeroSandbox airplane model and return its planform and design.
 
@@ -48,6 +110,7 @@ def build_airplane(
         mission: Mission configuration used for wing thickness.
         param_mode: "smooth" or "legacy" geometry encoding.
         winglets: Optional winglet geometry; omitted to preserve the original airplane.
+        fins: Optional vertical fin geometry; omitted when disabled.
 
     Returns:
         A tuple of (AeroSandbox airplane, planform dictionary, decoded design).
@@ -96,6 +159,8 @@ def build_airplane(
             ],
         )
         wings.append(winglet)
+    if fins is not None and fins.enabled:
+        wings.append(build_fin_wing(p, fins))
     return asb.Airplane(name="aile_volante", wings=wings, xyz_ref=[x_ref, 0.0, 0.0]), p, d
 
 

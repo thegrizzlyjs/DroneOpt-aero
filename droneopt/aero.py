@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .config import Mission, Resolution, trapz
+from .config import FinConfig, Mission, Resolution, trapz
 
 # Efficacité de la torsion sur la distribution de portance locale (théorie linéaire, amortie
 # par l'induit). 2*pi/rad * 0.5 -> par degré :
@@ -28,13 +28,56 @@ def isa(alt_m: float) -> tuple[float, float]:
     return rho, mu
 
 
-def profile_cd0(plan: dict, mission: Mission, V) -> np.ndarray:
+def fin_thickness_ratio(airfoil_name: str, default: float = 0.09) -> float:
+    """Infer thickness-to-chord ratio from a symmetric NACA 4-digit fin airfoil name."""
+    s = str(airfoil_name or "").strip().lower()
+    if len(s) == 8 and s.startswith("naca") and s[4:].isdigit():
+        digits = int(s[6:8])
+        if digits > 0:
+            return digits / 100.0
+    return float(default)
+
+
+def fin_interference_cd0(plan: dict, fins: FinConfig | None) -> float:
+    """Compute wing-fin junction interference drag increment referenced to wing S_ref."""
+    if fins is None or not fins.enabled:
+        return 0.0
+    tc_root = fin_thickness_ratio(fins.airfoil_name)
+    s_fin = fins.single_fin_area_m2()
+    return float(fins.num_fins * 1.2 * (tc_root**2) * (s_fin / float(plan["S"])))
+
+
+def fin_profile_cd0(plan: dict, mission: Mission, V, fins: FinConfig | None) -> np.ndarray:
+    """Calculate strip-integrated profile and interference CD0 of vertical fins."""
+    V = np.atleast_1d(np.asarray(V, dtype=float))
+    if fins is None or not fins.enabled:
+        return np.zeros_like(V, dtype=float)
+    rho, mu = isa(mission.altitude_m)
+    height = float(fins.height_m)
+    c_root = float(fins.root_chord_m)
+    taper = float(fins.taper_ratio)
+    zz = np.linspace(0.0, height, 41)
+    cc = c_root * (1.0 - (1.0 - taper) * (zz / height))
+    tc = fin_thickness_ratio(fins.airfoil_name)
+    ff_fin = 1.0 + 2.0 * tc + 60.0 * tc**4
+    re = np.clip(rho * V[:, None] * cc[None, :] / mu, 2e4, None)
+    cf_turb = 0.455 / np.log10(re) ** 2.58
+    cf_lam = 1.328 / np.sqrt(re)
+    f = mission.laminar_fraction
+    cf = f * cf_lam + (1.0 - f) * cf_turb
+    wet_fins = 2.0 * fins.num_fins * (1.0 + 0.25 * tc) * trapz(cf * cc[None, :], zz, axis=1)
+    cd0_visc = ff_fin * mission.excess_drag * wet_fins / float(plan["S"])
+    return cd0_visc + fin_interference_cd0(plan, fins)
+
+
+def profile_cd0(plan: dict, mission: Mission, V, fins: FinConfig | None = None) -> np.ndarray:
     """Calculate profile and parasite drag coefficients across Reynolds bands.
 
     Args:
         plan: Planform geometry dictionary.
         mission: Mission configuration.
         V: One speed or an array of speeds in meters per second.
+        fins: Optional vertical fin configuration.
 
     Returns:
         Zero-lift drag coefficients referenced to planform area.
@@ -52,7 +95,10 @@ def profile_cd0(plan: dict, mission: Mission, V) -> np.ndarray:
     f = mission.laminar_fraction
     cf = f * cf_lam + (1.0 - f) * cf_turb
     wet = 4.0 * (1.0 + 0.25 * t) * trapz(cf * cc[None, :], yy, axis=1)   # 2 faces x 2 demi-ailes
-    return ff * mission.excess_drag * wet / plan["S"] + mission.extra_cda_m2 / plan["S"]
+    base_cd0 = ff * mission.excess_drag * wet / plan["S"] + mission.extra_cda_m2 / plan["S"]
+    if fins is None or not fins.enabled:
+        return base_cd0
+    return base_cd0 + fin_profile_cd0(plan, mission, V, fins)
 
 
 def stall_estimate(design: dict, plan: dict, mission: Mission) -> dict:
@@ -147,8 +193,36 @@ def _vlm(airplane, V, alpha, beta, atm, res: Resolution) -> dict:
             if np.size(v) == 1}
 
 
+def directional_stability_vlm(
+    airplane,
+    mission: Mission,
+    res: Resolution,
+    alpha_deg: float = 0.0,
+    beta_deg: float = 2.0,
+) -> dict[str, float]:
+    """Compute lateral-directional VLM derivatives (Cn_beta, Cl_beta, CY_beta) and zero-beta values."""
+    import aerosandbox as asb
+
+    if beta_deg == 0.0:
+        raise ValueError("beta_deg doit être non nul pour calculer les dérivées directionnelles.")
+    atm = asb.Atmosphere(altitude=mission.altitude_m)
+    V = mission.v_cruise
+    r0 = _vlm(airplane, V, alpha_deg, 0.0, atm, res)
+    rb = _vlm(airplane, V, alpha_deg, beta_deg, atm, res)
+    beta_rad = float(np.radians(beta_deg))
+    return {
+        "Cn_0": float(r0["Cn"]),
+        "CY_0": float(r0["CY"]),
+        "Cl_0": float(r0["Cl"]),
+        "Cn_beta": float((rb["Cn"] - r0["Cn"]) / beta_rad),
+        "Cl_beta": float((rb["Cl"] - r0["Cl"]) / beta_rad),
+        "CY_beta": float((rb["CY"] - r0["CY"]) / beta_rad),
+    }
+
+
 def vlm_trim(airplane, mission: Mission, res: Resolution, CL_req: float,
-             check_directional: bool = False, alpha_probe: float = 5.0) -> dict:
+             check_directional: bool = False, alpha_probe: float = 5.0,
+             beta_probe: float = 3.0) -> dict:
     """Trois calculs VLM (alpha=0, alpha=probe, alpha de trim) -> CLa, Cma, point neutre, CG de trim, CDi.
 
     Le trim est obtenu en plaçant le CG : x_cg = x_ref - Cm_ref/CL * c_ref  (sans gouverne).
@@ -179,10 +253,13 @@ def vlm_trim(airplane, mission: Mission, res: Resolution, CL_req: float,
     CDi = rt.get("CD", rt.get("CDi", np.nan))
 
     cnb = np.nan
+    clb = np.nan
     if check_directional:
-        rb = _vlm(airplane, V, alpha_trim, 3.0, atm, res)
-        cnb = (rb["Cn"] - rt["Cn"]) / np.radians(3.0)
+        rb = _vlm(airplane, V, alpha_trim, beta_probe, atm, res)
+        beta_rad = np.radians(beta_probe)
+        cnb = (rb["Cn"] - rt["Cn"]) / beta_rad
+        clb = (rb["Cl"] - rt["Cl"]) / beta_rad
 
     return dict(s_ref=s_ref, c_ref=c_ref, x_ref=x_ref, CLa=CLa, Cma=Cma, alpha_trim=alpha_trim,
-                Cm_ref=Cm_ref, cm_trim=float(cm_trim), x_np=x_np, x_cg=x_cg, static_margin=sm, CDi=float(CDi), cnb=float(cnb),
-                CL0=r0["CL"])
+                Cm_ref=Cm_ref, cm_trim=float(cm_trim), x_np=x_np, x_cg=x_cg, static_margin=sm, CDi=float(CDi),
+                cnb=float(cnb), clb=float(clb), CL0=r0["CL"])

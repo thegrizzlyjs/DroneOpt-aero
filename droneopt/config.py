@@ -868,6 +868,7 @@ class MassBreakdown:
         structure_cg_m: tuple[float, float, float],
         winglet_mass_kg: float = 0.0,
         winglet_cg_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        extra_components: list[MassComponent] | None = None,
         cg_tolerance_mac: float = 0.01,
     ) -> CGAlignmentResult:
         """Slide the battery within its bay to match trim_cg_x_m as closely as possible."""
@@ -880,6 +881,8 @@ class MassBreakdown:
         m_bat = float(self.battery.mass_kg)
         non_bat = self.non_battery_components()
         m_non_bat = sum(float(c.mass_kg) for c in non_bat) + struct_m + wlet_m
+        if extra_components:
+            m_non_bat += sum(float(c.mass_kg) for c in extra_components)
         total_mass = m_bat + m_non_bat
 
         mx_non_bat = (
@@ -897,6 +900,10 @@ class MassBreakdown:
             + struct_m * float(structure_cg_m[2])
             + wlet_m * float(winglet_cg_m[2])
         )
+        if extra_components:
+            mx_non_bat += sum(float(c.mass_kg) * float(c.x_m) for c in extra_components)
+            my_non_bat += sum(float(c.mass_kg) * float(c.y_m) for c in extra_components)
+            mz_non_bat += sum(float(c.mass_kg) * float(c.z_m) for c in extra_components)
 
         x_bat_req = float((total_mass * trim_x - mx_non_bat) / m_bat)
         travel_lo, travel_hi = self.battery_travel_bounds_m()
@@ -1441,6 +1448,7 @@ class FinConfig:
     toe_in_deg: float = 0.0
     airfoil_name: str = "naca0009"
     optimize_fins: bool = False
+    cnb_min: float = 0.001
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
@@ -1470,6 +1478,7 @@ class FinConfig:
         if not self.airfoil_name:
             raise ValueError("FinConfig.airfoil_name ne peut pas être vide.")
         self.optimize_fins = bool(self.optimize_fins)
+        self.cnb_min = _require_positive(self.cnb_min, "FinConfig.cnb_min")
 
     @property
     def num_fins(self) -> int:
@@ -1669,9 +1678,14 @@ class JobConfig:
         if self.param_mode == "legacy":
             self.constraints.check_directional = False
             self.constraints.check_ar = False
-        if self.param_mode == "smooth" and self.winglets.enabled:
+        if (self.param_mode == "smooth" and self.winglets.enabled) or self.fins.enabled:
             self.constraints.check_directional = True
-            self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+            cnb_candidates = [self.constraints.cnb_min]
+            if self.param_mode == "smooth" and self.winglets.enabled:
+                cnb_candidates.append(self.winglets.cnb_min)
+            if self.fins.enabled:
+                cnb_candidates.append(self.fins.cnb_min)
+            self.constraints.cnb_min = max(cnb_candidates)
         if self.mass_breakdown.enabled:
             self.constraints.check_physical_cg = True
         self.validate_bounds()
@@ -1728,6 +1742,9 @@ class JobConfig:
             self.constraints.check_ar = True
             if self.winglets.enabled:
                 self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+        if self.fins.enabled:
+            self.constraints.check_directional = True
+            self.constraints.cnb_min = max(self.constraints.cnb_min, self.fins.cnb_min)
 
     def apply_effort_preset(self, effort_name: str) -> None:
         """Apply a named exploration effort preset to algorithm and resolution settings."""
