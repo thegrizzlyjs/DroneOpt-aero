@@ -66,7 +66,16 @@ from .geometry_3d import (
     validate_mesh,
 )
 from .plots import METRIC_LABELS
-from .selection import apply_filters, pareto_front, rank_designs
+from .selection import (
+    CfdSelectionCriteria,
+    RankedCandidate,
+    aero_fidelity_score,
+    apply_filters,
+    pareto_front,
+    rank_designs,
+    rank_pareto_with_cfd,
+    recalibrate_pareto_dataframe,
+)
 
 DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
 DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
@@ -348,26 +357,20 @@ def load_run_analysis(run_dir: Path, hist: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def select_compromise(
+def _finalize_compromise_payload(
+    *,
     analysis: dict[str, Any],
-    weights: dict[str, float],
-    method: str,
-    limits: dict[str, tuple[float, float]],
-) -> dict[str, Any] | None:
-    """Filter Pareto front, rank designs, recompute VLM/mass balance, and format outputs."""
-    front: pd.DataFrame = analysis["front"]
-    sel = apply_filters(front, limits)
-    if sel.empty:
-        return None
-
-    rjob: JobConfig = analysis["job"]
+    sel: pd.DataFrame,
+    ranked: pd.DataFrame,
+    rjob: JobConfig,
+) -> dict[str, Any]:
+    """Re-evaluate the top-ranked compromise design and format display outputs."""
     objs = rjob.objectives
     run_var_keys: list[str] = analysis["run_var_keys"]
     base_row = analysis["base_row"]
     base_valid: bool = analysis["base_valid"]
     feasible: pd.DataFrame = analysis["feasible"]
 
-    ranked = rank_designs(sel, objs, weights, method)
     best = ranked.iloc[0].to_dict()
     chosen_x = np.array([best[k] for k in run_var_keys], dtype=float)
     recomputed = evaluate_design(chosen_x, rjob)
@@ -453,6 +456,98 @@ def select_compromise(
         "feasible_sample": feasible_sample,
         "top_df": top_df,
     }
+
+
+def select_compromise(
+    analysis: dict[str, Any],
+    weights: dict[str, float],
+    method: str,
+    limits: dict[str, tuple[float, float]],
+) -> dict[str, Any] | None:
+    """Filter Pareto front, rank designs, recompute VLM/mass balance, and format outputs."""
+    front: pd.DataFrame = analysis["front"]
+    sel = apply_filters(front, limits)
+    if sel.empty:
+        return None
+
+    rjob: JobConfig = analysis["job"]
+    ranked = rank_designs(sel, rjob.objectives, weights, method)
+    return _finalize_compromise_payload(
+        analysis=analysis,
+        sel=sel,
+        ranked=ranked,
+        rjob=rjob,
+    )
+
+
+def select_compromise_with_cfd(
+    analysis: dict[str, Any],
+    cfd_results: Sequence[Any],
+    weights: dict[str, float],
+    method: str = "tchebycheff",
+    limits: dict[str, tuple[float, float]] | None = None,
+    criteria: CfdSelectionCriteria | None = None,
+) -> dict[str, Any] | None:
+    """Filter Pareto front, apply CFD guardrails & delta calibration, and re-rank compromises."""
+    front: pd.DataFrame = analysis["front"]
+    sel = apply_filters(front, limits or {})
+    if sel.empty:
+        return None
+
+    rjob: JobConfig = analysis["job"]
+    crit = criteria or CfdSelectionCriteria()
+    vlm_ranked = rank_designs(sel, rjob.objectives, weights, method)
+    recal_df, ranked_cands, cal_stats = recalibrate_pareto_dataframe(
+        vlm_ranked,
+        cfd_results,
+        crit,
+        mission=rjob.mission,
+    )
+
+    valid_df = recal_df[~recal_df["is_rejected"]].reset_index(drop=True)
+    rejected_df = recal_df[recal_df["is_rejected"]].reset_index(drop=True)
+
+    if valid_df.empty:
+        hybrid_ranked = rejected_df.assign(
+            score=np.inf,
+            rang=np.arange(1, len(rejected_df) + 1),
+        )
+        return {
+            "sel": sel,
+            "ranked": hybrid_ranked,
+            "recalibrated_front": recal_df,
+            "ranked_candidates": ranked_cands,
+            "calibration_stats": cal_stats,
+            "criteria": crit,
+            "all_rejected": True,
+            "best": None,
+            "chosen_x": None,
+            "chosen_state": None,
+            "recomputed": None,
+        }
+
+    valid_ranked = rank_designs(valid_df, rjob.objectives, weights, method)
+    if not rejected_df.empty:
+        rejected_sorted = rejected_df.assign(
+            score=np.inf,
+            rang=np.arange(len(valid_ranked) + 1, len(valid_ranked) + len(rejected_df) + 1),
+        )
+        hybrid_ranked = pd.concat([valid_ranked, rejected_sorted], ignore_index=True)
+    else:
+        hybrid_ranked = valid_ranked
+
+    payload = _finalize_compromise_payload(
+        analysis=analysis,
+        sel=sel,
+        ranked=hybrid_ranked,
+        rjob=rjob,
+    )
+    payload["recalibrated_front"] = recal_df
+    payload["ranked_candidates"] = ranked_cands
+    payload["calibration_stats"] = cal_stats
+    payload["criteria"] = crit
+    payload["all_rejected"] = False
+    return payload
 
 
 # --------------------------------------------------------------------------- #
