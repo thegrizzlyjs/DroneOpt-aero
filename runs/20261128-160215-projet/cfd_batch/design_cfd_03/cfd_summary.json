@@ -1,0 +1,21 @@
+{
+  "design_id": "pareto_03",
+  "status": "SUCCESS",
+  "converged": true,
+  "cauchy_converged": false,
+  "iterations_completed": 800,
+  "execution_time_sec": 33.60455107688904,
+  "cl": 0.2288009405,
+  "cd": 0.03472950205,
+  "ld": 6.58808583464847,
+  "cmy": -0.02784750883,
+  "CL": 0.2288009405,
+  "CD": 0.03472950205,
+  "Cm": -0.02784750883,
+  "finesse": 6.58808583464847,
+  "alpha_deg": 9.322395539332135,
+  "beta_deg": 0.0,
+  "v_inf_ms": 16.0,
+  "mode": "su2",
+  "is_fallback": false
+}
