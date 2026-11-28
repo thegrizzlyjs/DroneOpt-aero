@@ -405,6 +405,18 @@ def _finalize_compromise_payload(
                         "Z (m)": comp.z_m,
                     }
                 )
+        if rjob.fins.enabled:
+            plan = planform(decode(chosen_x, rjob.param_mode))
+            for comp in rjob.fins.components(plan, rjob.mission.areal_structural_density):
+                mass_inventory_rows.append(
+                    {
+                        "Composant": comp.name,
+                        "Masse (kg)": comp.mass_kg,
+                        "X (m)": comp.x_m,
+                        "Y (m)": comp.y_m,
+                        "Z (m)": comp.z_m,
+                    }
+                )
 
     near_bounds = variables_near_bounds(rjob, chosen_x)
     active = active_constraints(recomputed["g"])
@@ -577,6 +589,7 @@ def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, 
     )
     secs_df = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
     stl_path = runs_root / chosen["run"] / "aile.stl"
+    stl_path.parent.mkdir(parents=True, exist_ok=True)
     if rjob.fins.enabled:
         export_stl(
             x,
@@ -1146,6 +1159,7 @@ def build_cfd_batch_candidates(
                     cmy_vlm=cmy_val,
                     param_mode=str(item.get("param_mode", job.param_mode)),
                     winglets=item.get("winglets", job.winglets),
+                    fins=item.get("fins", job.fins),
                     metrics=dict(item),
                 )
             )
@@ -1154,6 +1168,203 @@ def build_cfd_batch_candidates(
                 f"Type de candidat non pris en charge pour le batch CFD : {type(item).__name__}."
             )
     return candidates
+
+
+def default_batch_cfd_options(job: JobConfig | None = None) -> CfdOptions:
+    """Build CfdOptions configured with the best locally available solver for Top-N audit."""
+    solvers = detect_cfd_solvers()
+    preferred = "su2" if solvers.su2_cfd else "fallback"
+    return CfdOptions(
+        max_iterations=800,
+        cauchy_elems=100,
+        cauchy_eps=1e-4,
+        cauchy_field="DRAG",
+        preferred_solver=preferred,
+        output_paraview=False,
+    )
+
+
+def build_cfd_comparison_table(
+    vlm_ranked: pd.DataFrame,
+    cfd_results: Sequence[Any],
+    criteria: CfdSelectionCriteria | None = None,
+    *,
+    cfd_compromise: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Format a side-by-side VLM vs CFD comparison table with fidelity and guardrail decisions."""
+    columns = [
+        "ID Design",
+        "CL (VLM)",
+        "CL (CFD)",
+        "Δ CL (%)",
+        "CD (VLM)",
+        "CD (CFD)",
+        "Δ CD (%)",
+        "L/D (CFD)",
+        "Fidélité",
+        "Statut Cauchy",
+        "Décision",
+    ]
+    if not cfd_results:
+        return pd.DataFrame(columns=columns)
+
+    records: list[dict[str, Any]] = []
+    if vlm_ranked is not None and not vlm_ranked.empty:
+        for idx, row in enumerate(vlm_ranked.to_dict(orient="records")):
+            rec = dict(row)
+            rec["id"] = str(rec.get("design_id") or rec.get("id") or f"pareto_{idx + 1:02d}")
+            records.append(rec)
+
+    ranked_candidates, _ = rank_pareto_with_cfd(records, cfd_results, criteria)
+    rc_by_id = {rc.candidate_id: rc for rc in ranked_candidates}
+
+    top1_id = ""
+    if (
+        cfd_compromise is not None
+        and not cfd_compromise.get("all_rejected", False)
+        and isinstance(cfd_compromise.get("best"), Mapping)
+    ):
+        top1_id = str(cfd_compromise["best"].get("design_id") or "")
+    if not top1_id:
+        for rc in ranked_candidates:
+            if not rc.is_rejected and rc.final_rank == 1:
+                top1_id = rc.candidate_id
+                break
+
+    def _opt_float(obj: Any, *keys: str) -> float | None:
+        for k in keys:
+            raw = obj.get(k) if isinstance(obj, Mapping) else getattr(obj, k, None)
+            if raw is None:
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(val):
+                return val
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for res in cfd_results:
+        design_id = str(
+            (res.get("design_id") or res.get("id"))
+            if isinstance(res, Mapping)
+            else (getattr(res, "design_id", None) or "")
+        )
+        status = str(res.get("status", "") if isinstance(res, Mapping) else getattr(res, "status", ""))
+        cauchy_ok = bool(
+            res.get("cauchy_converged", False)
+            if isinstance(res, Mapping)
+            else getattr(res, "cauchy_converged", False)
+        )
+        cl_vlm = _opt_float(res, "cl_vlm", "CL_cruise")
+        cd_vlm = _opt_float(res, "cd_vlm", "CD")
+        cl_cfd = _opt_float(res, "cl_cfd", "cl", "CL")
+        cd_cfd = _opt_float(res, "cd_cfd", "cd", "CD")
+        ld_cfd = _opt_float(res, "ld_cfd", "ld", "finesse")
+        if ld_cfd is None and cl_cfd is not None and cd_cfd is not None and abs(cd_cfd) > 1e-12:
+            ld_cfd = float(cl_cfd / cd_cfd)
+
+        d_cl = _opt_float(res, "delta_cl_pct")
+        if d_cl is None and cl_cfd is not None and cl_vlm is not None and abs(cl_vlm) > 1e-12:
+            d_cl = float(((cl_cfd - cl_vlm) / cl_vlm) * 100.0)
+        d_cd = _opt_float(res, "delta_cd_pct")
+        if d_cd is None and cd_cfd is not None and cd_vlm is not None and abs(cd_vlm) > 1e-12:
+            d_cd = float(((cd_cfd - cd_vlm) / cd_vlm) * 100.0)
+
+        rc = rc_by_id.get(design_id)
+        fidelity = rc.fidelity_score if rc is not None else aero_fidelity_score(d_cl, d_cd)
+        is_rejected = rc.is_rejected if rc is not None else (status == "FAILED")
+        rej_reason = rc.rejection_reason if rc is not None else None
+
+        if status == "FAILED":
+            cauchy_label = "Échec"
+        elif cauchy_ok and status in {"SUCCESS", "SKIPPED"}:
+            cauchy_label = "OK"
+        else:
+            cauchy_label = "Non conv."
+
+        if is_rejected:
+            decision = f"REJET ({rej_reason})" if rej_reason else "REJET"
+        elif design_id and design_id == top1_id:
+            decision = "TOP 1"
+        else:
+            decision = "Gardé"
+
+        rows.append(
+            {
+                "ID Design": design_id,
+                "CL (VLM)": round(cl_vlm, 3) if cl_vlm is not None else None,
+                "CL (CFD)": round(cl_cfd, 3) if cl_cfd is not None else None,
+                "Δ CL (%)": round(d_cl, 1) if d_cl is not None else None,
+                "CD (VLM)": round(cd_vlm, 4) if cd_vlm is not None else None,
+                "CD (CFD)": round(cd_cfd, 4) if cd_cfd is not None else None,
+                "Δ CD (%)": round(d_cd, 1) if d_cd is not None else None,
+                "L/D (CFD)": round(ld_cfd, 2) if ld_cfd is not None else None,
+                "Fidélité": f"{fidelity * 100.0:.1f} %",
+                "Statut Cauchy": cauchy_label,
+                "Décision": decision,
+            }
+        )
+    return pd.DataFrame(rows, columns=columns)
+
+
+def resolve_compromise_selection(
+    analysis: dict[str, Any],
+    weights: dict[str, float],
+    method: str,
+    limits: dict[str, tuple[float, float]],
+    *,
+    ranking_mode: str = "vlm",
+    cfd_results: Sequence[Any] | None = None,
+    criteria: CfdSelectionCriteria | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the active compromise payload using VLM or hybrid CFD high-fidelity re-ranking."""
+    vlm_comp = select_compromise(analysis, weights, method, limits)
+    if vlm_comp is None:
+        return None
+
+    cfd_list = list(cfd_results or [])
+    if not cfd_list:
+        vlm_comp["vlm_ranked"] = vlm_comp["ranked"]
+        vlm_comp["cfd_comparison_df"] = build_cfd_comparison_table(vlm_comp["ranked"], [])
+        vlm_comp["ranking_mode_active"] = "vlm"
+        vlm_comp["all_cfd_rejected"] = False
+        vlm_comp["calibration_stats"] = None
+        return vlm_comp
+
+    crit = criteria or analysis["job"].cfd_criteria
+    cfd_comp = select_compromise_with_cfd(
+        analysis,
+        cfd_list,
+        weights,
+        method=method,
+        limits=limits,
+        criteria=crit,
+    )
+    comp_df = build_cfd_comparison_table(
+        vlm_comp["ranked"],
+        cfd_list,
+        crit,
+        cfd_compromise=cfd_comp,
+    )
+    all_rejected = bool(cfd_comp is not None and cfd_comp.get("all_rejected", False))
+    cal_stats = cfd_comp.get("calibration_stats") if cfd_comp is not None else None
+
+    if ranking_mode == "cfd" and cfd_comp is not None and not all_rejected:
+        cfd_comp["vlm_ranked"] = vlm_comp["ranked"]
+        cfd_comp["cfd_comparison_df"] = comp_df
+        cfd_comp["ranking_mode_active"] = "cfd"
+        cfd_comp["all_cfd_rejected"] = False
+        cfd_comp["calibration_stats"] = cal_stats
+        return cfd_comp
+
+    vlm_comp["vlm_ranked"] = vlm_comp["ranked"]
+    vlm_comp["cfd_comparison_df"] = comp_df
+    vlm_comp["ranking_mode_active"] = "vlm_fallback" if (ranking_mode == "cfd" and all_rejected) else "vlm"
+    vlm_comp["all_cfd_rejected"] = all_rejected
+    vlm_comp["calibration_stats"] = cal_stats
+    return vlm_comp
 
 
 def run_pareto_cfd_batch(

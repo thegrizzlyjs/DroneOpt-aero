@@ -26,6 +26,7 @@ from droneopt.service import (
     apply_mass_inventory_rows,
     bounds_table_rows,
     build_viewer_3d_options,
+    default_batch_cfd_options,
     ensure_battery_bay,
     evaluate_start_design,
     export_hardware_config_json,
@@ -40,6 +41,7 @@ from droneopt.service import (
     list_cfd_case_dirs,
     list_completed_runs,
     list_run_dirs,
+    load_cfd_batch_summary,
     load_hardware_config_file,
     load_run_analysis,
     open_native_cfd_viewer,
@@ -49,6 +51,8 @@ from droneopt.service import (
     read_progress,
     read_run_log_tail,
     request_stop_run,
+    resolve_compromise_selection,
+    run_pareto_cfd_batch,
     save_hardware_config_file,
     select_compromise,
     stop_cfd_simulation,
@@ -136,6 +140,19 @@ def _reset_hardware_widget_state() -> None:
         "MassBreakdown.manual_wing_structure_mass_kg",
         "MassBreakdown.manual_wing_structure_cg_x_m",
         "Constraints.cg_tolerance_mac.inventory",
+    ):
+        st.session_state.pop(key, None)
+
+
+def _reset_fins_widget_state() -> None:
+    """Clear cached Streamlit widget keys for vertical fins on configuration import."""
+    for key in (
+        "fins.mode",
+        "fins.height_m",
+        "fins.root_chord_m",
+        "fins.sweep_deg",
+        "fins.span_fraction_pct",
+        "fins.optimize_fins",
     ):
         st.session_state.pop(key, None)
 
@@ -266,6 +283,8 @@ with tab_proj:
                     imported_job = import_job_config_bytes(import_file.getvalue())
                     st.session_state.job = imported_job
                     job = imported_job
+                    _reset_hardware_widget_state()
+                    _reset_fins_widget_state()
                     st.session_state.pop("start_eval", None)
                     st.session_state.pop("chosen", None)
                     st.success("Configuration importée.")
@@ -532,6 +551,77 @@ with tab_proj:
                     "Masse et dimensions des renforts : estimation provisoire."
                 )
 
+        with st.expander("Dérives & Empennage Vertical", expanded=False):
+            _fin_mode_options = ["disabled", "central", "twin"]
+            _fin_mode_labels = {
+                "disabled": "Désactivé",
+                "central": "Dérive centrale (Y=0)",
+                "twin": "Double dérive (Twin)",
+            }
+            _cur_fin_mode = (
+                "disabled"
+                if not job.fins.enabled
+                else ("central" if job.fins.layout == "central" else "twin")
+            )
+            fin_mode = st.radio(
+                "Configuration d'empennage vertical",
+                _fin_mode_options,
+                index=_fin_mode_options.index(_cur_fin_mode),
+                horizontal=True,
+                format_func=lambda mode: _fin_mode_labels[mode],
+                key="fins.mode",
+            )
+            job.fins.enabled = fin_mode != "disabled"
+            if job.fins.enabled:
+                job.fins.layout = fin_mode
+                job.constraints.check_directional = True
+                job.constraints.cnb_min = max(job.constraints.cnb_min, job.fins.cnb_min)
+                job.fins.height_m = st.slider(
+                    "Hauteur de dérive h_fin (m)",
+                    min_value=0.05,
+                    max_value=0.50,
+                    value=float(min(max(job.fins.height_m, 0.05), 0.50)),
+                    step=0.01,
+                    key="fins.height_m",
+                )
+                job.fins.root_chord_m = st.slider(
+                    "Corde à l'emplanture (m)",
+                    min_value=0.05,
+                    max_value=0.40,
+                    value=float(min(max(job.fins.root_chord_m, 0.05), 0.40)),
+                    step=0.01,
+                    key="fins.root_chord_m",
+                )
+                job.fins.sweep_deg = st.slider(
+                    "Flèche du bord d'attaque (°)",
+                    min_value=0.0,
+                    max_value=45.0,
+                    value=float(min(max(job.fins.sweep_deg, 0.0), 45.0)),
+                    step=1.0,
+                    key="fins.sweep_deg",
+                )
+                if job.fins.layout == "twin":
+                    span_pct = st.slider(
+                        "Position en envergure (%)",
+                        min_value=10,
+                        max_value=80,
+                        value=int(round(min(max(job.fins.span_fraction * 100.0, 10.0), 80.0))),
+                        step=5,
+                        key="fins.span_fraction_pct",
+                    )
+                    job.fins.span_fraction = span_pct / 100.0
+                else:
+                    job.fins.span_fraction = 0.0
+                job.fins.optimize_fins = st.checkbox(
+                    "Inclure les dérives dans l'optimisation NSGA-II",
+                    value=bool(job.fins.optimize_fins),
+                    key="fins.optimize_fins",
+                )
+                st.caption(
+                    f"Garde-fou directionnel actif : Cn_beta ≥ {job.fins.cnb_min:.3f}/rad · "
+                    f"Profil : {job.fins.airfoil_name}"
+                )
+
     with right:
         st.subheader("Variables de conception")
         st.caption("Réglez la plage explorée et la valeur de départ. Cochez « Figé » pour garder une variable constante.")
@@ -735,7 +825,105 @@ with tab_comp:
                         key=f"lim_{spec['key']}",
                     )
 
-            compromise = select_compromise(analysis, weights, method, lim)
+            cfd_batch_dir = run / "cfd_batch"
+            cfd_cache_key = f"cfd_batch_results::{run.name}"
+            if cfd_cache_key not in st.session_state:
+                st.session_state[cfd_cache_key] = load_cfd_batch_summary(cfd_batch_dir)
+
+            with st.container(border=True):
+                st.subheader("Validation CFD Multi-Candidats (Top N)", icon=":material/science:")
+                c_n, c_btn = st.columns([1, 2])
+                with c_n:
+                    top_n_cfd = int(
+                        st.number_input(
+                            "Nombre de candidats Top N à auditer",
+                            min_value=1,
+                            max_value=10,
+                            value=3,
+                            step=1,
+                            key="cfd_batch.top_n",
+                        )
+                    )
+                with c_btn:
+                    st.write("")
+                    launch_cfd_batch = st.button(
+                        "Lancer la validation CFD sur le Top N",
+                        type="primary",
+                        width="stretch",
+                        key="cfd_batch.launch",
+                    )
+
+                cfd_progress_slot = st.empty()
+                if launch_cfd_batch:
+                    vlm_seed = select_compromise(analysis, weights, method, lim)
+                    if vlm_seed is None:
+                        st.warning("Aucun design du front ne respecte les limites de mission pour lancer l'audit CFD.")
+                    else:
+                        prog_bar = cfd_progress_slot.progress(0.0, text="Préparation de l'audit CFD Top N…")
+
+                        def _on_cfd_progress(cur: int, tot: int, name: str) -> None:
+                            frac = min(1.0, max(0.0, float(cur) / float(max(tot, 1))))
+                            prog_bar.progress(frac, text=f"Candidat {cur}/{tot} - {name}")
+
+                        batch_out = run_pareto_cfd_batch(
+                            rjob,
+                            vlm_seed["ranked"],
+                            output_dir=cfd_batch_dir,
+                            top_n=top_n_cfd,
+                            cfd_options=default_batch_cfd_options(rjob),
+                            progress_callback=_on_cfd_progress,
+                        )
+                        prog_bar.progress(
+                            1.0,
+                            text=f"Validation CFD terminée ({len(batch_out['results'])}/{top_n_cfd})",
+                        )
+                        st.session_state[cfd_cache_key] = batch_out["results"]
+
+                cfd_results = st.session_state.get(cfd_cache_key) or []
+                ranking_mode = st.radio(
+                    "Mode de classement actif",
+                    ["vlm", "cfd"],
+                    horizontal=True,
+                    format_func=lambda m: (
+                        "Classer selon VLM (Rapide)"
+                        if m == "vlm"
+                        else "Classer selon CFD (Haute Fidélité)"
+                    ),
+                    key="cfd_batch.ranking_mode",
+                    disabled=not bool(cfd_results),
+                )
+                if not cfd_results:
+                    st.caption("Lancez la validation CFD sur le Top N pour activer le classement Haute Fidélité.")
+
+                compromise = resolve_compromise_selection(
+                    analysis,
+                    weights,
+                    method,
+                    lim,
+                    ranking_mode=ranking_mode if cfd_results else "vlm",
+                    cfd_results=cfd_results,
+                    criteria=rjob.cfd_criteria,
+                )
+                if compromise is not None and not compromise["cfd_comparison_df"].empty:
+                    st.caption("Comparatif côte à côte (VLM vs CFD)")
+                    st.dataframe(compromise["cfd_comparison_df"], hide_index=True, width="stretch")
+                    cal_stats = compromise.get("calibration_stats")
+                    if cal_stats is not None:
+                        st.caption(
+                            f"Calibration Delta globale : ΔCD moyen = {cal_stats['avg_delta_cd']:+.5f}, "
+                            f"facteur K_CL = {cal_stats['avg_ratio_cl']:.3f}"
+                        )
+                    if compromise.get("all_cfd_rejected"):
+                        st.error(
+                            "Tous les candidats CFD audités ont été rejetés par les garde-fous ; "
+                            "maintien du classement VLM de secours."
+                        )
+                    elif compromise.get("ranking_mode_active") == "cfd":
+                        st.success(
+                            "Classement CFD Haute Fidélité actif : le tableau des résultats et l'export STL/CAD "
+                            "sont mis à jour sur le meilleur candidat validé."
+                        )
+
             if compromise is None:
                 st.warning("Aucun design du front ne respecte ces limites. Élargissez-les.")
             else:
@@ -816,6 +1004,14 @@ with tab_comp:
                         f"Cn_beta={recomputed['cnb']:.4f}/rad, "
                         f"masse estimée={recomputed['winglet_mass_kg']:.3f} kg "
                         "[HYPOTHÈSE PROVISOIRE]."
+                    )
+
+                if rjob.fins.enabled:
+                    fin_label = "centrale (Y=0)" if rjob.fins.layout == "central" else f"double ({rjob.fins.span_fraction * 100:.0f}%)"
+                    st.caption(
+                        f"Dérives ({fin_label}) : hauteur={rjob.fins.height_m:.2f} m, "
+                        f"Cn_beta={recomputed['cnb']:.4f}/rad, "
+                        f"masse={recomputed.get('fin_mass_kg', 0.0):.3f} kg."
                     )
 
                 if compromise["near_bounds"]:
@@ -1115,8 +1311,14 @@ with tab_exp:
         c1, c2, c3 = st.columns(3)
         c1.download_button("Design complet (JSON)", bundle["design_json"], file_name="design.json", mime="application/json", width="stretch")
         c2.download_button("Sections pour la CAO (CSV)", bundle["sections_csv"], file_name="sections.csv", mime="text/csv", width="stretch")
-        c3.download_button("Maillage de l'aile (STL, mm)", bundle["stl_bytes"], file_name="aile.stl",
-                           mime="model/stl", width="stretch")
+        c3.download_button(
+            "Maillage de l'aile (STL, mm)",
+            bundle["stl_bytes"],
+            file_name="aile.stl",
+            mime="model/stl",
+            key="export.download_stl",
+            width="stretch",
+        )
 
         st.dataframe(bundle["sections_df"].round(4), hide_index=True, width="stretch")
         st.warning(
