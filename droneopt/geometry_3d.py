@@ -1,13 +1,18 @@
 """3D aircraft reconstruction, PyVista PolyData mesh extraction, and watertight STL export."""
 from __future__ import annotations
 
+import atexit
 import ctypes.util
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +39,219 @@ DEFAULT_FIN_ANCHOR_DEPTH_M: float = 0.003
 MIN_FIN_ANCHOR_DEPTH_M: float = 0.002
 MAX_FIN_ANCHOR_DEPTH_M: float = 0.005
 DEFAULT_WEB_MAX_CELLS: int = 25_000
+
+_GMSH_LOCK = threading.RLock()
+_GMSH_ATEXIT_REGISTERED = False
+_GMSH_DEFAULT_OPTIONS: dict[str, float] = {
+    "General.Terminal": 0,
+    "Mesh.ElementOrder": 1,
+    "Mesh.MeshSizeMin": 0.0,
+    "Mesh.MeshSizeMax": 1e22,
+    "Mesh.MeshSizeFromPoints": 1,
+    "Mesh.MeshSizeFromCurvature": 0,
+    "Mesh.MeshSizeExtendFromBoundary": 1,
+    "Mesh.Algorithm3D": 1,
+    "Mesh.Optimize": 1,
+    "Mesh.OptimizeThreshold": 0.3,
+    "Mesh.SaveAll": 0,
+}
+
+_FUSED_MESH_CACHE: OrderedDict[str, pv.PolyData] = OrderedDict()
+_FUSED_MESH_CACHE_LOCK = threading.Lock()
+_FUSED_MESH_CACHE_MAX = 8
+
+
+def _finalize_gmsh_at_exit() -> None:
+    """Finalize the singleton Gmsh runtime cleanly once at interpreter exit."""
+    try:
+        import gmsh
+
+        if gmsh.isInitialized():
+            gmsh.finalize()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+@contextmanager
+def _gmsh_session(model_name: str) -> Iterator[Any]:
+    """Serialize access to a persistent Gmsh runtime without repeated finalize/re-init cycles."""
+    global _GMSH_ATEXIT_REGISTERED
+    with _GMSH_LOCK:
+        import gmsh
+
+        if not gmsh.isInitialized():
+            gmsh.initialize(interruptible=False)
+            if not _GMSH_ATEXIT_REGISTERED:
+                atexit.register(_finalize_gmsh_at_exit)
+                _GMSH_ATEXIT_REGISTERED = True
+
+        for opt_name, opt_val in _GMSH_DEFAULT_OPTIONS.items():
+            gmsh.option.setNumber(opt_name, opt_val)
+        gmsh.model.add(model_name)
+        try:
+            yield gmsh
+        finally:
+            try:
+                gmsh.model.remove()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _is_main_thread() -> bool:
+    """Return True when executing on the Python interpreter main thread."""
+    return threading.current_thread() is threading.main_thread()
+
+
+def _wing_design_to_dict(wing_design: WingDesign) -> dict[str, Any]:
+    """Serialize a canonical WingDesign into plain JSON-safe primitives."""
+    return {
+        "span": float(wing_design.span),
+        "chords": [float(v) for v in wing_design.chords],
+        "sweeps": [float(v) for v in wing_design.sweeps],
+        "twists": [float(v) for v in wing_design.twists],
+        "camber": float(wing_design.camber),
+        "reflex": float(wing_design.reflex),
+    }
+
+
+def _run_gmsh_subprocess_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """Execute a Gmsh/OCC job inside an isolated child process on its main thread."""
+    project_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYVISTA_OFF_SCREEN"] = "true"
+    env["VTK_SILENT_OUTPUT"] = "1"
+    env.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "mpl"))
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else str(project_root)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_dir = Path(tmpdir)
+        job_path = tmp_dir / "gmsh_job.json"
+        out_path = tmp_dir / "gmsh_out.json"
+        job_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "droneopt.geometry_3d",
+                "--gmsh-job",
+                str(job_path),
+                "--gmsh-out",
+                str(out_path),
+            ],
+            cwd=str(project_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"Sous-processus Gmsh échoué (code={proc.returncode}): {detail}")
+        if out_path.exists():
+            return dict(json.loads(out_path.read_text(encoding="utf-8")))
+        return {}
+
+
+def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
+    """Run a serialized Gmsh/OCC job payload inside the CLI child process main thread."""
+    payload = json.loads(Path(job_path).read_text(encoding="utf-8"))
+    task = str(payload["task"])
+
+    wing_design = None
+    if payload.get("wing_design") is not None:
+        wd = payload["wing_design"]
+        wing_design = WingDesign(
+            span=float(wd["span"]),
+            chords=np.asarray(wd["chords"], dtype=float),
+            sweeps=np.asarray(wd["sweeps"], dtype=float),
+            twists=np.asarray(wd["twists"], dtype=float),
+            camber=float(wd["camber"]),
+            reflex=float(wd["reflex"]),
+        )
+    mission = (
+        Mission(thickness_ratio=float(payload["thickness_ratio"]))
+        if payload.get("thickness_ratio") is not None
+        else None
+    )
+    resolved_winglets = WingletConfig(**payload["winglets"]) if payload.get("winglets") is not None else None
+    fin_cfg = FinConfig(**payload["fin_cfg"]) if payload.get("fin_cfg") is not None else None
+
+    if task == "single_fin":
+        mesh = build_single_fin_mesh(
+            fin_cfg,
+            float(payload["y_pos"]),
+            wing_design,
+            mission=mission,
+            dihedral_deg=float(payload["dihedral_deg"]),
+            minimum_te_thickness=float(payload["minimum_te_thickness"]),
+            n_airfoil_points=int(payload["n_airfoil_points"]),
+            anchor_depth_m=float(payload["anchor_depth_m"]),
+            mesh_size_min=float(payload["mesh_size_min"]),
+            mesh_size_max=float(payload["mesh_size_max"]),
+        )
+        stl_out = Path(payload["stl_out"])
+        stl_out.parent.mkdir(parents=True, exist_ok=True)
+        mesh.save(str(stl_out), binary=True)
+        result: dict[str, Any] = {"stl_out": str(stl_out)}
+    elif task == "fused_aircraft":
+        stl_out = Path(payload["stl_out"])
+        build_airplane_3d_with_fins(
+            wing_design,
+            fin_cfg,
+            output_stl_path=stl_out,
+            mission=mission,
+            winglets=resolved_winglets,
+            dihedral_deg=float(payload["dihedral_deg"]),
+            minimum_te_thickness=float(payload["minimum_te_thickness"]),
+            n_airfoil_points=int(payload["n_airfoil_points"]),
+            anchor_depth_m=float(payload["anchor_depth_m"]),
+            mesh_size_min=float(payload["mesh_size_min"]),
+            mesh_size_max=float(payload["mesh_size_max"]),
+            binary=True,
+        )
+        result = {"stl_out": str(stl_out)}
+    elif task == "volume_mesh":
+        su2_out = generate_volume_mesh(
+            payload["stl_path"],
+            payload["output_su2_path"],
+            farfield_radius=float(payload["farfield_radius"]),
+            wall_mesh_size=payload.get("wall_mesh_size"),
+            farfield_mesh_size=payload.get("farfield_mesh_size"),
+            wall_marker=str(payload["wall_marker"]),
+            farfield_marker=str(payload["farfield_marker"]),
+            fluid_marker=str(payload["fluid_marker"]),
+            algorithm_3d=int(payload["algorithm_3d"]),
+        )
+        result = {"output_su2_path": str(su2_out)}
+    elif task == "su2_with_fins":
+        result = generate_su2_mesh_with_fins(
+            payload["stl_path"],
+            payload["output_su2_path"],
+            mesh_size_farfield=payload.get("mesh_size_farfield"),
+            mesh_size_wall=payload.get("mesh_size_wall"),
+            wing_geom=wing_design,
+            fin_config=fin_cfg,
+            mission=mission,
+            winglets=resolved_winglets,
+            dihedral_deg=payload.get("dihedral_deg"),
+            farfield_radius=float(payload["farfield_radius"]),
+            minimum_te_thickness=float(payload["minimum_te_thickness"]),
+            n_airfoil_points=int(payload["n_airfoil_points"]),
+            anchor_depth_m=float(payload["anchor_depth_m"]),
+            wall_marker=str(payload["wall_marker"]),
+            farfield_marker=str(payload["farfield_marker"]),
+            fluid_marker=str(payload["fluid_marker"]),
+            algorithm_3d=int(payload["algorithm_3d"]),
+        )
+    else:
+        raise ValueError(f"Tâche Gmsh inconnue : {task!r}")
+
+    if out_path is not None:
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(result), encoding="utf-8")
 ALLOWED_CFD_SCALARS: tuple[str, ...] = ("Cp", "p", "Mach", "U_mag")
 ALLOWED_CFD_CMAPS: tuple[str, ...] = ("coolwarm", "jet", "turbo", "viridis", "RdBu_r")
 _SCALAR_TITLES: dict[str, str] = {
@@ -966,8 +1184,6 @@ def build_single_fin_mesh(
     mesh_size_max: float = 0.025,
 ) -> pv.PolyData:
     """Build a standalone watertight PolyData surface mesh for a single vertical fin anchored into the wing."""
-    import gmsh
-
     fin_cfg = _resolve_fin_config(fin_config)
     if fin_cfg is None:
         raise ValueError("fin_config ne peut pas être None.")
@@ -1035,32 +1251,41 @@ def build_single_fin_mesh(
         toe_in_deg=toe_deg_eff,
     )
 
-    was_initialized = bool(gmsh.isInitialized())
-    if not was_initialized:
-        gmsh.initialize(interruptible=False)
-    try:
-        gmsh.option.setNumber("General.Terminal", 0)
-        gmsh.model.add("droneopt_single_fin")
-        w_r = _add_airfoil_wire_occ(gmsh, pts_root, le_idx_f)
-        w_t = _add_airfoil_wire_occ(gmsh, pts_tip, le_idx_f)
-        gmsh.model.occ.addThruSections([w_r, w_t], makeSolid=True, makeRuled=True)
-        gmsh.model.occ.synchronize()
-        gmsh.option.setNumber("Mesh.ElementOrder", 1)
-        gmsh.option.setNumber("Mesh.MeshSizeMin", float(mesh_size_min))
-        gmsh.option.setNumber("Mesh.MeshSizeMax", float(mesh_size_max))
-        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
-        gmsh.model.mesh.generate(2)
+    if not _is_main_thread():
         with tempfile.TemporaryDirectory() as tmpdir:
             stl_tmp = Path(tmpdir) / "fin.stl"
-            gmsh.write(str(stl_tmp))
+            _run_gmsh_subprocess_job(
+                {
+                    "task": "single_fin",
+                    "fin_cfg": asdict(fin_cfg),
+                    "y_pos": float(y_pos),
+                    "wing_design": _wing_design_to_dict(wing_design),
+                    "thickness_ratio": float(thickness_ratio),
+                    "dihedral_deg": float(resolved_dihedral),
+                    "minimum_te_thickness": float(minimum_te_thickness),
+                    "n_airfoil_points": int(n_airfoil_points),
+                    "anchor_depth_m": float(anchor_depth_m),
+                    "mesh_size_min": float(mesh_size_min),
+                    "mesh_size_max": float(mesh_size_max),
+                    "stl_out": str(stl_tmp),
+                }
+            )
             mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
-    finally:
-        try:
-            gmsh.model.remove()
-        except Exception:  # noqa: BLE001
-            pass
-        if not was_initialized and gmsh.isInitialized():
-            gmsh.finalize()
+    else:
+        with _gmsh_session("droneopt_single_fin") as gmsh:
+            w_r = _add_airfoil_wire_occ(gmsh, pts_root, le_idx_f)
+            w_t = _add_airfoil_wire_occ(gmsh, pts_tip, le_idx_f)
+            gmsh.model.occ.addThruSections([w_r, w_t], makeSolid=True, makeRuled=True)
+            gmsh.model.occ.synchronize()
+            gmsh.option.setNumber("Mesh.ElementOrder", 1)
+            gmsh.option.setNumber("Mesh.MeshSizeMin", float(mesh_size_min))
+            gmsh.option.setNumber("Mesh.MeshSizeMax", float(mesh_size_max))
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+            gmsh.model.mesh.generate(2)
+            with tempfile.TemporaryDirectory() as tmpdir:
+                stl_tmp = Path(tmpdir) / "fin.stl"
+                gmsh.write(str(stl_tmp))
+                mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
 
     if not mesh.is_all_triangles:
         mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
@@ -1071,6 +1296,39 @@ def build_single_fin_mesh(
         auto_orient_normals=True,
         split_vertices=False,
     )
+
+
+def _fused_mesh_cache_key(
+    wing_design: WingDesign,
+    thickness_ratio: float,
+    winglets: WingletConfig | None,
+    fins: FinConfig,
+    dihedral_deg: float,
+    min_te: float,
+    n_airfoil_points: int,
+    anchor_depth_m: float,
+    mesh_size_min: float,
+    mesh_size_max: float,
+) -> str:
+    """Build a deterministic JSON cache key for fused 3D wing+fin PolyData meshes."""
+    payload = {
+        "span": float(wing_design.span),
+        "chords": [float(v) for v in wing_design.chords],
+        "sweeps": [float(v) for v in wing_design.sweeps],
+        "twists": [float(v) for v in wing_design.twists],
+        "camber": float(wing_design.camber),
+        "reflex": float(wing_design.reflex),
+        "thickness_ratio": float(thickness_ratio),
+        "winglets": asdict(winglets) if winglets is not None else None,
+        "fins": asdict(fins),
+        "dihedral_deg": float(dihedral_deg),
+        "min_te": float(min_te),
+        "n_airfoil_points": int(n_airfoil_points),
+        "anchor_depth_m": float(anchor_depth_m),
+        "mesh_size_min": float(mesh_size_min),
+        "mesh_size_max": float(mesh_size_max),
+    }
+    return json.dumps(payload, sort_keys=True)
 
 
 def build_airplane_3d_with_fins(
@@ -1107,8 +1365,6 @@ def build_airplane_3d_with_fins(
             wing_mesh.save(str(out_p), binary=binary)
         return wing_mesh
 
-    import gmsh
-
     min_te = _validate_finite_non_negative(minimum_te_thickness, "minimum_te_thickness")
     wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
         wing_geom,
@@ -1118,51 +1374,86 @@ def build_airplane_3d_with_fins(
         dihedral_deg=dihedral_deg,
     )
 
-    was_initialized = bool(gmsh.isInitialized())
-    if not was_initialized:
-        gmsh.initialize(interruptible=False)
-
-    try:
-        gmsh.option.setNumber("General.Terminal", 0)
-        gmsh.model.add("droneopt_wing_with_fins")
-        _populate_fused_occ_aircraft(
-            gmsh,
-            wing_design,
-            thickness_ratio,
-            winglets=resolved_winglets,
-            fins=fin_cfg,
-            dihedral_deg=resolved_dihedral,
-            minimum_te_thickness=min_te,
-            n_airfoil_points=int(n_airfoil_points),
-            anchor_depth_m=anchor_depth_m,
-        )
-        gmsh.model.occ.synchronize()
-        gmsh.option.setNumber("Mesh.ElementOrder", 1)
-        gmsh.option.setNumber("Mesh.MeshSizeMin", float(mesh_size_min))
-        gmsh.option.setNumber("Mesh.MeshSizeMax", float(mesh_size_max))
-        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
-        gmsh.model.mesh.generate(2)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stl_tmp = Path(tmpdir) / "fused_aircraft.stl"
-            gmsh.write(str(stl_tmp))
-            mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
-    finally:
-        try:
-            gmsh.model.remove()
-        except Exception:  # noqa: BLE001
-            pass
-        if not was_initialized and gmsh.isInitialized():
-            gmsh.finalize()
-
-    if not mesh.is_all_triangles:
-        mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
-    mesh = mesh.compute_normals(
-        cell_normals=True,
-        point_normals=True,
-        consistent_normals=True,
-        auto_orient_normals=True,
-        split_vertices=False,
+    cache_key = _fused_mesh_cache_key(
+        wing_design,
+        thickness_ratio,
+        resolved_winglets,
+        fin_cfg,
+        resolved_dihedral,
+        min_te,
+        int(n_airfoil_points),
+        float(anchor_depth_m),
+        float(mesh_size_min),
+        float(mesh_size_max),
     )
+    with _FUSED_MESH_CACHE_LOCK:
+        cached = _FUSED_MESH_CACHE.get(cache_key)
+        if cached is not None:
+            _FUSED_MESH_CACHE.move_to_end(cache_key)
+            mesh = cached.copy(deep=True)
+        else:
+            mesh = None
+
+    if mesh is None:
+        if not _is_main_thread():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                stl_tmp = Path(tmpdir) / "fused_aircraft.stl"
+                _run_gmsh_subprocess_job(
+                    {
+                        "task": "fused_aircraft",
+                        "wing_design": _wing_design_to_dict(wing_design),
+                        "thickness_ratio": float(thickness_ratio),
+                        "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
+                        "fin_cfg": asdict(fin_cfg),
+                        "dihedral_deg": float(resolved_dihedral),
+                        "minimum_te_thickness": float(min_te),
+                        "n_airfoil_points": int(n_airfoil_points),
+                        "anchor_depth_m": float(anchor_depth_m),
+                        "mesh_size_min": float(mesh_size_min),
+                        "mesh_size_max": float(mesh_size_max),
+                        "stl_out": str(stl_tmp),
+                    }
+                )
+                mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+        else:
+            with _gmsh_session("droneopt_wing_with_fins") as gmsh:
+                _populate_fused_occ_aircraft(
+                    gmsh,
+                    wing_design,
+                    thickness_ratio,
+                    winglets=resolved_winglets,
+                    fins=fin_cfg,
+                    dihedral_deg=resolved_dihedral,
+                    minimum_te_thickness=min_te,
+                    n_airfoil_points=int(n_airfoil_points),
+                    anchor_depth_m=anchor_depth_m,
+                )
+                gmsh.model.occ.synchronize()
+                gmsh.option.setNumber("Mesh.ElementOrder", 1)
+                gmsh.option.setNumber("Mesh.MeshSizeMin", float(mesh_size_min))
+                gmsh.option.setNumber("Mesh.MeshSizeMax", float(mesh_size_max))
+                gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+                gmsh.model.mesh.generate(2)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    stl_tmp = Path(tmpdir) / "fused_aircraft.stl"
+                    gmsh.write(str(stl_tmp))
+                    mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+
+        if not mesh.is_all_triangles:
+            mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
+        mesh = mesh.compute_normals(
+            cell_normals=True,
+            point_normals=True,
+            consistent_normals=True,
+            auto_orient_normals=True,
+            split_vertices=False,
+        )
+        with _FUSED_MESH_CACHE_LOCK:
+            _FUSED_MESH_CACHE[cache_key] = mesh.copy(deep=True)
+            _FUSED_MESH_CACHE.move_to_end(cache_key)
+            while len(_FUSED_MESH_CACHE) > _FUSED_MESH_CACHE_MAX:
+                _FUSED_MESH_CACHE.popitem(last=False)
+
     if output_stl_path is not None:
         out_p = Path(output_stl_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2655,14 +2946,24 @@ def generate_volume_mesh(
     out_path = Path(output_su2_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    was_initialized = bool(gmsh.isInitialized())
-    if not was_initialized:
-        gmsh.initialize(interruptible=False)
+    if not _is_main_thread():
+        _run_gmsh_subprocess_job(
+            {
+                "task": "volume_mesh",
+                "stl_path": str(stl),
+                "output_su2_path": str(out_path),
+                "farfield_radius": float(far_factor),
+                "wall_mesh_size": wall_mesh_size,
+                "farfield_mesh_size": farfield_mesh_size,
+                "wall_marker": str(wall_marker),
+                "farfield_marker": str(farfield_marker),
+                "fluid_marker": str(fluid_marker),
+                "algorithm_3d": int(algorithm_3d),
+            }
+        )
+        return out_path
 
-    model_name = "droneopt_cfd_volume"
-    try:
-        gmsh.option.setNumber("General.Terminal", 0)
-        gmsh.model.add(model_name)
+    with _gmsh_session("droneopt_cfd_volume") as gmsh:
         gmsh.merge(str(stl))
         gmsh.model.mesh.removeDuplicateNodes()
 
@@ -2711,13 +3012,6 @@ def generate_volume_mesh(
         # Re-orient outer farfield triangles inward into the fluid domain (matching WALL orientation for SU2)
         gmsh.model.mesh.reverse([(2, tag) for tag in far_surfs])
         gmsh.write(str(out_path))
-    finally:
-        try:
-            gmsh.model.remove()
-        except Exception:  # noqa: BLE001
-            pass
-        if not was_initialized and gmsh.isInitialized():
-            gmsh.finalize()
 
     orient_info = _check_and_orient_su2_mesh(out_path, fix_in_place=True)
     if (
@@ -2767,8 +3061,6 @@ def generate_su2_mesh_with_fins(
     use_occ_direct = wing_geom is not None and fin_cfg is not None and fin_cfg.enabled
 
     if use_occ_direct:
-        import gmsh
-
         far_factor = float(farfield_radius)
         if not np.isfinite(far_factor) or far_factor <= 1.0:
             raise ValueError(f"farfield_radius doit être fini et > 1.0 (reçu {farfield_radius!r}).")
@@ -2784,6 +3076,33 @@ def generate_su2_mesh_with_fins(
             dihedral_deg=dihedral_deg,
         )
 
+        if not _is_main_thread():
+            res = _run_gmsh_subprocess_job(
+                {
+                    "task": "su2_with_fins",
+                    "stl_path": str(stl_p),
+                    "output_su2_path": str(out_path),
+                    "mesh_size_farfield": mesh_size_farfield,
+                    "mesh_size_wall": mesh_size_wall,
+                    "wing_design": _wing_design_to_dict(wing_design),
+                    "thickness_ratio": float(thickness_ratio),
+                    "fin_cfg": asdict(fin_cfg),
+                    "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
+                    "dihedral_deg": float(resolved_dihedral),
+                    "farfield_radius": float(far_factor),
+                    "minimum_te_thickness": float(min_te),
+                    "n_airfoil_points": int(n_airfoil_points),
+                    "anchor_depth_m": float(anchor_depth_m),
+                    "wall_marker": str(wall_marker),
+                    "farfield_marker": str(farfield_marker),
+                    "fluid_marker": str(fluid_marker),
+                    "algorithm_3d": int(algorithm_3d),
+                }
+            )
+            res["wall_bounds"] = tuple(res["wall_bounds"])
+            res["bounds"] = tuple(res["bounds"])
+            return res
+
         if not stl_p.exists():
             build_airplane_3d_with_fins(
                 wing_design,
@@ -2797,13 +3116,7 @@ def generate_su2_mesh_with_fins(
                 anchor_depth_m=anchor_depth_m,
             )
 
-        was_initialized = bool(gmsh.isInitialized())
-        if not was_initialized:
-            gmsh.initialize(interruptible=False)
-
-        try:
-            gmsh.option.setNumber("General.Terminal", 0)
-            gmsh.model.add("drone_with_fins")
+        with _gmsh_session("drone_with_fins") as gmsh:
             fused_dimtags, _ = _populate_fused_occ_aircraft(
                 gmsh,
                 wing_design,
@@ -2896,13 +3209,6 @@ def generate_su2_mesh_with_fins(
 
             gmsh.model.mesh.generate(3)
             gmsh.write(str(out_path))
-        finally:
-            try:
-                gmsh.model.remove()
-            except Exception:  # noqa: BLE001
-                pass
-            if not was_initialized and gmsh.isInitialized():
-                gmsh.finalize()
 
         orient_info = _check_and_orient_su2_mesh(out_path, fix_in_place=True)
         if (
@@ -3116,16 +3422,28 @@ def launch_native_cfd_viewer(
 
 
 def _main_cli() -> None:
-    """CLI entrypoint for launching the standalone native PyVista CFD window."""
+    """CLI entrypoint for launching the standalone native PyVista CFD window or Gmsh jobs."""
     import argparse
 
     parser = argparse.ArgumentParser(description="Visionneuse 3D PyVista native pour résultats CFD")
-    parser.add_argument("--view-vtu", required=True, help="Chemin du fichier VTU/VTK ou du dossier de cas CFD")
+    parser.add_argument("--view-vtu", required=False, help="Chemin du fichier VTU/VTK ou du dossier de cas CFD")
     parser.add_argument("--scalar", default="Cp", choices=list(ALLOWED_CFD_SCALARS))
     parser.add_argument("--cmap", default="coolwarm", choices=list(ALLOWED_CFD_CMAPS))
     parser.add_argument("--no-streamlines", action="store_true")
     parser.add_argument("--no-slice", action="store_true")
+    parser.add_argument("--gmsh-job", required=False, help="Chemin du fichier JSON de tâche Gmsh à exécuter")
+    parser.add_argument("--gmsh-out", required=False, help="Chemin du fichier JSON de sortie Gmsh")
     args = parser.parse_args()
+
+    if args.gmsh_job:
+        _execute_gmsh_job_cli(
+            Path(args.gmsh_job),
+            Path(args.gmsh_out) if args.gmsh_out else None,
+        )
+        return
+
+    if not args.view_vtu:
+        parser.error("Un des arguments --view-vtu ou --gmsh-job est requis.")
 
     plotter = build_native_cfd_plotter(
         Path(args.view_vtu),

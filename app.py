@@ -160,7 +160,7 @@ def _reset_fins_widget_state() -> None:
 @st.cache_data(show_spinner=False)
 def load_history(path: str, mtime: float) -> pd.DataFrame:
     """Load and cache an optimization-history CSV by path and modification time."""
-    return pd.read_csv(path)
+    return pd.read_csv(path, low_memory=False)
 
 
 with st.sidebar:

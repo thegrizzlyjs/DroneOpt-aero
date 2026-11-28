@@ -331,3 +331,29 @@ def test_fins_disabled_3d_strict_non_regression(tmp_path: Path):
         assert np.allclose(candidate.bounds, ref_mesh.bounds, atol=1e-12)
         assert candidate.area == pytest.approx(ref_mesh.area, abs=1e-12)
         assert candidate.volume == pytest.approx(ref_mesh.volume, abs=1e-12)
+
+
+def test_repeated_and_concurrent_occ_fin_sessions_are_crash_free():
+    """Repeated sequential and concurrent 3D OCC fin builds run without Gmsh finalize/init crashes."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    design = decode(default_vector("smooth"), "smooth")
+    mission = Mission()
+    winglets = WingletConfig(enabled=True)
+
+    def _build_for_height(h: float) -> tuple[bool, int]:
+        fins = FinConfig(
+            enabled=True,
+            layout="twin",
+            span_fraction=0.15,
+            height_m=h,
+            root_chord_m=0.12,
+        )
+        mesh = build_airplane_3d_with_fins(design, fins, mission=mission, winglets=winglets)
+        return (bool(mesh.is_manifold and mesh.n_open_edges == 0), int(mesh.n_cells))
+
+    # Distinct heights bypass cache cleanly so Gmsh OCC actually executes repeatedly
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(_build_for_height, [0.12, 0.14, 0.16, 0.18]))
+
+    assert all(ok and cells > 0 for ok, cells in outcomes)
