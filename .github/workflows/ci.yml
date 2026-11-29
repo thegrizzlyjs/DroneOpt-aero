@@ -30,7 +30,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1-mesa-glx libglu1-mesa xvfb libxrender1 libxcursor1 libxft2 libxinerama1
+          sudo apt-get install -y libgl1 libglx-mesa0 libglu1-mesa xvfb libxrender1 libxcursor1 libxft2 libxinerama1
 
       - name: Installer les dépendances Python
         run: |
@@ -38,7 +38,16 @@ jobs:
           pip install -r requirements.txt
           pip install pytest pytest-cov
 
-      - name: Lancer la suite de tests (mode headless)
+      - name: Lancer la suite de tests (mode headless Linux)
+        if: runner.os == 'Linux'
+        env:
+          PYVISTA_OFF_SCREEN: "true"
+          VTK_SILENT_OUTPUT: "1"
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" pytest tests/ -v --cov=droneopt --cov-report=term-missing
+
+      - name: Lancer la suite de tests (mode headless macOS / Windows)
+        if: runner.os != 'Linux'
         env:
           PYVISTA_OFF_SCREEN: "true"
           VTK_SILENT_OUTPUT: "1"

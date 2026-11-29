@@ -1,6 +1,7 @@
 """Asynchronous RANS k-omega SST CFD case generator, runner, and fallback pipeline."""
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import math
@@ -81,9 +82,23 @@ def _require_finite_range(value: float, lo: float, hi: float, name: str) -> floa
 
 def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
     """Atomically write a JSON dictionary to disk."""
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
     tmp.write_text(json.dumps(dict(data), indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        for attempt in range(10):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.015)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def normalize_host_path(path: str | Path) -> Path:
@@ -1112,6 +1127,7 @@ else
 fi
 """,
         encoding="utf-8",
+        newline="\n",
     )
     os.chmod(sh_path, 0o755)
 
@@ -1463,11 +1479,22 @@ def launch_cfd_case(
     )
 
     project_root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONUTF8="1",
+        PYTHONIOENCODING="utf-8",
+    )
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else str(project_root)
     if solver_search_path is not None:
-        env["PATH"] = solver_search_path
+        if sys.platform.startswith("win"):
+            if solver_search_path:
+                existing_path = env.get("PATH", "")
+                env["PATH"] = f"{solver_search_path}{os.pathsep}{existing_path}" if existing_path else solver_search_path
+        else:
+            env["PATH"] = solver_search_path
 
     log_path = case_dir / "solver.log"
     with open(log_path, "w", encoding="utf-8") as log_file:
@@ -1673,6 +1700,8 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -2045,6 +2074,23 @@ def _run_case_worker(case_dir: Path) -> None:
 
 def _is_pid_alive(pid: int) -> bool:
     """Return True if a process with the given PID is alive (and not a zombie)."""
+    if pid <= 0:
+        return False
+    if sys.platform.startswith("win"):
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        handle = kernel32.OpenProcess(process_query_limited_information, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = ctypes.c_uint32()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return int(exit_code.value) == still_active
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -2554,9 +2600,24 @@ def run_su2_simulation(
         cmd[-1] = cfg_rel
 
     effective_timeout = float(timeout_sec) if timeout_sec is not None else float(opts.timeout_sec)
-    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONUTF8="1",
+        PYTHONIOENCODING="utf-8",
+    )
     if opts.solver_search_path is not None:
-        env["PATH"] = opts.solver_search_path
+        if sys.platform.startswith("win"):
+            if opts.solver_search_path:
+                existing_path = env.get("PATH", "")
+                env["PATH"] = (
+                    f"{opts.solver_search_path}{os.pathsep}{existing_path}"
+                    if existing_path
+                    else opts.solver_search_path
+                )
+        else:
+            env["PATH"] = opts.solver_search_path
 
     log_path = cdir / "solver.log"
     t0 = time.time()
@@ -2566,6 +2627,8 @@ def run_su2_simulation(
             cwd=str(cdir),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=effective_timeout,
             env=env,
         )

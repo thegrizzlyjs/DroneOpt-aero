@@ -120,6 +120,8 @@ def _run_gmsh_subprocess_job(payload: dict[str, Any]) -> dict[str, Any]:
     env = dict(os.environ)
     env["PYVISTA_OFF_SCREEN"] = "true"
     env["VTK_SILENT_OUTPUT"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     env.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "mpl"))
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else str(project_root)
@@ -144,6 +146,8 @@ def _run_gmsh_subprocess_job(payload: dict[str, Any]) -> dict[str, Any]:
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc.returncode != 0:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,6 +13,8 @@ import pytest
 
 from droneopt.cfd_runner import (
     CFDConfig,
+    _atomic_write_json,
+    _is_pid_alive,
     _popen_detached_kwargs,
     _resolve_solver_mode,
     allocate_cfd_cpu_cores,
@@ -254,3 +258,29 @@ def test_path_normalization_subprocess_flags_and_no_os_path_usage():
     assert summary["total_cpu_cores"] >= 1
     assert "mode" in summary["render_backend"]
     assert "preferred_solver" in summary["solvers"]
+
+
+def test_is_pid_alive_and_atomic_write_json_permission_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """_is_pid_alive validates live/invalid PIDs and _atomic_write_json retries transient PermissionError."""
+    assert _is_pid_alive(os.getpid()) is True
+    assert _is_pid_alive(0) is False
+    assert _is_pid_alive(-1) is False
+
+    target = tmp_path / "status.json"
+    orig_replace = Path.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(self: Path, dst: Path) -> Path:
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise PermissionError("simulated Windows sharing violation")
+        return orig_replace(self, dst)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    _atomic_write_json(target, {"status": "done", "ok": True})
+    assert attempts["count"] == 3
+    assert json.loads(target.read_text(encoding="utf-8")) == {"status": "done", "ok": True}
+    assert list(tmp_path.glob(".*.tmp")) == []

@@ -46,9 +46,23 @@ def _write_json(path: Path, data: dict) -> None:
         path: Final JSON path.
         data: JSON-serializable dictionary.
     """
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
-    tmp.replace(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    try:
+        for attempt in range(10):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.015)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def latin_hypercube(n: int, lo: np.ndarray, hi: np.ndarray, seed: int) -> np.ndarray:
@@ -171,7 +185,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
 
     df = pd.DataFrame(history)
     df.to_csv(outdir / "history.csv", index=False)
-    prev = json.loads(progress_path.read_text()) if progress_path.exists() else {}
+    prev = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {}
     prev.update(status=status, elapsed_s=time.time() - t_start, evals=state["evals"],
                 n_valid=int(df["valid"].sum()) if len(df) else 0,
                 n_feasible=int(df["feasible"].sum()) if len(df) else 0)

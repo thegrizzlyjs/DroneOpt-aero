@@ -257,7 +257,14 @@ def launch_optimization_run(
     run_dir = runs_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     job.to_json(str(run_dir / "job.json"))
-    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", PYTHONPATH=str(project_root))
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONUTF8="1",
+        PYTHONIOENCODING="utf-8",
+        PYTHONPATH=str(project_root),
+    )
     with open(run_dir / "log.txt", "w", encoding="utf-8") as log_file:
         subprocess.Popen(
             [sys.executable, "-m", "droneopt.run", str(run_dir / "job.json"), str(run_dir)],

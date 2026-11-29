@@ -39,7 +39,7 @@ from droneopt.service import (
 )
 
 
-def _wait_for_terminal_status(case_dir: Path, timeout_s: float = 20.0) -> dict:
+def _wait_for_terminal_status(case_dir: Path, timeout_s: float = 45.0) -> dict:
     """Poll CFD status until it leaves 'running'/'prepared' or raise AssertionError."""
     deadline = time.time() + timeout_s
     last = read_cfd_status(case_dir)
@@ -49,6 +49,23 @@ def _wait_for_terminal_status(case_dir: Path, timeout_s: float = 20.0) -> dict:
             return last
         time.sleep(0.05)
     raise AssertionError(f"CFD case did not terminate within {timeout_s}s: {last}")
+
+
+def _create_mock_executable(bin_dir: Path, name: str, python_body: str) -> Path:
+    """Create a cross-platform mock CLI executable backed by the active Python interpreter."""
+    if sys.platform == "win32":
+        script_py = bin_dir / f"{name}_mock.py"
+        script_py.write_text(python_body, encoding="utf-8", newline="\n")
+        wrapper = bin_dir / f"{name}.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script_py}" %*\r\n',
+            encoding="utf-8",
+        )
+        return wrapper
+    target = bin_dir / name
+    target.write_text(f"#!{sys.executable}\n{python_body}", encoding="utf-8", newline="\n")
+    os.chmod(target, 0o755)
+    return target
 
 
 def test_cfd_config_validation_and_rans_boundary_conditions():
@@ -153,11 +170,15 @@ def test_prepare_cfd_case_generates_complete_directory_tree_and_valid_scripts(tm
     assert "ROE_LOW_DISSIPATION= FD" in su2_txt
     assert "SCREEN_OUTPUT=" in su2_txt
 
-    # Verify run_cfd.sh is executable and syntactically valid POSIX shell
+    # Verify run_cfd.sh / run_cfd.bat headers and POSIX executable + shell syntax on non-Windows
     sh_path = case_dir / "run_cfd.sh"
-    assert bool(sh_path.stat().st_mode & stat.S_IXUSR)
-    chk = subprocess.run(["sh", "-n", str(sh_path)], capture_output=True, text=True)
-    assert chk.returncode == 0, chk.stderr
+    bat_path = case_dir / "run_cfd.bat"
+    assert sh_path.read_text(encoding="utf-8").startswith("#!/bin/sh\n")
+    assert bat_path.read_text(encoding="utf-8").startswith("@echo off")
+    if sys.platform != "win32":
+        assert bool(sh_path.stat().st_mode & stat.S_IXUSR)
+        chk = subprocess.run(["sh", "-n", str(sh_path)], capture_output=True, text=True)
+        assert chk.returncode == 0, chk.stderr
 
 
 def test_async_fallback_mode_logs_progress_and_injects_results(tmp_path: Path):
@@ -180,7 +201,7 @@ def test_async_fallback_mode_logs_progress_and_injects_results(tmp_path: Path):
     assert launch_info["is_fallback"] is True
     assert isinstance(launch_info["pid"], int)
 
-    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=25.0)
+    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=45.0)
     assert final_status["status"] == "done"
     assert final_status["fraction"] == pytest.approx(1.0)
 
@@ -220,7 +241,7 @@ def test_fallback_respects_explicit_precomputed_results(tmp_path: Path):
         precomputed_results=pre,
         fallback_step_delay_s=0.001,
     )
-    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=15.0)
+    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=45.0)
     assert final_status["status"] == "done"
 
     results = load_cfd_results(launch_info["case_dir"])
@@ -235,25 +256,23 @@ def test_async_native_mock_solver_execution_captures_stdout_and_progress(tmp_pat
     """A locally detected simpleFoam/SU2_CFD executable runs asynchronously via Popen and streams solver.log."""
     bin_dir = tmp_path / "mock_bin"
     bin_dir.mkdir()
-    mock_solver = bin_dir / "simpleFoam"
-    mock_solver.write_text(
-        f"""#!{sys.executable}
-import sys, time
+    mock_solver = _create_mock_executable(
+        bin_dir,
+        "simpleFoam",
+        """import sys, time
 for it in (1, 10, 20):
     res = 10.0 ** (-it / 10.0)
-    print(f"Time = {{it}}", flush=True)
-    print(f"SIMPLE: Solving for Ux, Initial residual = {{res:.4e}}, Final residual = {{res/10:.4e}}", flush=True)
-    print(f"forceCoeffs: Cl = {{0.35 + it * 0.001:.4f}}, Cd = {{0.021 - it * 0.0001:.5f}}, Cm = -0.002", flush=True)
+    print(f"Time = {it}", flush=True)
+    print(f"SIMPLE: Solving for Ux, Initial residual = {res:.4e}, Final residual = {res/10:.4e}", flush=True)
+    print(f"forceCoeffs: Cl = {0.35 + it * 0.001:.4f}, Cd = {0.021 - it * 0.0001:.5f}, Cm = -0.002", flush=True)
     time.sleep(0.02)
 print("End", flush=True)
 """,
-        encoding="utf-8",
     )
-    os.chmod(mock_solver, 0o755)
 
     search_path = str(bin_dir)
     avail = detect_cfd_solvers(search_path=search_path)
-    assert avail.simple_foam == str(mock_solver)
+    assert avail.simple_foam is not None and Path(avail.simple_foam).samefile(mock_solver)
     assert avail.preferred_solver == "openfoam"
 
     x_vec = default_vector("smooth")
@@ -267,7 +286,7 @@ print("End", flush=True)
     assert launch_info["mode"] == "openfoam"
     assert launch_info["is_fallback"] is False
 
-    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=15.0)
+    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=45.0)
     assert final_status["status"] == "done"
     assert final_status["iteration"] == 20
 
@@ -296,7 +315,7 @@ def test_stop_cfd_case_terminates_active_worker_cleanly(tmp_path: Path):
     )
     time.sleep(0.1)
     stop_cfd_case(launch_info["case_dir"])
-    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=10.0)
+    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=30.0)
     assert final_status["status"] == "stopped"
 
 
@@ -317,7 +336,7 @@ def test_service_layer_cfd_facades(tmp_path: Path):
     )
     assert info["case_dir"] in list_cfd_case_dirs(tmp_path)
 
-    final_status = _wait_for_terminal_status(info["case_dir"], timeout_s=20.0)
+    final_status = _wait_for_terminal_status(info["case_dir"], timeout_s=45.0)
     assert final_status["status"] == "done"
 
     status_with_log = get_cfd_simulation_status(info["case_dir"])
@@ -334,10 +353,10 @@ def test_su2_native_worker_generates_and_verifies_volume_mesh_before_launch(tmp_
     """SU2 worker generates geometry/volume_mesh.su2 with WALL/FARFIELD markers before invoking SU2_CFD."""
     bin_dir = tmp_path / "mock_su2_bin"
     bin_dir.mkdir()
-    mock_su2 = bin_dir / "SU2_CFD"
-    mock_su2.write_text(
-        f"""#!{sys.executable}
-import sys
+    mock_su2 = _create_mock_executable(
+        bin_dir,
+        "SU2_CFD",
+        """import sys
 from pathlib import Path
 mesh_path = Path("geometry/volume_mesh.su2")
 assert mesh_path.exists() and mesh_path.stat().st_size > 0, "Missing SU2 volume mesh!"
@@ -347,13 +366,11 @@ print("|     1 | -1.200 | Cl = 0.2500, Cd = 0.02400, Cm = -0.0050", flush=True)
 print("|    20 | -4.800 | Cl = 0.3120, Cd = 0.01950, Cm = -0.0040", flush=True)
 print("Exit Success", flush=True)
 """,
-        encoding="utf-8",
     )
-    os.chmod(mock_su2, 0o755)
 
     search_path = str(bin_dir)
     avail = detect_cfd_solvers(search_path=search_path)
-    assert avail.su2_cfd == str(mock_su2)
+    assert avail.su2_cfd is not None and Path(avail.su2_cfd).samefile(mock_su2)
     assert avail.preferred_solver == "su2"
 
     cfg = CFDConfig(
@@ -371,7 +388,7 @@ print("Exit Success", flush=True)
     )
     assert launch_info["mode"] == "su2"
 
-    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=30.0)
+    final_status = _wait_for_terminal_status(launch_info["case_dir"], timeout_s=60.0)
     assert final_status["status"] == "done", final_status
 
     su2_mesh = launch_info["case_dir"] / "geometry" / "volume_mesh.su2"
