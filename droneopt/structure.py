@@ -10,9 +10,11 @@ import numpy as np
 
 from .config import (
     FinConfig,
-    MassBreakdown,
+    JobConfig,
+    MassBreakdown as ComponentMassBreakdown,
     Mission,
     Planform,
+    PropellerConfig,
     WingDesign,
     _MappingDataclassMixin,
     decode,
@@ -167,9 +169,15 @@ class AircraftMassBreakdown(_MappingDataclassMixin):
     s_wet_fins_m2: float = 0.0
     x_cg_fin_m: float = 0.0
     z_cg_fin_m: float = 0.0
+    propeller_mass: float = 0.0
+    motor_mass: float = 0.0
+    esc_mass: float = 0.0
+    x_prop_m: float = 0.0
+    z_prop_m: float = 0.0
 
 
 BaseMassBreakdown = AircraftMassBreakdown
+MassBreakdown = AircraftMassBreakdown
 
 
 def _resolve_planform(wing_geom: Any) -> Planform:
@@ -205,7 +213,7 @@ def compute_base_wing_mass(
     *,
     payload_x_cg_m: float | None = None,
     payload_z_cg_m: float = 0.0,
-    mass_breakdown: MassBreakdown | None = None,
+    mass_breakdown: ComponentMassBreakdown | None = None,
 ) -> AircraftMassBreakdown:
     """Compute baseline wing + payload mass, 3D CG, and inertia without vertical fins."""
     pf = _resolve_planform(wing_geom)
@@ -306,12 +314,14 @@ def compute_mass_breakdown(
     fin_config: FinConfig | None = None,
     mission: Mission | None = None,
     *,
+    propeller: PropellerConfig | None = None,
+    propeller_config: PropellerConfig | None = None,
     payload_x_cg_m: float | None = None,
     payload_z_cg_m: float = 0.0,
     z_wing_surface_m: float = 0.0,
-    mass_breakdown: MassBreakdown | None = None,
+    mass_breakdown: ComponentMassBreakdown | None = None,
 ) -> AircraftMassBreakdown:
-    """Compute aircraft mass, 3D CG, and parallel-axis inertia including optional vertical fins."""
+    """Compute aircraft mass, 3D CG, and parallel-axis inertia with optional fins and propeller."""
     pf = _resolve_planform(wing_geom)
     mission_obj = mission or Mission()
     base = compute_base_wing_mass(
@@ -322,59 +332,188 @@ def compute_mass_breakdown(
         mass_breakdown=mass_breakdown,
     )
 
-    if fin_config is None or not fin_config.enabled:
+    prop_cfg = propeller if propeller is not None else propeller_config
+    fins_active = fin_config is not None and fin_config.enabled
+    prop_active = prop_cfg is not None and prop_cfg.enabled
+
+    if not fins_active and not prop_active:
         return base
 
-    fin_props = fin_config.mass_properties(
-        pf,
-        mission_obj.areal_structural_density,
-        z_wing_surface_m=z_wing_surface_m,
+    airframe = base
+    if fins_active:
+        assert fin_config is not None
+        fin_props = fin_config.mass_properties(
+            pf,
+            mission_obj.areal_structural_density,
+            z_wing_surface_m=z_wing_surface_m,
+        )
+        mass_fins = float(fin_props["mass_total_kg"])
+        mass_one = float(fin_props["mass_single_kg"])
+        x_cg_fin = float(fin_props["x_cg_fin_m"])
+        z_cg_fin = float(fin_props["z_cg_fin_m"])
+        y_positions = fin_props["y_positions_m"]
+
+        m_base = float(base.total_mass)
+        m_total = float(m_base + mass_fins)
+        x_cg_total = float((m_base * base.x_cg + mass_fins * x_cg_fin) / m_total)
+        y_cg_total = float((m_base * base.y_cg + sum(mass_one * y_k for y_k in y_positions)) / m_total)
+        z_cg_total = float((m_base * base.z_cg + mass_fins * z_cg_fin) / m_total)
+
+        # Parallel-axis (Huygens-Steiner) transfer from base CG and each fin centroid to global CG
+        dx_b = base.x_cg - x_cg_total
+        dy_b = base.y_cg - y_cg_total
+        dz_b = base.z_cg - z_cg_total
+
+        i_xx_total = float(base.i_xx + m_base * (dy_b**2 + dz_b**2))
+        i_yy_total = float(base.i_yy + m_base * (dx_b**2 + dz_b**2))
+        i_zz_total = float(base.i_zz + m_base * (dx_b**2 + dy_b**2))
+        i_xz_total = float(base.i_xz + m_base * dx_b * dz_b)
+
+        dx_f = x_cg_fin - x_cg_total
+        dz_f = z_cg_fin - z_cg_total
+        for y_k in y_positions:
+            dy_f = float(y_k) - y_cg_total
+            i_xx_total += mass_one * (dy_f**2 + dz_f**2)
+            i_yy_total += mass_one * (dx_f**2 + dz_f**2)
+            i_zz_total += mass_one * (dx_f**2 + dy_f**2)
+            i_xz_total += mass_one * dx_f * dz_f
+
+        airframe = AircraftMassBreakdown(
+            total_mass=m_total,
+            wing_mass=base.wing_mass,
+            payload_mass=base.payload_mass,
+            fin_mass=mass_fins,
+            x_cg=x_cg_total,
+            y_cg=y_cg_total,
+            z_cg=z_cg_total,
+            i_xx=float(i_xx_total),
+            i_yy=float(i_yy_total),
+            i_zz=float(i_zz_total),
+            i_xz=float(i_xz_total),
+            s_fin_m2=float(fin_props["s_fin_m2"]),
+            s_wet_fins_m2=float(fin_props["s_wet_fins_m2"]),
+            x_cg_fin_m=x_cg_fin,
+            z_cg_fin_m=z_cg_fin,
+        )
+
+    if not prop_active:
+        return airframe
+
+    assert prop_cfg is not None
+    prop_props = prop_cfg.mass_properties(pf)
+    m_prop = float(prop_props["propeller_mass"])
+    m_motor = float(prop_props["motor_mass"])
+    m_esc = float(prop_props["esc_mass"])
+    x_prop = float(prop_props["x_prop_m"])
+    x_motor = float(prop_props["x_motor_m"])
+    x_esc = float(prop_props["x_esc_m"])
+    z_prop = float(prop_props["z_offset_m"])
+
+    m_airframe = float(airframe.total_mass)
+    m_prop_group = m_prop + m_motor + m_esc
+    m_new = float(m_airframe + m_prop_group)
+
+    x_cg_new = float(
+        (m_airframe * airframe.x_cg + m_prop * x_prop + m_motor * x_motor + m_esc * x_esc) / m_new
     )
-    mass_fins = float(fin_props["mass_total_kg"])
-    mass_one = float(fin_props["mass_single_kg"])
-    x_cg_fin = float(fin_props["x_cg_fin_m"])
-    z_cg_fin = float(fin_props["z_cg_fin_m"])
-    y_positions = fin_props["y_positions_m"]
+    y_cg_new = float((m_airframe * airframe.y_cg) / m_new)
+    z_cg_new = float((m_airframe * airframe.z_cg + m_prop_group * z_prop) / m_new)
 
-    m_base = float(base.total_mass)
-    m_total = float(m_base + mass_fins)
-    x_cg_total = float((m_base * base.x_cg + mass_fins * x_cg_fin) / m_total)
-    y_cg_total = float((m_base * base.y_cg + sum(mass_one * y_k for y_k in y_positions)) / m_total)
-    z_cg_total = float((m_base * base.z_cg + mass_fins * z_cg_fin) / m_total)
+    dx_a = airframe.x_cg - x_cg_new
+    dy_a = airframe.y_cg - y_cg_new
+    dz_a = airframe.z_cg - z_cg_new
+    i_xx_new = float(airframe.i_xx + m_airframe * (dy_a**2 + dz_a**2))
+    i_yy_new = float(airframe.i_yy + m_airframe * (dx_a**2 + dz_a**2))
+    i_zz_new = float(airframe.i_zz + m_airframe * (dx_a**2 + dy_a**2))
+    i_xz_new = float(airframe.i_xz + m_airframe * dx_a * dz_a)
 
-    # Parallel-axis (Huygens-Steiner) transfer from base CG and each fin centroid to global CG
-    dx_b = base.x_cg - x_cg_total
-    dy_b = base.y_cg - y_cg_total
-    dz_b = base.z_cg - z_cg_total
-
-    i_xx_total = float(base.i_xx + m_base * (dy_b**2 + dz_b**2))
-    i_yy_total = float(base.i_yy + m_base * (dx_b**2 + dz_b**2))
-    i_zz_total = float(base.i_zz + m_base * (dx_b**2 + dy_b**2))
-    i_xz_total = float(base.i_xz + m_base * dx_b * dz_b)
-
-    dx_f = x_cg_fin - x_cg_total
-    dz_f = z_cg_fin - z_cg_total
-    for y_k in y_positions:
-        dy_f = float(y_k) - y_cg_total
-        i_xx_total += mass_one * (dy_f**2 + dz_f**2)
-        i_yy_total += mass_one * (dx_f**2 + dz_f**2)
-        i_zz_total += mass_one * (dx_f**2 + dy_f**2)
-        i_xz_total += mass_one * dx_f * dz_f
+    for m_k, x_k, z_k in ((m_prop, x_prop, z_prop), (m_motor, x_motor, z_prop), (m_esc, x_esc, z_prop)):
+        dx_k = x_k - x_cg_new
+        dy_k = -y_cg_new
+        dz_k = z_k - z_cg_new
+        i_xx_new += m_k * (dy_k**2 + dz_k**2)
+        i_yy_new += m_k * (dx_k**2 + dz_k**2)
+        i_zz_new += m_k * (dx_k**2 + dy_k**2)
+        i_xz_new += m_k * dx_k * dz_k
 
     return AircraftMassBreakdown(
-        total_mass=m_total,
-        wing_mass=base.wing_mass,
-        payload_mass=base.payload_mass,
-        fin_mass=mass_fins,
-        x_cg=x_cg_total,
-        y_cg=y_cg_total,
-        z_cg=z_cg_total,
-        i_xx=float(i_xx_total),
-        i_yy=float(i_yy_total),
-        i_zz=float(i_zz_total),
-        i_xz=float(i_xz_total),
-        s_fin_m2=float(fin_props["s_fin_m2"]),
-        s_wet_fins_m2=float(fin_props["s_wet_fins_m2"]),
-        x_cg_fin_m=x_cg_fin,
-        z_cg_fin_m=z_cg_fin,
+        total_mass=m_new,
+        wing_mass=airframe.wing_mass,
+        payload_mass=airframe.payload_mass,
+        fin_mass=airframe.fin_mass,
+        x_cg=x_cg_new,
+        y_cg=y_cg_new,
+        z_cg=z_cg_new,
+        i_xx=float(i_xx_new),
+        i_yy=float(i_yy_new),
+        i_zz=float(i_zz_new),
+        i_xz=float(i_xz_new),
+        s_fin_m2=airframe.s_fin_m2,
+        s_wet_fins_m2=airframe.s_wet_fins_m2,
+        x_cg_fin_m=airframe.x_cg_fin_m,
+        z_cg_fin_m=airframe.z_cg_fin_m,
+        propeller_mass=m_prop,
+        motor_mass=m_motor,
+        esc_mass=m_esc,
+        x_prop_m=x_prop,
+        z_prop_m=z_prop,
+    )
+
+
+def compute_mass_and_cg(
+    wing_geom: Any,
+    *args: Any,
+    mission: Mission | None = None,
+    propeller: PropellerConfig | None = None,
+    propeller_config: PropellerConfig | None = None,
+    fin_config: FinConfig | None = None,
+    payload_x_cg_m: float | None = None,
+    payload_z_cg_m: float = 0.0,
+    z_wing_surface_m: float = 0.0,
+    mass_breakdown: ComponentMassBreakdown | None = None,
+) -> AircraftMassBreakdown:
+    """Flexible entry point to compute total mass, 3D CG, and inertia with optional fins/propeller."""
+    for arg in args:
+        if arg is None:
+            continue
+        if isinstance(arg, JobConfig):
+            if mission is None:
+                mission = arg.mission
+            if fin_config is None:
+                fin_config = arg.fins
+            if propeller is None and propeller_config is None:
+                propeller = arg.propeller
+            if mass_breakdown is None:
+                mass_breakdown = arg.mass_breakdown
+        elif isinstance(arg, Mission):
+            if mission is not None:
+                raise TypeError("Argument Mission spécifié en double dans compute_mass_and_cg.")
+            mission = arg
+        elif isinstance(arg, PropellerConfig):
+            if propeller is not None or propeller_config is not None:
+                raise TypeError("Argument PropellerConfig spécifié en double dans compute_mass_and_cg.")
+            propeller = arg
+        elif isinstance(arg, FinConfig):
+            if fin_config is not None:
+                raise TypeError("Argument FinConfig spécifié en double dans compute_mass_and_cg.")
+            fin_config = arg
+        elif isinstance(arg, ComponentMassBreakdown):
+            if mass_breakdown is not None:
+                raise TypeError("Argument MassBreakdown spécifié en double dans compute_mass_and_cg.")
+            mass_breakdown = arg
+        else:
+            raise TypeError(
+                f"Argument positionnel non pris en charge dans compute_mass_and_cg : {type(arg).__name__}"
+            )
+
+    return compute_mass_breakdown(
+        wing_geom,
+        fin_config=fin_config,
+        mission=mission,
+        propeller=propeller,
+        propeller_config=propeller_config,
+        payload_x_cg_m=payload_x_cg_m,
+        payload_z_cg_m=payload_z_cg_m,
+        z_wing_surface_m=z_wing_surface_m,
+        mass_breakdown=mass_breakdown,
     )

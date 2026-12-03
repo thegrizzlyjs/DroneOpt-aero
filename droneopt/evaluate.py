@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .config import JobConfig, OBJECTIVES, decode, planform
+from .config import JobConfig, OBJECTIVES, PropellerConfig, decode, planform
 from .structure import converge_mass
 from .aero import isa, profile_cd0, stall_estimate, spanwise_cl, vlm_trim
 from .geometry import build_airplane
@@ -26,6 +26,7 @@ CONSTRAINT_NAMES = [
 ]
 N_CONS = len(CONSTRAINT_NAMES)
 PENALTY = 1e3
+DEFAULT_Z_GROUND_M = -0.18
 
 METRIC_KEYS = [
     "span_m", "area_m2", "aspect_ratio", "mac_m", "tip_chord_m", "mass_kg", "struct_mass_kg",
@@ -42,6 +43,41 @@ METRIC_KEYS = [
 def _nan_metrics() -> dict:
     """Create a metric dictionary initialized to NaN values."""
     return {k: float("nan") for k in METRIC_KEYS}
+
+
+def validate_propeller_clearance(
+    propeller: PropellerConfig,
+    *,
+    z_ground_m: float = DEFAULT_Z_GROUND_M,
+) -> float:
+    """Validate rear-propeller trailing-edge and ground clearances in meters.
+
+    Returns the effective ground clearance between the lowest blade tip and z_ground_m.
+    Raises ValueError if x_clearance_m < 0.015 m or ground clearance is insufficient.
+    """
+    x_clear = float(propeller.x_clearance_m)
+    z_offset = float(propeller.z_offset_m)
+    diameter = float(propeller.diameter_m)
+    min_ground_clear = float(propeller.ground_clearance_min_m)
+    z_gnd = float(z_ground_m)
+
+    if not all(np.isfinite(v) for v in (x_clear, z_offset, diameter, min_ground_clear, z_gnd)):
+        raise ValueError("Les paramètres géométriques de l'hélice et du plan d'atterrissage doivent être finis.")
+    if x_clear < 0.015:
+        raise ValueError(
+            f"Garde longitudinale hélice insuffisante : x_clearance_m={x_clear:.4f} m < 0.015 m."
+        )
+    z_blade_min = z_offset - 0.5 * diameter
+    ground_clearance = z_blade_min - z_gnd
+    if ground_clearance < min_ground_clear - 1e-12:
+        raise ValueError(
+            f"Garde au sol hélice insuffisante : {ground_clearance:.4f} m < {min_ground_clear:.4f} m "
+            f"(z_offset_m={z_offset:.4f} m, diameter_m={diameter:.4f} m, z_ground_m={z_gnd:.4f} m)."
+        )
+    return float(ground_clearance)
+
+
+validate_propeller_geometry = validate_propeller_clearance
 
 
 def min_power_speed(design: dict, job: JobConfig) -> float:
@@ -223,6 +259,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
     try:
         d = decode(x, job.param_mode)
         plan = planform(d)
+        if job.propeller.enabled:
+            validate_propeller_clearance(job.propeller)
         mass_breakdown = job.mass_breakdown
         mass_inventory_enabled = mass_breakdown.enabled
         winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
@@ -241,12 +279,20 @@ def evaluate_design(x, job: JobConfig) -> dict:
             fin_props = job.fins.mass_properties(plan, mission.areal_structural_density)
             fin_mass = float(fin_props["mass_total_kg"])
             fin_components = job.fins.components(plan, mission.areal_structural_density)
+        prop_mass = 0.0
+        prop_components = []
+        if job.propeller.enabled:
+            prop_props = job.propeller.mass_properties(plan)
+            prop_mass = float(prop_props["total_mass_kg"])
+            prop_components = job.propeller.components(plan)
         if mass_inventory_enabled:
             inventory_mass = mass_breakdown.fixed_mass_kg()
             fixed_mass = (
                 inventory_mass + winglet_mass + fin_mass
                 if job.fins.enabled else inventory_mass + winglet_mass
             )
+            if job.propeller.enabled:
+                fixed_mass += prop_mass
             structure_override = (
                 mass_breakdown.manual_wing_structure_mass_kg
                 if mass_breakdown.structure_mode == "manual" else None
@@ -265,6 +311,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 inventory_mass + winglet_mass + fin_mass
                 if job.fins.enabled else inventory_mass + winglet_mass
             )
+            if job.propeller.enabled:
+                fixed_mass += prop_mass
             structure_override = None
             structure_cg = None
         mass, st = converge_mass(
@@ -308,6 +356,14 @@ def evaluate_design(x, job: JobConfig) -> dict:
         ixx_kg_m2 = iyy_kg_m2 = izz_kg_m2 = ixz_kg_m2 = float("nan")
         cg_res = None
         if mass_inventory_enabled:
+            if job.fins.enabled and job.propeller.enabled:
+                cg_extra = [*fin_components, *prop_components]
+            elif job.fins.enabled:
+                cg_extra = fin_components
+            elif job.propeller.enabled:
+                cg_extra = prop_components
+            else:
+                cg_extra = None
             cg_res = mass_breakdown.solve_cg_alignment(
                 trim_cg_x_m=float(a["x_cg"]),
                 mac_m=float(plan["mac"]),
@@ -319,7 +375,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 ),
                 winglet_mass_kg=winglet_mass,
                 winglet_cg_m=(winglet_x, winglet_y, winglet_z),
-                extra_components=fin_components if job.fins.enabled else None,
+                extra_components=cg_extra,
                 cg_tolerance_mac=job.constraints.cg_tolerance_mac,
             )
             physical_cg_x = cg_res.physical_cg_x_m
@@ -334,6 +390,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
                     [*winglet_components, *fin_components]
                     if job.fins.enabled else winglet_components
                 )
+                if job.propeller.enabled:
+                    inertia_extra = [*inertia_extra, *prop_components]
                 inertia = mass_breakdown.compute_inertia(
                     cg_m=(physical_cg_x, physical_cg_y, physical_cg_z),
                     structure_mass_kg=float(st["total"]),

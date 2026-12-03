@@ -802,6 +802,9 @@ class MassBreakdown:
     manual_wing_structure_cg_x_m: float = 0.0
     manual_wing_structure_cg_y_m: float = 0.0
     manual_wing_structure_cg_z_m: float = 0.0
+    propeller_mass: float = 0.0
+    motor_mass: float = 0.0
+    esc_mass: float = 0.0
 
     def __post_init__(self) -> None:
         self.validate()
@@ -833,6 +836,9 @@ class MassBreakdown:
             self.manual_wing_structure_cg_z_m,
         )):
             raise ValueError("Le CG structurel manuel doit être fini.")
+        self.propeller_mass = _require_non_negative(self.propeller_mass, "MassBreakdown.propeller_mass")
+        self.motor_mass = _require_non_negative(self.motor_mass, "MassBreakdown.motor_mass")
+        self.esc_mass = _require_non_negative(self.esc_mass, "MassBreakdown.esc_mass")
         if not np.isfinite(self.battery.x_min_m) or not np.isfinite(self.battery.x_max_m):
             raise ValueError("Les limites de position batterie doivent être finies.")
         if self.battery.x_min_m < 0.0 or self.battery.x_min_m > self.battery.x_max_m:
@@ -1628,6 +1634,125 @@ class FinConfig:
 
 
 @dataclass
+class PropellerConfig:
+    """Parametric rear pusher propeller, motor, and ESC configuration."""
+
+    enabled: bool = False
+    diameter_m: float = 0.254
+    pitch_m: float = 0.1524
+    num_blades: int = 2
+    hub_diameter_m: float = 0.035
+    spinner_length_m: float = 0.045
+    x_clearance_m: float = 0.03
+    z_offset_m: float = 0.0
+    thrust_tilt_deg: float = 0.0
+    motor_mass_kg: float = 0.12
+    prop_mass_kg: float = 0.025
+    esc_mass_kg: float = 0.035
+    ground_clearance_min_m: float = 0.04
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.diameter_m = _require_positive(self.diameter_m, "PropellerConfig.diameter_m")
+        self.pitch_m = _require_positive(self.pitch_m, "PropellerConfig.pitch_m")
+        if (
+            isinstance(self.num_blades, bool)
+            or not isinstance(self.num_blades, (int, np.integer))
+            or int(self.num_blades) not in {2, 3, 4}
+        ):
+            raise ValueError(
+                f"PropellerConfig.num_blades doit être un entier dans {{2, 3, 4}} (reçu {self.num_blades!r})."
+            )
+        self.num_blades = int(self.num_blades)
+        self.hub_diameter_m = _require_positive(self.hub_diameter_m, "PropellerConfig.hub_diameter_m")
+        if self.hub_diameter_m >= self.diameter_m:
+            raise ValueError("PropellerConfig.hub_diameter_m doit être strictement inférieur à diameter_m.")
+        self.spinner_length_m = _require_non_negative(
+            self.spinner_length_m, "PropellerConfig.spinner_length_m"
+        )
+        self.x_clearance_m = _require_finite(self.x_clearance_m, "PropellerConfig.x_clearance_m")
+        if self.x_clearance_m < 0.015:
+            raise ValueError(
+                "PropellerConfig.x_clearance_m doit être >= 0.015 m (garde minimale anti-collision)."
+            )
+        self.z_offset_m = _require_finite(self.z_offset_m, "PropellerConfig.z_offset_m")
+        self.thrust_tilt_deg = _require_range(
+            self.thrust_tilt_deg, -45.0, 45.0, "PropellerConfig.thrust_tilt_deg"
+        )
+        self.motor_mass_kg = _require_non_negative(self.motor_mass_kg, "PropellerConfig.motor_mass_kg")
+        self.prop_mass_kg = _require_non_negative(self.prop_mass_kg, "PropellerConfig.prop_mass_kg")
+        self.esc_mass_kg = _require_non_negative(self.esc_mass_kg, "PropellerConfig.esc_mass_kg")
+        self.ground_clearance_min_m = _require_non_negative(
+            self.ground_clearance_min_m, "PropellerConfig.ground_clearance_min_m"
+        )
+
+    def mass_properties(self, plan: Planform | Mapping[str, Any]) -> dict[str, float]:
+        """Compute rear propulsion masses and longitudinal/vertical positions from root TE."""
+        if not self.enabled:
+            return {
+                "propeller_mass": 0.0,
+                "motor_mass": 0.0,
+                "esc_mass": 0.0,
+                "total_mass_kg": 0.0,
+                "x_te_root_m": 0.0,
+                "x_prop_m": 0.0,
+                "x_motor_m": 0.0,
+                "x_esc_m": 0.0,
+                "z_offset_m": 0.0,
+            }
+
+        if isinstance(plan, Planform):
+            x_le_root = float(plan.x_le[0])
+            c_root = float(plan.c[0])
+        else:
+            x_le_root = float(plan["x_le"][0])
+            c_root = float(plan["c"][0])
+
+        x_te_root = float(x_le_root + c_root)
+        x_prop = float(x_te_root + float(self.x_clearance_m))
+        x_motor = float(x_prop - 0.025)
+        x_esc = float(x_prop - 0.060)
+        z_elem = float(self.z_offset_m)
+        m_prop = float(self.prop_mass_kg)
+        m_motor = float(self.motor_mass_kg)
+        m_esc = float(self.esc_mass_kg)
+        return {
+            "propeller_mass": m_prop,
+            "motor_mass": m_motor,
+            "esc_mass": m_esc,
+            "total_mass_kg": float(m_prop + m_motor + m_esc),
+            "x_te_root_m": x_te_root,
+            "x_prop_m": x_prop,
+            "x_motor_m": x_motor,
+            "x_esc_m": x_esc,
+            "z_offset_m": z_elem,
+        }
+
+    def components(self, plan: Planform | Mapping[str, Any]) -> list[MassComponent]:
+        """Return discrete positive-mass MassComponents for propeller, motor, and ESC."""
+        if not self.enabled:
+            return []
+        props = self.mass_properties(plan)
+        specs = (
+            ("Hélice arrière", props["propeller_mass"], props["x_prop_m"]),
+            ("Moteur brushless arrière", props["motor_mass"], props["x_motor_m"]),
+            ("ESC arrière", props["esc_mass"], props["x_esc_m"]),
+        )
+        return [
+            MassComponent(
+                name=name,
+                mass_kg=mass,
+                x_m=x_pos,
+                y_m=0.0,
+                z_m=props["z_offset_m"],
+                provisional=False,
+            )
+            for name, mass, x_pos in specs
+            if mass > 0.0
+        ]
+
+
+@dataclass
 class CfdSelectionCriteria:
     """Hard guardrails and hybrid VLM/CFD recalibration settings for compromise selection."""
 
@@ -1660,6 +1785,7 @@ class JobConfig:
     mass_breakdown: MassBreakdown = field(default_factory=MassBreakdown)
     winglets: WingletConfig = field(default_factory=WingletConfig)
     fins: FinConfig = field(default_factory=FinConfig)
+    propeller: PropellerConfig = field(default_factory=PropellerConfig)
     cfd_criteria: CfdSelectionCriteria = field(default_factory=CfdSelectionCriteria)
     resolution: Resolution = field(default_factory=Resolution)
     algo: Algo = field(default_factory=Algo)
@@ -1857,6 +1983,7 @@ class JobConfig:
             mass_breakdown=build_mass_breakdown(d.get("mass_breakdown")),
             winglets=build(WingletConfig, d.get("winglets")),
             fins=build(FinConfig, d.get("fins")),
+            propeller=build(PropellerConfig, d.get("propeller")),
             cfd_criteria=build(CfdSelectionCriteria, d.get("cfd_criteria")),
             resolution=build(Resolution, d.get("resolution")),
             algo=build(Algo, d.get("algo")),
