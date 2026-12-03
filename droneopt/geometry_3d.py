@@ -25,6 +25,7 @@ from .config import (
     FinConfig,
     JobConfig,
     Mission,
+    PropellerConfig,
     WingDesign,
     WingletConfig,
     decode,
@@ -59,6 +60,10 @@ _GMSH_DEFAULT_OPTIONS: dict[str, float] = {
 _FUSED_MESH_CACHE: OrderedDict[str, pv.PolyData] = OrderedDict()
 _FUSED_MESH_CACHE_LOCK = threading.Lock()
 _FUSED_MESH_CACHE_MAX = 8
+
+_PROPELLER_MESH_CACHE: OrderedDict[str, pv.PolyData] = OrderedDict()
+_PROPELLER_MESH_CACHE_LOCK = threading.Lock()
+_PROPELLER_MESH_CACHE_MAX = 8
 
 
 def _finalize_gmsh_at_exit() -> None:
@@ -181,6 +186,7 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
     )
     resolved_winglets = WingletConfig(**payload["winglets"]) if payload.get("winglets") is not None else None
     fin_cfg = FinConfig(**payload["fin_cfg"]) if payload.get("fin_cfg") is not None else None
+    prop_cfg = PropellerConfig(**payload["prop_cfg"]) if payload.get("prop_cfg") is not None else None
 
     if task == "single_fin":
         mesh = build_single_fin_mesh(
@@ -199,6 +205,19 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
         stl_out.parent.mkdir(parents=True, exist_ok=True)
         mesh.save(str(stl_out), binary=True)
         result: dict[str, Any] = {"stl_out": str(stl_out)}
+    elif task == "propeller_assembly":
+        assert prop_cfg is not None
+        mesh = build_propeller_3d_assembly(
+            prop_cfg,
+            x_te_root=float(payload["x_te_root"]),
+            output_stl_path=payload.get("stl_out"),
+            mesh_size_min=float(payload["mesh_size_min"]),
+            mesh_size_max=float(payload["mesh_size_max"]),
+            n_radial_stations=int(payload["n_radial_stations"]),
+            n_airfoil_points=int(payload["n_airfoil_points"]),
+            binary=True,
+        )
+        result = {"n_cells": int(mesh.n_cells)}
     elif task == "fused_aircraft":
         stl_out = Path(payload["stl_out"])
         build_airplane_3d_with_fins(
@@ -227,6 +246,11 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
             farfield_marker=str(payload["farfield_marker"]),
             fluid_marker=str(payload["fluid_marker"]),
             algorithm_3d=int(payload["algorithm_3d"]),
+            propeller=prop_cfg,
+            x_te_root=payload.get("x_te_root"),
+            actdisk_inlet_marker=str(payload.get("actdisk_inlet_marker", "actdisk_inlet")),
+            actdisk_outlet_marker=str(payload.get("actdisk_outlet_marker", "actdisk_outlet")),
+            actdisk_rim_marker=str(payload.get("actdisk_rim_marker", "actdisk_rim")),
         )
         result = {"output_su2_path": str(su2_out)}
     elif task == "su2_with_fins":
@@ -237,6 +261,7 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
             mesh_size_wall=payload.get("mesh_size_wall"),
             wing_geom=wing_design,
             fin_config=fin_cfg,
+            propeller=prop_cfg,
             mission=mission,
             winglets=resolved_winglets,
             dihedral_deg=payload.get("dihedral_deg"),
@@ -248,6 +273,9 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
             farfield_marker=str(payload["farfield_marker"]),
             fluid_marker=str(payload["fluid_marker"]),
             algorithm_3d=int(payload["algorithm_3d"]),
+            actdisk_inlet_marker=str(payload.get("actdisk_inlet_marker", "actdisk_inlet")),
+            actdisk_outlet_marker=str(payload.get("actdisk_outlet_marker", "actdisk_outlet")),
+            actdisk_rim_marker=str(payload.get("actdisk_rim_marker", "actdisk_rim")),
         )
     else:
         raise ValueError(f"Tâche Gmsh inconnue : {task!r}")
@@ -707,6 +735,47 @@ def _extract_fins_from_design(
     return None
 
 
+def _resolve_propeller_config(
+    raw_propeller: PropellerConfig | Mapping[str, Any] | None,
+) -> PropellerConfig | None:
+    """Normalize an optional PropellerConfig (including reloaded copies) or mapping."""
+    if raw_propeller is None:
+        return None
+    if isinstance(raw_propeller, PropellerConfig):
+        return raw_propeller
+    if _is_dataclass_named(raw_propeller, PropellerConfig):
+        return PropellerConfig(**asdict(raw_propeller))
+    if isinstance(raw_propeller, Mapping):
+        return PropellerConfig(**dict(raw_propeller))
+    raise ValueError(
+        f"propeller doit être une instance de PropellerConfig, un dict ou None (reçu {type(raw_propeller).__name__})."
+    )
+
+
+def _extract_propeller_from_design(
+    design: Any,
+    explicit_propeller: PropellerConfig | Mapping[str, Any] | None = None,
+) -> PropellerConfig | None:
+    """Resolve PropellerConfig from explicit argument or embedded JobConfig/Mapping/Airplane metadata."""
+    resolved = _resolve_propeller_config(explicit_propeller)
+    if resolved is not None:
+        return resolved
+    if _is_dataclass_named(design, JobConfig):
+        return _resolve_propeller_config(getattr(design, "propeller", None))
+    if isinstance(design, Mapping):
+        if design.get("propeller") is not None:
+            return _resolve_propeller_config(design["propeller"])
+        raw_job = design.get("job")
+        if raw_job is not None and (_is_dataclass_named(raw_job, JobConfig) or isinstance(raw_job, Mapping)):
+            raw_prop = getattr(raw_job, "propeller", None) if not isinstance(raw_job, Mapping) else raw_job.get("propeller")
+            if raw_prop is not None:
+                return _resolve_propeller_config(raw_prop)
+    ctx = getattr(design, "_droneopt_fins_ctx", None)
+    if isinstance(ctx, Mapping) and ctx.get("propeller") is not None:
+        return _resolve_propeller_config(ctx["propeller"])
+    return None
+
+
 def _normalize_design_inputs(
     design: Any,
     *,
@@ -838,6 +907,7 @@ def build_airplane_3d(
     param_mode: str = "smooth",
     winglets: WingletConfig | Mapping[str, Any] | None = None,
     fins: FinConfig | Mapping[str, Any] | None = None,
+    propeller: PropellerConfig | Mapping[str, Any] | None = None,
     dihedral_deg: float | None = None,
     minimum_airfoil_TE_thickness: float = DEFAULT_MIN_TE_THICKNESS,
     n_airfoil_points: int = 60,
@@ -856,6 +926,7 @@ def build_airplane_3d(
         dihedral_deg=dihedral_deg,
     )
     resolved_fins = _extract_fins_from_design(design, fins)
+    resolved_propeller = _extract_propeller_from_design(design, propeller)
     p = planform(wing_design)
 
     coords = airfoil_coordinates(
@@ -922,12 +993,15 @@ def build_airplane_3d(
 
     x_ref = 0.30 * float(p.c[0])
     airplane = asb.Airplane(name=name, wings=wings, xyz_ref=[x_ref, 0.0, 0.0])
-    if resolved_fins is not None and resolved_fins.enabled:
+    if (resolved_fins is not None and resolved_fins.enabled) or (
+        resolved_propeller is not None and resolved_propeller.enabled
+    ):
         airplane._droneopt_fins_ctx = {  # type: ignore[attr-defined]
             "wing_design": wing_design,
             "thickness_ratio": thickness_ratio,
             "winglets": resolved_winglets,
             "fins": resolved_fins,
+            "propeller": resolved_propeller,
             "dihedral_deg": resolved_dihedral,
             "minimum_te_thickness": min_te,
             "n_airfoil_points": int(n_airfoil_points),
@@ -1463,6 +1537,357 @@ def build_airplane_3d_with_fins(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         mesh.save(str(out_p), binary=binary)
     return mesh
+
+
+def naca4412_modified_coordinates(n_points: int = 40, te_thickness: float = 0.018) -> np.ndarray:
+    """Return modified NACA 4412 coordinates ordered upper-TE -> LE -> lower-TE."""
+    n_pts = int(n_points)
+    if n_pts < 6:
+        raise ValueError(f"n_points doit être >= 6 (reçu {n_points!r}).")
+    te = _validate_finite_non_negative(te_thickness, "te_thickness")
+    beta = np.linspace(0.0, np.pi, n_pts)
+    x = 0.5 * (1.0 - np.cos(beta))
+    m, p, t = 0.04, 0.40, 0.12
+    yc = np.where(
+        x < p,
+        (m / (p**2)) * (2.0 * p * x - x**2),
+        (m / ((1.0 - p) ** 2)) * ((1.0 - 2.0 * p) + 2.0 * p * x - x**2),
+    )
+    dyc = np.where(
+        x < p,
+        (2.0 * m / (p**2)) * (p - x),
+        (2.0 * m / ((1.0 - p) ** 2)) * (p - x),
+    )
+    yt = 5.0 * t * (
+        0.2969 * np.sqrt(x)
+        - 0.1260 * x
+        - 0.3516 * x**2
+        + 0.2843 * x**3
+        - 0.1036 * x**4
+    ) + 0.5 * te * x
+    th = np.arctan(dyc)
+    xu, yu = x - yt * np.sin(th), yc + yt * np.cos(th)
+    xl, yl = x + yt * np.sin(th), yc - yt * np.cos(th)
+    return np.column_stack([np.concatenate([xu[::-1], xl[1:]]), np.concatenate([yu[::-1], yl[1:]])])
+
+
+def propeller_blade_chord(r_m: float, prop_cfg: PropellerConfig) -> float:
+    """Return truncated-ellipse blade chord c(r) from hub radius to blade tip."""
+    r_tip = 0.5 * float(prop_cfg.diameter_m)
+    r_hub = 0.5 * float(prop_cfg.hub_diameter_m)
+    xi = float(np.clip((float(r_m) - r_hub) / max(r_tip - r_hub, 1e-6), 0.0, 1.0))
+    xi_eff = 0.985 * xi
+    c_max = 0.13 * float(prop_cfg.diameter_m)
+    return float(max(0.004, c_max * float(np.sqrt(max(0.0, 1.0 - 0.88 * (2.0 * xi_eff - 1.0) ** 2)))))
+
+
+def propeller_blade_pitch_rad(r_m: float, prop_cfg: PropellerConfig) -> float:
+    """Return constant-pitch aerodynamic blade twist angle beta(r) = arctan(pitch / (2*pi*r))."""
+    return float(np.arctan(float(prop_cfg.pitch_m) / (2.0 * np.pi * max(float(r_m), 1e-4))))
+
+
+def _propeller_mesh_cache_key(
+    prop_cfg: PropellerConfig,
+    x_te_root: float,
+    mesh_size_min: float,
+    mesh_size_max: float,
+    n_radial_stations: int,
+    n_airfoil_points: int,
+) -> str:
+    """Build deterministic cache key for propeller 3D surface PolyData."""
+    return json.dumps(
+        {
+            "prop": asdict(prop_cfg),
+            "x_te_root": float(x_te_root),
+            "mesh_size_min": float(mesh_size_min),
+            "mesh_size_max": float(mesh_size_max),
+            "n_radial_stations": int(n_radial_stations),
+            "n_airfoil_points": int(n_airfoil_points),
+        },
+        sort_keys=True,
+    )
+
+
+def _populate_occ_propeller_assembly(
+    gmsh_mod: Any,
+    prop_cfg: PropellerConfig,
+    x_te_root: float = 0.0,
+    *,
+    n_radial_stations: int = 8,
+    n_airfoil_points: int = 40,
+) -> list[tuple[int, int]]:
+    """Construct solid OCC B-Rep volumes for hub, ellipsoidal spinner, and N twisted blades."""
+    d_prop = float(prop_cfg.diameter_m)
+    r_tip = 0.5 * d_prop
+    r_hub = 0.5 * float(prop_cfg.hub_diameter_m)
+    l_spin = float(prop_cfg.spinner_length_m)
+    x_prop = float(x_te_root) + float(prop_cfg.x_clearance_m)
+    z_off = float(prop_cfg.z_offset_m)
+    n_blades = int(prop_cfg.num_blades)
+
+    l_hub = max(0.018, 0.65 * float(prop_cfg.hub_diameter_m))
+    x_hub0 = x_prop - 0.55 * l_hub
+    x_base = x_hub0 + l_hub
+
+    cyl = gmsh_mod.model.occ.addCylinder(x_hub0, 0.0, z_off, l_hub, 0.0, 0.0, r_hub)
+    if l_spin > 1e-6:
+        sph = gmsh_mod.model.occ.addSphere(x_base - 0.002, 0.0, z_off, r_hub)
+        cut_box = gmsh_mod.model.occ.addBox(
+            x_base - 2.0 * r_hub - 0.01,
+            -2.0 * r_hub,
+            z_off - 2.0 * r_hub,
+            2.0 * r_hub + 0.01,
+            4.0 * r_hub,
+            4.0 * r_hub,
+        )
+        hemi_dt, _ = gmsh_mod.model.occ.cut([(3, sph)], [(3, cut_box)])
+        gmsh_mod.model.occ.dilate(hemi_dt, x_base, 0.0, z_off, l_spin / r_hub, 1.0, 1.0)
+        hub_dt, _ = gmsh_mod.model.occ.fuse([(3, cyl)], hemi_dt)
+    else:
+        hub_dt = [(3, cyl)]
+
+    af = naca4412_modified_coordinates(n_points=int(n_airfoil_points), te_thickness=0.018)
+    le_idx = int(np.argmin(af[:, 0]))
+    r_root = max(0.35 * r_hub, r_hub - 0.004)
+    r_stations = np.linspace(r_root, r_tip, max(4, int(n_radial_stations)))
+
+    def _blade_section_points(r_val: float, theta_rad: float) -> np.ndarray:
+        chord = propeller_blade_chord(r_val, prop_cfg)
+        beta = propeller_blade_pitch_rad(r_val, prop_cfg)
+        er = np.array([0.0, float(np.cos(theta_rad)), float(np.sin(theta_rad))], dtype=float)
+        et = np.array([0.0, -float(np.sin(theta_rad)), float(np.cos(theta_rad))], dtype=float)
+        ex = np.array([1.0, 0.0, 0.0], dtype=float)
+        ec = float(np.sin(beta)) * ex - float(np.cos(beta)) * et
+        en = -float(np.cos(beta)) * ex - float(np.sin(beta)) * et
+        p_qc = np.array([x_prop, 0.0, z_off], dtype=float) + float(r_val) * er
+        return p_qc[None, :] + np.outer((af[:, 0] - 0.25) * chord, ec) + np.outer(af[:, 1] * chord, en)
+
+    # Calibrate outer station radius so the maximum tip envelope matches diameter_m / 2
+    pts_tip0 = _blade_section_points(r_tip, 0.0)
+    rho_tip0 = float(np.max(np.hypot(pts_tip0[:, 1], pts_tip0[:, 2] - z_off)))
+    r_tip_calibrated = max(r_root + 1e-3, r_tip - (rho_tip0 - r_tip))
+
+    blade_dts: list[tuple[int, int]] = []
+    for k in range(n_blades):
+        theta_k = float(np.radians(k * (360.0 / n_blades)))
+        wires: list[int] = []
+        for idx_s, r_s in enumerate(r_stations):
+            r_eff = r_tip_calibrated if idx_s == len(r_stations) - 1 else float(r_s)
+            pts = _blade_section_points(r_eff, theta_k)
+            wires.append(_add_airfoil_wire_occ(gmsh_mod, pts, le_idx))
+        blade_dts.extend(gmsh_mod.model.occ.addThruSections(wires, makeSolid=True, makeRuled=False))
+
+    fused_dt, _ = gmsh_mod.model.occ.fuse(hub_dt, blade_dts)
+    if abs(float(prop_cfg.thrust_tilt_deg)) > 1e-9:
+        gmsh_mod.model.occ.rotate(
+            fused_dt,
+            x_prop,
+            0.0,
+            z_off,
+            0.0,
+            1.0,
+            0.0,
+            float(np.radians(-float(prop_cfg.thrust_tilt_deg))),
+        )
+    return [(int(d), int(t)) for d, t in fused_dt]
+
+
+def build_propeller_3d_assembly(
+    prop_config: PropellerConfig | Mapping[str, Any],
+    x_te_root: Any = 0.0,
+    output_stl_path: str | Path | None = None,
+    *,
+    wing_geom: Any = None,
+    param_mode: str = "smooth",
+    mesh_size_min: float = 0.0008,
+    mesh_size_max: float = 0.006,
+    n_radial_stations: int = 8,
+    n_airfoil_points: int = 40,
+    binary: bool = True,
+) -> pv.PolyData:
+    """Build a watertight 3D B-Rep mesh (spinner, hub, twisted blades) and optionally save STL."""
+    prop_cfg = _resolve_propeller_config(prop_config)
+    if prop_cfg is None:
+        raise ValueError("prop_config ne peut pas être None.")
+
+    resolved_stl_out = output_stl_path
+    if isinstance(x_te_root, (str, Path)) and resolved_stl_out is None:
+        resolved_stl_out = x_te_root
+        geom_src = wing_geom
+    elif isinstance(x_te_root, (int, float, np.integer, np.floating)):
+        geom_src = wing_geom
+    else:
+        geom_src = x_te_root if wing_geom is None else wing_geom
+
+    if geom_src is not None:
+        wing_design, _, _, _ = _normalize_design_inputs(geom_src, param_mode=param_mode)
+        pf = planform(wing_design)
+        x_te_val = float(pf.x_le[0]) + float(pf.c[0])
+    elif isinstance(x_te_root, (int, float, np.integer, np.floating)):
+        x_te_val = float(x_te_root)
+    else:
+        x_te_val = 0.0
+
+    if not np.isfinite(x_te_val):
+        raise ValueError(f"x_te_root doit être fini (reçu {x_te_val!r}).")
+
+    cache_key = _propeller_mesh_cache_key(
+        prop_cfg,
+        x_te_val,
+        float(mesh_size_min),
+        float(mesh_size_max),
+        int(n_radial_stations),
+        int(n_airfoil_points),
+    )
+    with _PROPELLER_MESH_CACHE_LOCK:
+        cached = _PROPELLER_MESH_CACHE.get(cache_key)
+        if cached is not None:
+            _PROPELLER_MESH_CACHE.move_to_end(cache_key)
+            mesh = cached.copy(deep=True)
+        else:
+            mesh = None
+
+    if mesh is None:
+        if not _is_main_thread():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                stl_tmp = Path(tmpdir) / "propeller.stl"
+                _run_gmsh_subprocess_job(
+                    {
+                        "task": "propeller_assembly",
+                        "prop_cfg": asdict(prop_cfg),
+                        "x_te_root": float(x_te_val),
+                        "mesh_size_min": float(mesh_size_min),
+                        "mesh_size_max": float(mesh_size_max),
+                        "n_radial_stations": int(n_radial_stations),
+                        "n_airfoil_points": int(n_airfoil_points),
+                        "stl_out": str(stl_tmp),
+                    }
+                )
+                mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+        else:
+            with _gmsh_session("droneopt_propeller_assembly") as gmsh:
+                _populate_occ_propeller_assembly(
+                    gmsh,
+                    prop_cfg,
+                    x_te_root=x_te_val,
+                    n_radial_stations=int(n_radial_stations),
+                    n_airfoil_points=int(n_airfoil_points),
+                )
+                gmsh.model.occ.synchronize()
+                gmsh.option.setNumber("Mesh.ElementOrder", 1)
+                gmsh.option.setNumber("Mesh.MeshSizeMin", float(mesh_size_min))
+                gmsh.option.setNumber("Mesh.MeshSizeMax", float(mesh_size_max))
+                gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 16)
+                gmsh.model.mesh.generate(2)
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    stl_tmp = Path(tmpdir) / "propeller.stl"
+                    gmsh.write(str(stl_tmp))
+                    mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+
+        if not mesh.is_all_triangles:
+            mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
+        mesh = mesh.compute_normals(
+            cell_normals=True,
+            point_normals=True,
+            consistent_normals=True,
+            auto_orient_normals=True,
+            split_vertices=False,
+        )
+        with _PROPELLER_MESH_CACHE_LOCK:
+            _PROPELLER_MESH_CACHE[cache_key] = mesh.copy(deep=True)
+            _PROPELLER_MESH_CACHE.move_to_end(cache_key)
+            while len(_PROPELLER_MESH_CACHE) > _PROPELLER_MESH_CACHE_MAX:
+                _PROPELLER_MESH_CACHE.popitem(last=False)
+
+    if resolved_stl_out is not None:
+        out_p = Path(resolved_stl_out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        mesh.save(str(out_p), binary=binary)
+    return mesh
+
+
+def _create_actuator_disk_occ_entities(
+    gmsh_mod: Any,
+    prop_cfg: PropellerConfig,
+    x_te_root: float,
+    *,
+    thickness: float = 0.005,
+) -> tuple[int, int, int, list[int]]:
+    """Create thin OCC actuator disk cylinder and return (vol_tag, inlet_tag, outlet_tag, rim_tags)."""
+    x_center = float(x_te_root) + float(prop_cfg.x_clearance_m)
+    y_center = 0.0
+    z_center = float(prop_cfg.z_offset_m)
+    radius = 0.5 * float(prop_cfg.diameter_m)
+    half_t = 0.5 * float(thickness)
+    tilt_rad = float(np.radians(float(prop_cfg.thrust_tilt_deg)))
+    axis_vec = np.array([float(np.cos(tilt_rad)), 0.0, float(np.sin(tilt_rad))], dtype=float)
+    center = np.array([x_center, y_center, z_center], dtype=float)
+
+    disk_vol = int(
+        gmsh_mod.model.occ.addCylinder(
+            x_center - half_t,
+            y_center,
+            z_center,
+            float(thickness),
+            0.0,
+            0.0,
+            radius,
+        )
+    )
+    if abs(float(prop_cfg.thrust_tilt_deg)) > 1e-9:
+        gmsh_mod.model.occ.rotate(
+            [(3, disk_vol)],
+            x_center,
+            y_center,
+            z_center,
+            0.0,
+            1.0,
+            0.0,
+            -tilt_rad,
+        )
+    gmsh_mod.model.occ.synchronize()
+
+    bnd = gmsh_mod.model.getBoundary([(3, disk_vol)], oriented=False, recursive=False)
+    inlet_tag = -1
+    outlet_tag = -1
+    rim_tags: list[int] = []
+    for dim, s_tag in bnd:
+        if dim != 2:
+            continue
+        com = np.asarray(gmsh_mod.model.occ.getCenterOfMass(2, int(s_tag)), dtype=float)
+        proj = float(np.dot(com - center, axis_vec))
+        if abs(proj + half_t) <= 1e-4:
+            inlet_tag = int(s_tag)
+        elif abs(proj - half_t) <= 1e-4:
+            outlet_tag = int(s_tag)
+        else:
+            rim_tags.append(int(s_tag))
+
+    if inlet_tag <= 0 or outlet_tag <= 0:
+        raise RuntimeError(
+            f"Impossible d'identifier les faces inlet/outlet du disque actuateur OCC (inlet={inlet_tag}, outlet={outlet_tag})."
+        )
+    return disk_vol, inlet_tag, outlet_tag, rim_tags
+
+
+def create_actuator_disk_geometry(prop_cfg: PropellerConfig, x_te_root: float) -> tuple[int, int]:
+    """Create thin actuator-disk OCC surfaces in the active Gmsh model and return (tag_inlet, tag_outlet)."""
+    import gmsh
+
+    if not gmsh.isInitialized():
+        gmsh.initialize(interruptible=False)
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("actuator_disk")
+    elif not gmsh.model.list():
+        gmsh.model.add("actuator_disk")
+
+    _, inlet_tag, outlet_tag, _ = _create_actuator_disk_occ_entities(
+        gmsh,
+        prop_cfg,
+        float(x_te_root),
+        thickness=0.005,
+    )
+    return int(inlet_tag), int(outlet_tag)
 
 
 def _ensure_airplane_te_thickness(
@@ -2908,6 +3333,11 @@ def generate_volume_mesh(
     farfield_marker: str = "FARFIELD",
     fluid_marker: str = "FLUID",
     algorithm_3d: int = 1,
+    propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    x_te_root: float | None = None,
+    actdisk_inlet_marker: str = "actdisk_inlet",
+    actdisk_outlet_marker: str = "actdisk_outlet",
+    actdisk_rim_marker: str = "actdisk_rim",
 ) -> Path:
     """Generate a 3D CFD tetrahedral fluid volume mesh (.su2) around a watertight wing STL via Gmsh."""
     import gmsh
@@ -2925,12 +3355,23 @@ def generate_volume_mesh(
     if not wall_marker or not farfield_marker:
         raise ValueError("Les marqueurs wall_marker et farfield_marker doivent être non vides.")
 
+    prop_cfg = _resolve_propeller_config(propeller)
+    prop_active = prop_cfg is not None and prop_cfg.enabled
+
     surf_probe = pv.read(str(stl))
     if surf_probe.n_cells <= 0 or surf_probe.n_points <= 0:
         raise ValueError(f"Le maillage STL ne contient aucune face valide : {stl}")
     xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in surf_probe.bounds)
     if not all(np.isfinite(v) for v in (xmin, xmax, ymin, ymax, zmin, zmax)):
         raise ValueError(f"Bornes STL non finies : {stl}")
+
+    if x_te_root is not None and np.isfinite(float(x_te_root)):
+        x_te_val = float(x_te_root)
+    else:
+        pts_probe = np.asarray(surf_probe.points, dtype=float)
+        sym_band = max(0.02, 0.05 * max(ymax - ymin, 1e-3))
+        sym_pts = pts_probe[np.abs(pts_probe[:, 1]) <= sym_band]
+        x_te_val = float(np.max(sym_pts[:, 0])) if len(sym_pts) > 0 else xmax
 
     center = (0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax))
     ref_span = max(ymax - ymin, xmax - xmin, zmax - zmin, 1e-3)
@@ -2963,22 +3404,46 @@ def generate_volume_mesh(
                 "farfield_marker": str(farfield_marker),
                 "fluid_marker": str(fluid_marker),
                 "algorithm_3d": int(algorithm_3d),
+                "prop_cfg": asdict(prop_cfg) if prop_active and prop_cfg is not None else None,
+                "x_te_root": float(x_te_val) if prop_active else None,
+                "actdisk_inlet_marker": str(actdisk_inlet_marker),
+                "actdisk_outlet_marker": str(actdisk_outlet_marker),
+                "actdisk_rim_marker": str(actdisk_rim_marker),
             }
         )
         return out_path
 
     with _gmsh_session("droneopt_cfd_volume") as gmsh:
+        disk_surfs: list[int] = []
+        inlet_tag = -1
+        outlet_tag = -1
+        rim_tags: list[int] = []
+        if prop_active and prop_cfg is not None:
+            disk_vol, inlet_tag, outlet_tag, rim_tags = _create_actuator_disk_occ_entities(
+                gmsh,
+                prop_cfg,
+                x_te_val,
+                thickness=0.005,
+            )
+            gmsh.model.occ.remove([(3, disk_vol)], recursive=False)
+            gmsh.model.occ.synchronize()
+            disk_surfs = [inlet_tag, outlet_tag, *rim_tags]
+
         gmsh.merge(str(stl))
         gmsh.model.mesh.removeDuplicateNodes()
 
-        wing_surfs = [int(tag) for _dim, tag in gmsh.model.getEntities(2)]
+        disk_surf_set = set(disk_surfs)
+        wing_surfs = [int(tag) for _dim, tag in gmsh.model.getEntities(2) if int(tag) not in disk_surf_set]
         if not wing_surfs:
             raise ValueError(f"Aucune surface 2D importée depuis {stl}")
 
         far_surfs = _add_farfield_box_geo(gmsh, center, domain_radius, far_size)
         sl_far = gmsh.model.geo.addSurfaceLoop(far_surfs)
         sl_wing = gmsh.model.geo.addSurfaceLoop(wing_surfs)
-        fluid_vol = gmsh.model.geo.addVolume([sl_far, sl_wing])
+        loops = [sl_far, sl_wing]
+        if prop_active and disk_surfs:
+            loops.append(gmsh.model.geo.addSurfaceLoop(disk_surfs))
+        fluid_vol = gmsh.model.geo.addVolume(loops)
         gmsh.model.geo.synchronize()
 
         # Box size field centered tightly on the wing and near wake; expands smoothly to farfield
@@ -2992,7 +3457,27 @@ def generate_volume_mesh(
         gmsh.model.mesh.field.setNumber(box_field, "ZMin", zmin - 0.05 * ref_span)
         gmsh.model.mesh.field.setNumber(box_field, "ZMax", zmax + 0.05 * ref_span)
         gmsh.model.mesh.field.setNumber(box_field, "Thickness", 0.45 * domain_radius)
-        gmsh.model.mesh.field.setAsBackgroundMesh(box_field)
+
+        if prop_active and prop_cfg is not None:
+            r_disk = 0.5 * float(prop_cfg.diameter_m)
+            x_disk = x_te_val + float(prop_cfg.x_clearance_m)
+            z_disk = float(prop_cfg.z_offset_m)
+            disk_size = min(wall_size, max(0.004, 0.12 * r_disk))
+            disk_field = gmsh.model.mesh.field.add("Box")
+            gmsh.model.mesh.field.setNumber(disk_field, "VIn", disk_size)
+            gmsh.model.mesh.field.setNumber(disk_field, "VOut", far_size)
+            gmsh.model.mesh.field.setNumber(disk_field, "XMin", x_disk - 0.04)
+            gmsh.model.mesh.field.setNumber(disk_field, "XMax", x_disk + 0.06)
+            gmsh.model.mesh.field.setNumber(disk_field, "YMin", -r_disk - 0.04)
+            gmsh.model.mesh.field.setNumber(disk_field, "YMax", r_disk + 0.04)
+            gmsh.model.mesh.field.setNumber(disk_field, "ZMin", z_disk - r_disk - 0.04)
+            gmsh.model.mesh.field.setNumber(disk_field, "ZMax", z_disk + r_disk + 0.04)
+            gmsh.model.mesh.field.setNumber(disk_field, "Thickness", 0.35 * domain_radius)
+            min_field = gmsh.model.mesh.field.add("Min")
+            gmsh.model.mesh.field.setNumbers(min_field, "FieldsList", [box_field, disk_field])
+            gmsh.model.mesh.field.setAsBackgroundMesh(min_field)
+        else:
+            gmsh.model.mesh.field.setAsBackgroundMesh(box_field)
 
         # Force linear 4-node tetrahedra (SU2 type 10) and quality optimization; Gmsh 4.x has no
         # Mesh.ReorientVolumeElements option, so orientation of tets & markers is enforced below.
@@ -3009,6 +3494,14 @@ def generate_volume_mesh(
         gmsh.model.setPhysicalName(2, pg_wall, wall_marker)
         pg_far = gmsh.model.addPhysicalGroup(2, far_surfs)
         gmsh.model.setPhysicalName(2, pg_far, farfield_marker)
+        if prop_active and disk_surfs:
+            pg_in = gmsh.model.addPhysicalGroup(2, [inlet_tag])
+            gmsh.model.setPhysicalName(2, pg_in, actdisk_inlet_marker)
+            pg_out = gmsh.model.addPhysicalGroup(2, [outlet_tag])
+            gmsh.model.setPhysicalName(2, pg_out, actdisk_outlet_marker)
+            if rim_tags:
+                pg_rim = gmsh.model.addPhysicalGroup(2, rim_tags)
+                gmsh.model.setPhysicalName(2, pg_rim, actdisk_rim_marker)
         pg_fluid = gmsh.model.addPhysicalGroup(3, [fluid_vol])
         gmsh.model.setPhysicalName(3, pg_fluid, fluid_marker)
 
@@ -3032,6 +3525,12 @@ def generate_volume_mesh(
         raise RuntimeError(
             f"Marqueurs attendus ({wall_marker}, {farfield_marker}) absents dans {out_path} : {su2_info['markers']}"
         )
+    if prop_active:
+        for req_mark in (actdisk_inlet_marker, actdisk_outlet_marker):
+            if int(su2_info["markers"].get(req_mark, 0)) <= 0:
+                raise RuntimeError(
+                    f"Marqueur disque actuateur manquant ou vide ({req_mark}) dans {out_path} : {su2_info['markers']}"
+                )
     return out_path
 
 
@@ -3043,6 +3542,7 @@ def generate_su2_mesh_with_fins(
     *,
     wing_geom: Any = None,
     fin_config: FinConfig | Mapping[str, Any] | None = None,
+    propeller: PropellerConfig | Mapping[str, Any] | None = None,
     mission: Mission | None = None,
     param_mode: str = "smooth",
     winglets: WingletConfig | Mapping[str, Any] | None = None,
@@ -3055,6 +3555,9 @@ def generate_su2_mesh_with_fins(
     farfield_marker: str = "FARFIELD",
     fluid_marker: str = "FLUID",
     algorithm_3d: int = 1,
+    actdisk_inlet_marker: str = "actdisk_inlet",
+    actdisk_outlet_marker: str = "actdisk_outlet",
+    actdisk_rim_marker: str = "actdisk_rim",
 ) -> dict[str, Any]:
     """Generate and verify a 3D tetrahedral SU2 volume mesh for wing + fused vertical fins via Gmsh OCC."""
     out_path = Path(output_su2_path)
@@ -3062,6 +3565,8 @@ def generate_su2_mesh_with_fins(
     stl_p = Path(stl_path) if stl_path is not None else (out_path.parent / "geometry.stl")
 
     fin_cfg = _extract_fins_from_design(wing_geom, fin_config)
+    prop_cfg = _extract_propeller_from_design(wing_geom, propeller)
+    prop_active = prop_cfg is not None and prop_cfg.enabled
     use_occ_direct = wing_geom is not None and fin_cfg is not None and fin_cfg.enabled
 
     if use_occ_direct:
@@ -3091,6 +3596,7 @@ def generate_su2_mesh_with_fins(
                     "wing_design": _wing_design_to_dict(wing_design),
                     "thickness_ratio": float(thickness_ratio),
                     "fin_cfg": asdict(fin_cfg),
+                    "prop_cfg": asdict(prop_cfg) if prop_active and prop_cfg is not None else None,
                     "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
                     "dihedral_deg": float(resolved_dihedral),
                     "farfield_radius": float(far_factor),
@@ -3101,6 +3607,9 @@ def generate_su2_mesh_with_fins(
                     "farfield_marker": str(farfield_marker),
                     "fluid_marker": str(fluid_marker),
                     "algorithm_3d": int(algorithm_3d),
+                    "actdisk_inlet_marker": str(actdisk_inlet_marker),
+                    "actdisk_outlet_marker": str(actdisk_outlet_marker),
+                    "actdisk_rim_marker": str(actdisk_rim_marker),
                 }
             )
             res["wall_bounds"] = tuple(res["wall_bounds"])
@@ -3121,7 +3630,7 @@ def generate_su2_mesh_with_fins(
             )
 
         with _gmsh_session("drone_with_fins") as gmsh:
-            fused_dimtags, _ = _populate_fused_occ_aircraft(
+            fused_dimtags, meta = _populate_fused_occ_aircraft(
                 gmsh,
                 wing_design,
                 thickness_ratio,
@@ -3156,6 +3665,24 @@ def generate_su2_mesh_with_fins(
                 else max(0.35 * domain_radius, 5.0 * wall_size)
             )
 
+            cut_tools = list(fused_dimtags)
+            inlet_com: np.ndarray | None = None
+            outlet_com: np.ndarray | None = None
+            rim_coms: list[np.ndarray] = []
+            pf_meta = meta["planform"]
+            x_te_val = float(pf_meta.x_le[0]) + float(pf_meta.c[0])
+            if prop_active and prop_cfg is not None:
+                disk_vol, in_pre, out_pre, rim_pre = _create_actuator_disk_occ_entities(
+                    gmsh,
+                    prop_cfg,
+                    x_te_val,
+                    thickness=0.005,
+                )
+                inlet_com = np.asarray(gmsh.model.occ.getCenterOfMass(2, in_pre), dtype=float)
+                outlet_com = np.asarray(gmsh.model.occ.getCenterOfMass(2, out_pre), dtype=float)
+                rim_coms = [np.asarray(gmsh.model.occ.getCenterOfMass(2, t), dtype=float) for t in rim_pre]
+                cut_tools.append((3, disk_vol))
+
             far_box = gmsh.model.occ.addBox(
                 cx - domain_radius,
                 cy - domain_radius,
@@ -3164,12 +3691,15 @@ def generate_su2_mesh_with_fins(
                 2.0 * domain_radius,
                 2.0 * domain_radius,
             )
-            fluid_dimtags, _ = gmsh.model.occ.cut([(3, far_box)], fused_dimtags)
+            fluid_dimtags, _ = gmsh.model.occ.cut([(3, far_box)], cut_tools)
             gmsh.model.occ.synchronize()
 
             boundary_surfs = gmsh.model.getBoundary(fluid_dimtags, oriented=False, recursive=False)
             far_surfs: list[int] = []
             wall_surfs: list[int] = []
+            actdisk_inlet_surfs: list[int] = []
+            actdisk_outlet_surfs: list[int] = []
+            actdisk_rim_surfs: list[int] = []
             for dim, tag in boundary_surfs:
                 if dim != 2:
                     continue
@@ -3177,16 +3707,39 @@ def generate_su2_mesh_with_fins(
                 max_dist = max(abs(bx0 - cx), abs(bx1 - cx), abs(by0 - cy), abs(by1 - cy), abs(bz0 - cz), abs(bz1 - cz))
                 if max_dist > 0.75 * domain_radius:
                     far_surfs.append(int(tag))
-                else:
-                    wall_surfs.append(int(tag))
+                    continue
+                if prop_active and inlet_com is not None and outlet_com is not None:
+                    com = np.asarray(gmsh.model.occ.getCenterOfMass(2, int(tag)), dtype=float)
+                    if float(np.linalg.norm(com - inlet_com)) <= 1e-4:
+                        actdisk_inlet_surfs.append(int(tag))
+                        continue
+                    if float(np.linalg.norm(com - outlet_com)) <= 1e-4:
+                        actdisk_outlet_surfs.append(int(tag))
+                        continue
+                    if any(float(np.linalg.norm(com - rc)) <= 1e-4 for rc in rim_coms):
+                        actdisk_rim_surfs.append(int(tag))
+                        continue
+                wall_surfs.append(int(tag))
 
             if not wall_surfs or not far_surfs:
                 raise RuntimeError("Impossible d'identifier les frontières WALL et FARFIELD après fusion CSG OCC.")
+            if prop_active and (not actdisk_inlet_surfs or not actdisk_outlet_surfs):
+                raise RuntimeError(
+                    "Impossible d'identifier actdisk_inlet / actdisk_outlet après découpe CSG OCC."
+                )
 
             pg_wall = gmsh.model.addPhysicalGroup(2, wall_surfs)
             gmsh.model.setPhysicalName(2, pg_wall, wall_marker)
             pg_far = gmsh.model.addPhysicalGroup(2, far_surfs)
             gmsh.model.setPhysicalName(2, pg_far, farfield_marker)
+            if prop_active:
+                pg_in = gmsh.model.addPhysicalGroup(2, actdisk_inlet_surfs)
+                gmsh.model.setPhysicalName(2, pg_in, actdisk_inlet_marker)
+                pg_out = gmsh.model.addPhysicalGroup(2, actdisk_outlet_surfs)
+                gmsh.model.setPhysicalName(2, pg_out, actdisk_outlet_marker)
+                if actdisk_rim_surfs:
+                    pg_rim = gmsh.model.addPhysicalGroup(2, actdisk_rim_surfs)
+                    gmsh.model.setPhysicalName(2, pg_rim, actdisk_rim_marker)
             pg_fluid = gmsh.model.addPhysicalGroup(3, [int(tag) for _d, tag in fluid_dimtags])
             gmsh.model.setPhysicalName(3, pg_fluid, fluid_marker)
 
@@ -3200,7 +3753,27 @@ def generate_su2_mesh_with_fins(
             gmsh.model.mesh.field.setNumber(box_field, "ZMin", zmin - 0.05 * ref_span)
             gmsh.model.mesh.field.setNumber(box_field, "ZMax", zmax + 0.05 * ref_span)
             gmsh.model.mesh.field.setNumber(box_field, "Thickness", 0.45 * domain_radius)
-            gmsh.model.mesh.field.setAsBackgroundMesh(box_field)
+
+            if prop_active and prop_cfg is not None:
+                r_disk = 0.5 * float(prop_cfg.diameter_m)
+                x_disk = x_te_val + float(prop_cfg.x_clearance_m)
+                z_disk = float(prop_cfg.z_offset_m)
+                disk_size = min(wall_size, max(0.004, 0.12 * r_disk))
+                disk_field = gmsh.model.mesh.field.add("Box")
+                gmsh.model.mesh.field.setNumber(disk_field, "VIn", disk_size)
+                gmsh.model.mesh.field.setNumber(disk_field, "VOut", far_size)
+                gmsh.model.mesh.field.setNumber(disk_field, "XMin", x_disk - 0.04)
+                gmsh.model.mesh.field.setNumber(disk_field, "XMax", x_disk + 0.06)
+                gmsh.model.mesh.field.setNumber(disk_field, "YMin", -r_disk - 0.04)
+                gmsh.model.mesh.field.setNumber(disk_field, "YMax", r_disk + 0.04)
+                gmsh.model.mesh.field.setNumber(disk_field, "ZMin", z_disk - r_disk - 0.04)
+                gmsh.model.mesh.field.setNumber(disk_field, "ZMax", z_disk + r_disk + 0.04)
+                gmsh.model.mesh.field.setNumber(disk_field, "Thickness", 0.35 * domain_radius)
+                min_field = gmsh.model.mesh.field.add("Min")
+                gmsh.model.mesh.field.setNumbers(min_field, "FieldsList", [box_field, disk_field])
+                gmsh.model.mesh.field.setAsBackgroundMesh(min_field)
+            else:
+                gmsh.model.mesh.field.setAsBackgroundMesh(box_field)
 
             gmsh.option.setNumber("Mesh.ElementOrder", 1)
             gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
@@ -3235,6 +3808,17 @@ def generate_su2_mesh_with_fins(
                 n_airfoil_points=n_airfoil_points,
                 anchor_depth_m=anchor_depth_m,
             )
+        x_te_val_opt: float | None = None
+        if prop_active and wing_geom is not None:
+            wd_tmp, _, _, _ = _normalize_design_inputs(
+                wing_geom,
+                mission=mission,
+                param_mode=param_mode,
+                winglets=winglets,
+                dihedral_deg=dihedral_deg,
+            )
+            pf_tmp = planform(wd_tmp)
+            x_te_val_opt = float(pf_tmp.x_le[0]) + float(pf_tmp.c[0])
         generate_volume_mesh(
             stl_p,
             out_path,
@@ -3245,6 +3829,11 @@ def generate_su2_mesh_with_fins(
             farfield_marker=farfield_marker,
             fluid_marker=fluid_marker,
             algorithm_3d=algorithm_3d,
+            propeller=prop_cfg,
+            x_te_root=x_te_val_opt,
+            actdisk_inlet_marker=actdisk_inlet_marker,
+            actdisk_outlet_marker=actdisk_outlet_marker,
+            actdisk_rim_marker=actdisk_rim_marker,
         )
 
     info = inspect_su2_mesh(out_path, check_orientation=True)

@@ -1086,6 +1086,8 @@ def launch_cfd_simulation(
         mission=rjob.mission,
         param_mode=rjob.param_mode,
         winglets=rjob.winglets,
+        fins=rjob.fins,
+        propeller=rjob.propeller,
         x_cg_m=float(x_cg) if x_cg is not None and np.isfinite(x_cg) else None,
         fallback_step_delay_s=fallback_step_delay_s,
     )
@@ -1167,6 +1169,7 @@ def build_cfd_batch_candidates(
                     param_mode=str(item.get("param_mode", job.param_mode)),
                     winglets=item.get("winglets", job.winglets),
                     fins=item.get("fins", job.fins),
+                    propeller=item.get("propeller", job.propeller),
                     metrics=dict(item),
                 )
             )
