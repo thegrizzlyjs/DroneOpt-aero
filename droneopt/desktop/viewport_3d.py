@@ -810,19 +810,36 @@ class AerodynamicViewport3D(QWidget):
         """Render or refresh the main surface actor with current scalar, cmap, clim, and opacity."""
         if self.mesh_surface is None or self.plotter is None:
             return
-        text_color = "#F8FAFC" if self._dark_mode else "#0F172A"
-        title = _SCALAR_DISPLAY_LABELS.get(self.active_scalar, self.active_scalar)
-        self.current_surface_actor = self.plotter.add_mesh(
-            self.mesh_surface,
-            scalars=self.active_scalar,
-            cmap=self.active_cmap,
-            clim=self.active_clim,
-            opacity=self.surface_opacity,
-            smooth_shading=True,
-            show_scalar_bar=True,
-            scalar_bar_args={"title": title, "color": text_color},
-            name="flow_surface",
+        has_active_scalar = (
+            bool(self.active_scalar)
+            and (
+                self.active_scalar in self.mesh_surface.point_data
+                or self.active_scalar in self.mesh_surface.cell_data
+            )
         )
+        if has_active_scalar:
+            text_color = "#F8FAFC" if self._dark_mode else "#0F172A"
+            title = _SCALAR_DISPLAY_LABELS.get(self.active_scalar, self.active_scalar)
+            self.current_surface_actor = self.plotter.add_mesh(
+                self.mesh_surface,
+                scalars=self.active_scalar,
+                cmap=self.active_cmap,
+                clim=self.active_clim,
+                opacity=self.surface_opacity,
+                smooth_shading=True,
+                show_scalar_bar=True,
+                scalar_bar_args={"title": title, "color": text_color},
+                name="flow_surface",
+            )
+        else:
+            self.current_surface_actor = self.plotter.add_mesh(
+                self.mesh_surface,
+                color="#38BDF8",
+                opacity=self.surface_opacity,
+                smooth_shading=True,
+                show_scalar_bar=False,
+                name="flow_surface",
+            )
         if reset_camera:
             self.plotter.reset_camera()
         self.plotter.render()

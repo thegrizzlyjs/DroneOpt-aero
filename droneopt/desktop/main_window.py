@@ -294,7 +294,7 @@ class DroneOptMainWindow(QMainWindow):
         self.project_tab = ProjectTab(self.tab_widget)
         self.optimizer_tab = OptimizerTab(self.tab_widget)
         self.pareto_cfd_tab = ParetoCfdTab(self.tab_widget)
-        self.postproc_3d_tab = PostProc3DTab(self.tab_widget)
+        self.postproc_3d_tab = PostProc3DTab(self.tab_widget, create_embedded_viewport=False)
         self.export_tab = ExportTab(self.tab_widget)
 
         self.tab_widget.addTab(self.project_tab, "1. Projet & Centrage")
@@ -303,6 +303,9 @@ class DroneOptMainWindow(QMainWindow):
         self.tab_widget.addTab(self.postproc_3d_tab, "4. Soufflerie 3D")
         self.tab_widget.addTab(self.export_tab, "5. Export CAO")
 
+        self.project_tab.sig_geometry_changed.connect(self._on_project_geometry_changed)
+        self.optimizer_tab.bind_thread_pool(self.thread_pool, auto_launch=True)
+        self.pareto_cfd_tab.bind_thread_pool(self.thread_pool)
         self.postproc_3d_tab.detach_requested.connect(self.toggle_wind_tunnel_floating)
 
         tab_layout.addWidget(self.tab_widget)
@@ -327,6 +330,7 @@ class DroneOptMainWindow(QMainWindow):
         self.wind_tunnel_dock.setWidget(self.viewport_3d)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.wind_tunnel_dock)
         self.postproc_3d_tab.bind_viewport(self.viewport_3d)
+        self.export_tab.bind_viewport(self.viewport_3d)
 
         self.log_dock = QDockWidget("Moniteur de Logs Temps Réel", self)
         self.log_dock.setObjectName("LogMonitorDock")
@@ -353,6 +357,8 @@ class DroneOptMainWindow(QMainWindow):
         for badge in self.kpi_badges:
             badge.set_dark_mode(self._dark_mode)
         self.optimizer_tab.set_dark_mode(self._dark_mode)
+        self.pareto_cfd_tab.set_dark_mode(self._dark_mode)
+        self.project_tab.preview_viewport.set_dark_mode(self._dark_mode)
         self.viewport_3d.set_dark_mode(self._dark_mode)
         return self._dark_mode
 
@@ -378,6 +384,27 @@ class DroneOptMainWindow(QMainWindow):
             self.export_tab,
         ):
             tab.set_job_config(self.job, self.current_metrics)
+        self.export_tab.set_context_data(mass_summary=self.project_tab.mass_summary)
+
+    def _on_project_geometry_changed(self, updated_job: JobConfig) -> None:
+        """Propagate live ProjectTab edits across header KPI badges and auxiliary tabs."""
+        self.job = updated_job
+        summary = self.project_tab.mass_summary
+        live_metrics = {
+            "valid": True,
+            "mass_kg": summary.get("total_mass_kg", self.job.mission.fixed_mass_kg),
+            "static_margin_pct": summary.get("static_margin_pct", 0.0),
+        }
+        self.update_kpi_badges(metrics=live_metrics, solver_status=self._solver_state)
+        self._sync_propeller_camera_focus()
+        for tab in (
+            self.optimizer_tab,
+            self.pareto_cfd_tab,
+            self.postproc_3d_tab,
+            self.export_tab,
+        ):
+            tab.set_job_config(self.job, live_metrics)
+        self.export_tab.set_context_data(mass_summary=summary)
 
     def _sync_propeller_camera_focus(self) -> None:
         """Align the rear-propeller camera target with the active airframe trailing edge and prop plane."""
@@ -470,7 +497,9 @@ class DroneOptMainWindow(QMainWindow):
             self.append_log(stacktrace.rstrip())
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Cleanly close the 3D viewport and await short worker teardown before exit."""
+        """Cleanly close the 3D viewports and await short worker teardown before exit."""
+        self.project_tab.close_resources()
+        self.postproc_3d_tab.close_resources()
         self.viewport_3d.close_plotter()
         self.thread_pool.waitForDone(500)
         super().closeEvent(event)

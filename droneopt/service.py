@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ from .cfd_runner import (
     launch_cfd_case,
     list_cfd_cases,
     load_cfd_results,
+    prepare_cfd_case,
     read_cfd_status,
     read_solver_log_tail,
     run_cfd_batch,
@@ -56,7 +58,11 @@ from .geometry_3d import (
     Viewer3DOptions,
     build_3d_plotter,
     build_airplane_3d,
+    build_fast_aircraft_preview_mesh,
+    build_fast_propeller_preview_mesh,
+    build_propeller_3d_assembly,
     build_wing_mesh,
+    export_cad_step_assembly,
     export_stl,
     export_stl_bytes,
     ingest_cfd_vtk,
@@ -77,6 +83,7 @@ from .selection import (
     rank_pareto_with_cfd,
     recalibrate_pareto_dataframe,
 )
+from .structure import compute_mass_and_cg
 
 DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
 DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
@@ -1418,3 +1425,228 @@ def load_cfd_batch_summary(output_dir: Path | str) -> list[BatchCfdCandidateResu
     if not isinstance(raw_list, list):
         raise ValueError(f"cfd_batch_summary.json doit contenir une liste JSON : {summary_path}")
     return [BatchCfdCandidateResult(**entry) for entry in raw_list]
+
+
+# --------------------------------------------------------------------------- #
+# Exports CAO STL/STEP, Archive CFD autonome et Rapports d'homologation
+# --------------------------------------------------------------------------- #
+def export_assembly_stl(
+    job: JobConfig,
+    output_path: Path | str,
+    *,
+    x: Sequence[float] | None = None,
+    include_propeller: bool = True,
+    n_airfoil_points: int = 60,
+    scale: float = 1000.0,
+) -> Path:
+    """Export a high-resolution watertight binary STL of wing, fins, winglets, and optional propeller."""
+    import pyvista as pv
+
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    airframe = build_wing_mesh(
+        vec,
+        mission=job.mission,
+        param_mode=job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+        minimum_airfoil_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+        n_airfoil_points=int(n_airfoil_points),
+    )
+
+    prop = getattr(job, "propeller", None)
+    if include_propeller and prop is not None and prop.enabled:
+        pf = planform(decode(vec, job.param_mode))
+        x_te_root = float(pf.x_le[0]) + float(pf.c[0])
+        prop_mesh = build_propeller_3d_assembly(prop, x_te_root=x_te_root)
+        combined = pv.merge([airframe, prop_mesh], merge_points=False).extract_surface(
+            algorithm="dataset_surface"
+        )
+        if not combined.is_all_triangles:
+            combined = combined.triangulate()
+    else:
+        combined = airframe
+
+    scale_val = float(scale)
+    if scale_val != 1.0:
+        combined = combined.scale([scale_val, scale_val, scale_val], inplace=False)
+    combined.save(str(out_p), binary=True)
+    return out_p
+
+
+def export_assembly_step(
+    job: JobConfig,
+    output_path: Path | str,
+    *,
+    x: Sequence[float] | None = None,
+    include_propeller_blades: bool = True,
+) -> Path:
+    """Export an ISO-10303-21 STEP CAD B-Rep assembly of the configured drone."""
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    return export_cad_step_assembly(
+        vec,
+        Path(output_path),
+        mission=job.mission,
+        param_mode=job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+        propeller=getattr(job, "propeller", None),
+        include_propeller_blades=bool(include_propeller_blades),
+    )
+
+
+def export_standalone_cfd_package(
+    job: JobConfig,
+    output_zip_path: Path | str,
+    *,
+    x: Sequence[float] | None = None,
+    source_case_dir: Path | str | None = None,
+    include_volume_mesh: bool = True,
+    alpha_deg: float = 3.0,
+) -> Path:
+    """Bundle SU2 config.cfg, mesh.su2, convergence logs, and job.json into a portable zip."""
+    out_zip = Path(output_zip_path)
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+
+    if source_case_dir is not None and Path(source_case_dir).is_dir():
+        cdir = Path(source_case_dir)
+        cfg_file = cdir / "0" / "su2_config.cfg"
+        mesh_file = cdir / "geometry" / "volume_mesh.su2"
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("job.json", json.dumps(job.to_dict(), indent=2, ensure_ascii=False))
+            if cfg_file.exists():
+                zf.write(cfg_file, arcname="config.cfg")
+            if mesh_file.exists():
+                zf.write(mesh_file, arcname="mesh.su2")
+            for extra_rel in (
+                Path("solver.log"),
+                Path("results") / "history.csv",
+                Path("results") / "summary.json",
+            ):
+                candidate = cdir / extra_rel
+                if candidate.exists():
+                    zf.write(candidate, arcname=extra_rel.name)
+        return out_zip
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        case_dir = prepare_cfd_case(
+            vec,
+            CFDConfig(
+                design_id=job.name or "drone_cfd",
+                v_inf_ms=float(job.mission.v_cruise),
+                alpha_deg=float(alpha_deg),
+                altitude_m=float(job.mission.altitude_m),
+            ),
+            cases_root=tmp_root,
+            mission=job.mission,
+            param_mode=job.param_mode,
+            winglets=job.winglets,
+            fins=job.fins,
+            propeller=getattr(job, "propeller", None),
+            generate_su2_mesh=bool(include_volume_mesh),
+        )
+        cfg_file = case_dir / "0" / "su2_config.cfg"
+        mesh_file = case_dir / "geometry" / "volume_mesh.su2"
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("job.json", json.dumps(job.to_dict(), indent=2, ensure_ascii=False))
+            if cfg_file.exists():
+                zf.write(cfg_file, arcname="config.cfg")
+            if mesh_file.exists():
+                zf.write(mesh_file, arcname="mesh.su2")
+    return out_zip
+
+
+def build_certification_report_markdown(
+    job: JobConfig,
+    *,
+    x: Sequence[float] | None = None,
+    metrics: Mapping[str, Any] | None = None,
+    mass_summary: Mapping[str, Any] | None = None,
+    cfd_rows: Sequence[Mapping[str, Any]] | None = None,
+    screenshot_filename: str | None = None,
+) -> str:
+    """Render a technical certification dossier summary in Markdown."""
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    design = decode(vec, job.param_mode)
+    pf = planform(design)
+    mb = compute_mass_and_cg(
+        pf,
+        job.fins,
+        job.mission,
+        propeller=getattr(job, "propeller", None),
+    )
+    prop = getattr(job, "propeller", None)
+    ev = dict(metrics) if metrics is not None else evaluate_design(vec, job)
+
+    lines = [
+        f"# Dossier Technique d'Homologation — {job.name}",
+        "",
+        "## 1. Caractéristiques Géométriques",
+        f"- **Envergure ($b$)** : {pf.span:.3f} m",
+        f"- **Surface alaire ($S$)** : {pf.S:.4f} m²",
+        f"- **Corde moyenne aérodynamique (MAC)** : {pf.mac:.4f} m",
+        f"- **Allongement ($AR$)** : {pf.AR:.2f}",
+        f"- **Effilement ($\\lambda$)** : {pf.taper:.3f}",
+        f"- **Winglets** : {'Activés' if job.winglets.enabled else 'Désactivés'}",
+        f"- **Dérives verticales** : {job.fins.layout if job.fins.enabled else 'Aucune'}",
+        f"- **Hélice propulsive arrière** : "
+        + (
+            f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
+            if (prop is not None and prop.enabled)
+            else "Désactivée"
+        ),
+        "",
+        "## 2. Bilan de Masse, Centrage & Inerties",
+        f"- **Masse structurelle aile** : {mb.wing_mass:.3f} kg",
+        f"- **Masse hélice** : {mb.propeller_mass:.3f} kg",
+        f"- **Masse moteur** : {mb.motor_mass:.3f} kg",
+        f"- **Masse ESC** : {mb.esc_mass:.3f} kg",
+        f"- **Masse totale estimée** : {mb.total_mass:.3f} kg",
+        f"- **Position $X_{{CG}}$** : {mb.x_cg * 1e3:.1f} mm",
+        f"- **Inerties $(I_{{xx}}, I_{{yy}}, I_{{zz}})$** : ({mb.i_xx:.4f}, {mb.i_yy:.4f}, {mb.i_zz:.4f}) kg·m²",
+        "",
+        "## 3. Polaires & Performances Aérodynamiques",
+        f"- **Vitesse de croisière ($V_\\infty$)** : {job.mission.v_cruise:.1f} m/s",
+        f"- **Portance de croisière ($C_L$)** : {float(ev.get('CL_cruise', float('nan'))):.4f}",
+        f"- **Traînée globale ($C_D$)** : {float(ev.get('CD', float('nan'))):.5f}",
+        f"- **Finesse ($L/D$)** : {float(ev.get('finesse', float('nan'))):.2f}",
+        f"- **Marge statique ($SM$)** : {float(ev.get('static_margin_pct', float('nan'))):.2f} %",
+        f"- **Autonomie estimée** : {float(ev.get('endurance_min', float('nan'))):.1f} min",
+    ]
+    if mass_summary and "static_margin_pct" in mass_summary:
+        lines.append(f"- **Marge statique live panneau** : {float(mass_summary['static_margin_pct']):.2f} %")
+
+    if cfd_rows:
+        lines.extend(
+            [
+                "",
+                "## 4. Audit CFD Multi-Candidats (SU2)",
+                "| Candidat | CL (VLM) | CD (VLM) | CL (CFD) | CD (CFD) | Δ(L/D) % | Statut |",
+                "|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for row in cfd_rows:
+            lines.append(
+                f"| {row.get('candidate_id', '—')} "
+                f"| {float(row.get('cl_vlm', 0.0)):.3f} "
+                f"| {float(row.get('cd_vlm', 0.0)):.4f} "
+                f"| {float(row.get('cl_cfd', 0.0) or 0.0):.3f} "
+                f"| {float(row.get('cd_cfd', 0.0) or 0.0):.4f} "
+                f"| {float(row.get('delta_ld_pct', 0.0) or 0.0):.1f} % "
+                f"| {row.get('status', '—')} |"
+            )
+
+    if screenshot_filename:
+        lines.extend(
+            [
+                "",
+                "## 5. Capture Post-Traitement 3D",
+                f"![Post-traitement CFD 3D]({screenshot_filename})",
+            ]
+        )
+    lines.append("")
+    return "\n".join(lines)

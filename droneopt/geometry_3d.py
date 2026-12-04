@@ -253,6 +253,22 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
             actdisk_rim_marker=str(payload.get("actdisk_rim_marker", "actdisk_rim")),
         )
         result = {"output_su2_path": str(su2_out)}
+    elif task == "cad_step_assembly":
+        step_out = Path(payload["step_out"])
+        export_cad_step_assembly(
+            wing_design,
+            step_out,
+            mission=mission,
+            winglets=resolved_winglets,
+            fins=fin_cfg,
+            propeller=prop_cfg,
+            dihedral_deg=payload.get("dihedral_deg"),
+            minimum_te_thickness=float(payload["minimum_te_thickness"]),
+            n_airfoil_points=int(payload["n_airfoil_points"]),
+            anchor_depth_m=float(payload["anchor_depth_m"]),
+            include_propeller_blades=bool(payload.get("include_propeller_blades", True)),
+        )
+        result = {"step_out": str(step_out)}
     elif task == "su2_with_fins":
         result = generate_su2_mesh_with_fins(
             payload["stl_path"],
@@ -1117,7 +1133,7 @@ def _populate_fused_occ_aircraft(
     thickness_ratio: float,
     *,
     winglets: WingletConfig | None,
-    fins: FinConfig,
+    fins: FinConfig | None,
     dihedral_deg: float = 0.0,
     minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS,
     n_airfoil_points: int = 50,
@@ -1176,69 +1192,73 @@ def _populate_fused_occ_aircraft(
             w_t = _add_airfoil_wire_occ(gmsh_mod, pts_t, le_idx_wl)
             tool_dimtags.extend(gmsh_mod.model.occ.addThruSections([w_r, w_t], makeSolid=True, makeRuled=True))
 
-    fin_af = enforce_minimum_te_thickness(
-        asb.Airfoil(name=fins.airfoil_name.lower()),
-        minimum_te_thickness,
-    )
-    fin_xy = np.asarray(fin_af.coordinates, dtype=float)
-    le_idx_f = int(np.argmin(fin_xy[:, 0]))
-    fin_half_thick_m = float(np.max(np.abs(fin_xy[:, 1]))) * float(fins.root_chord_m)
     z_extrados_max = float("-inf")
-
-    for side, eta_abs in _fin_side_entries(fins, half_span):
-        y_abs = eta_abs * half_span
-        y_pos = side * y_abs
-        x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
-        c_w = float(np.interp(y_abs, pf.y, pf.c))
-        tw_w = float(np.interp(y_abs, pf.y, wing_design.twists))
-        z_w_le = y_abs * tan_dih
-        sec_w = _wing_section_points_3d(af_xy, x_w_le, y_pos, z_w_le, c_w, tw_w)
-        z_extrados = float(np.max(sec_w[:, 2]))
-        z_extrados_max = max(z_extrados_max, z_extrados)
-
-        x_fin_le = x_w_le + float(fins.x_offset_fraction) * c_w
-        c_fin_root = float(fins.root_chord_m)
-        c_fin_tip = c_fin_root * float(fins.taper_ratio)
-        cant_deg_eff = 0.0 if side == 0.0 else float(fins.cant_deg)
-        toe_deg_eff = 0.0 if side == 0.0 else float(fins.toe_in_deg)
-        cant_rad = float(np.radians(cant_deg_eff))
-
-        normal_z_pad = fin_half_thick_m * abs(float(np.sin(cant_rad)))
-        z_anchor = _compute_fin_anchor_z_profile(
-            sec_w,
-            le_idx_w,
-            x_fin_le,
-            c_fin_root,
-            fin_xy[:, 0],
-            anchor_depth_m=anchor_depth_m,
-            normal_z_pad=normal_z_pad,
+    if fins is not None and fins.enabled:
+        fin_af = enforce_minimum_te_thickness(
+            asb.Airfoil(name=fins.airfoil_name.lower()),
+            minimum_te_thickness,
         )
-        pts_fin_root = _fin_section_points_3d(
-            fin_xy,
-            (x_fin_le, y_pos, 0.0),
-            c_fin_root,
-            side=side,
-            cant_deg=cant_deg_eff,
-            toe_in_deg=toe_deg_eff,
-            z_chord_offset=z_anchor,
-        )
+        fin_xy = np.asarray(fin_af.coordinates, dtype=float)
+        le_idx_f = int(np.argmin(fin_xy[:, 0]))
+        fin_half_thick_m = float(np.max(np.abs(fin_xy[:, 1]))) * float(fins.root_chord_m)
 
-        dx_sw = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
-        dy_tip = 0.0 if side == 0.0 else side * float(fins.height_m) * float(np.sin(cant_rad))
-        dz_tip = float(fins.height_m) * float(np.cos(cant_rad))
-        pts_fin_tip = _fin_section_points_3d(
-            fin_xy,
-            (x_fin_le + dx_sw, y_pos + dy_tip, z_extrados + dz_tip),
-            c_fin_tip,
-            side=side,
-            cant_deg=cant_deg_eff,
-            toe_in_deg=toe_deg_eff,
-        )
-        w_fr = _add_airfoil_wire_occ(gmsh_mod, pts_fin_root, le_idx_f)
-        w_ft = _add_airfoil_wire_occ(gmsh_mod, pts_fin_tip, le_idx_f)
-        tool_dimtags.extend(gmsh_mod.model.occ.addThruSections([w_fr, w_ft], makeSolid=True, makeRuled=True))
+        for side, eta_abs in _fin_side_entries(fins, half_span):
+            y_abs = eta_abs * half_span
+            y_pos = side * y_abs
+            x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
+            c_w = float(np.interp(y_abs, pf.y, pf.c))
+            tw_w = float(np.interp(y_abs, pf.y, wing_design.twists))
+            z_w_le = y_abs * tan_dih
+            sec_w = _wing_section_points_3d(af_xy, x_w_le, y_pos, z_w_le, c_w, tw_w)
+            z_extrados = float(np.max(sec_w[:, 2]))
+            z_extrados_max = max(z_extrados_max, z_extrados)
 
-    fused_dimtags, _ = gmsh_mod.model.occ.fuse(wing_vols, tool_dimtags)
+            x_fin_le = x_w_le + float(fins.x_offset_fraction) * c_w
+            c_fin_root = float(fins.root_chord_m)
+            c_fin_tip = c_fin_root * float(fins.taper_ratio)
+            cant_deg_eff = 0.0 if side == 0.0 else float(fins.cant_deg)
+            toe_deg_eff = 0.0 if side == 0.0 else float(fins.toe_in_deg)
+            cant_rad = float(np.radians(cant_deg_eff))
+
+            normal_z_pad = fin_half_thick_m * abs(float(np.sin(cant_rad)))
+            z_anchor = _compute_fin_anchor_z_profile(
+                sec_w,
+                le_idx_w,
+                x_fin_le,
+                c_fin_root,
+                fin_xy[:, 0],
+                anchor_depth_m=anchor_depth_m,
+                normal_z_pad=normal_z_pad,
+            )
+            pts_fin_root = _fin_section_points_3d(
+                fin_xy,
+                (x_fin_le, y_pos, 0.0),
+                c_fin_root,
+                side=side,
+                cant_deg=cant_deg_eff,
+                toe_in_deg=toe_deg_eff,
+                z_chord_offset=z_anchor,
+            )
+
+            dx_sw = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
+            dy_tip = 0.0 if side == 0.0 else side * float(fins.height_m) * float(np.sin(cant_rad))
+            dz_tip = float(fins.height_m) * float(np.cos(cant_rad))
+            pts_fin_tip = _fin_section_points_3d(
+                fin_xy,
+                (x_fin_le + dx_sw, y_pos + dy_tip, z_extrados + dz_tip),
+                c_fin_tip,
+                side=side,
+                cant_deg=cant_deg_eff,
+                toe_in_deg=toe_deg_eff,
+            )
+            w_fr = _add_airfoil_wire_occ(gmsh_mod, pts_fin_root, le_idx_f)
+            w_ft = _add_airfoil_wire_occ(gmsh_mod, pts_fin_tip, le_idx_f)
+            tool_dimtags.extend(gmsh_mod.model.occ.addThruSections([w_fr, w_ft], makeSolid=True, makeRuled=True))
+
+    if tool_dimtags:
+        fused_dimtags, _ = gmsh_mod.model.occ.fuse(wing_vols, tool_dimtags)
+    else:
+        fused_dimtags = wing_vols
     meta = {
         "planform": pf,
         "z_extrados_max": z_extrados_max,
@@ -1615,6 +1635,7 @@ def _populate_occ_propeller_assembly(
     *,
     n_radial_stations: int = 8,
     n_airfoil_points: int = 40,
+    include_blades: bool = True,
 ) -> list[tuple[int, int]]:
     """Construct solid OCC B-Rep volumes for hub, ellipsoidal spinner, and N twisted blades."""
     d_prop = float(prop_cfg.diameter_m)
@@ -1668,16 +1689,18 @@ def _populate_occ_propeller_assembly(
     r_tip_calibrated = max(r_root + 1e-3, r_tip - (rho_tip0 - r_tip))
 
     blade_dts: list[tuple[int, int]] = []
-    for k in range(n_blades):
-        theta_k = float(np.radians(k * (360.0 / n_blades)))
-        wires: list[int] = []
-        for idx_s, r_s in enumerate(r_stations):
-            r_eff = r_tip_calibrated if idx_s == len(r_stations) - 1 else float(r_s)
-            pts = _blade_section_points(r_eff, theta_k)
-            wires.append(_add_airfoil_wire_occ(gmsh_mod, pts, le_idx))
-        blade_dts.extend(gmsh_mod.model.occ.addThruSections(wires, makeSolid=True, makeRuled=False))
-
-    fused_dt, _ = gmsh_mod.model.occ.fuse(hub_dt, blade_dts)
+    if include_blades:
+        for k in range(n_blades):
+            theta_k = float(np.radians(k * (360.0 / n_blades)))
+            wires: list[int] = []
+            for idx_s, r_s in enumerate(r_stations):
+                r_eff = r_tip_calibrated if idx_s == len(r_stations) - 1 else float(r_s)
+                pts = _blade_section_points(r_eff, theta_k)
+                wires.append(_add_airfoil_wire_occ(gmsh_mod, pts, le_idx))
+            blade_dts.extend(gmsh_mod.model.occ.addThruSections(wires, makeSolid=True, makeRuled=False))
+        fused_dt, _ = gmsh_mod.model.occ.fuse(hub_dt, blade_dts)
+    else:
+        fused_dt = hub_dt
     if abs(float(prop_cfg.thrust_tilt_deg)) > 1e-9:
         gmsh_mod.model.occ.rotate(
             fused_dt,
@@ -1804,6 +1827,266 @@ def build_propeller_3d_assembly(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         mesh.save(str(out_p), binary=binary)
     return mesh
+
+
+def build_fast_propeller_preview_mesh(
+    prop_config: PropellerConfig | Mapping[str, Any],
+    x_te_root: float = 0.36,
+    *,
+    n_radial_stations: int = 5,
+    n_airfoil_points: int = 10,
+) -> pv.PolyData:
+    """Build a lightweight analytical 3D propeller mesh (< 5 ms) for real-time slider previews."""
+    prop_cfg = _resolve_propeller_config(prop_config)
+    if prop_cfg is None:
+        raise ValueError("prop_config ne peut pas être None.")
+
+    r_tip = 0.5 * float(prop_cfg.diameter_m)
+    r_hub = 0.5 * float(prop_cfg.hub_diameter_m)
+    l_spin = float(prop_cfg.spinner_length_m)
+    x_prop = float(x_te_root) + float(prop_cfg.x_clearance_m)
+    z_off = float(prop_cfg.z_offset_m)
+    n_blades = int(prop_cfg.num_blades)
+
+    l_hub = max(0.018, 0.65 * float(prop_cfg.hub_diameter_m))
+    x_hub0 = x_prop - 0.55 * l_hub
+    x_base = x_hub0 + l_hub
+
+    parts: list[pv.PolyData] = [
+        pv.Cylinder(
+            center=(x_hub0 + 0.5 * l_hub, 0.0, z_off),
+            direction=(1.0, 0.0, 0.0),
+            radius=r_hub,
+            height=l_hub,
+            resolution=16,
+        ).triangulate()
+    ]
+    if l_spin > 1e-6:
+        spinner = pv.ParametricEllipsoid(
+            xradius=l_spin,
+            yradius=r_hub,
+            zradius=r_hub,
+            max_u=0.5 * np.pi,
+            u_res=10,
+            v_res=16,
+        )
+        # Keep only downstream half (x >= 0) then translate to x_base
+        spinner = spinner.clip(normal="-x", origin=(0.0, 0.0, 0.0)).extract_surface(algorithm="dataset_surface")
+        if spinner.n_cells > 0:
+            spinner = spinner.translate([x_base, 0.0, z_off], inplace=False).triangulate()
+            parts.append(spinner)
+
+    af = naca4412_modified_coordinates(n_points=int(n_airfoil_points), te_thickness=0.018)
+    n_sec = len(af)
+    r_root = max(0.35 * r_hub, r_hub - 0.003)
+    r_stations = np.linspace(r_root, r_tip, max(4, int(n_radial_stations)))
+
+    for k in range(n_blades):
+        theta_k = float(np.radians(k * (360.0 / n_blades)))
+        er = np.array([0.0, float(np.cos(theta_k)), float(np.sin(theta_k))], dtype=float)
+        et = np.array([0.0, -float(np.sin(theta_k)), float(np.cos(theta_k))], dtype=float)
+        ex = np.array([1.0, 0.0, 0.0], dtype=float)
+
+        ring_pts: list[np.ndarray] = []
+        for r_val in r_stations:
+            chord = propeller_blade_chord(float(r_val), prop_cfg)
+            beta = propeller_blade_pitch_rad(float(r_val), prop_cfg)
+            ec = float(np.sin(beta)) * ex - float(np.cos(beta)) * et
+            en = -float(np.cos(beta)) * ex - float(np.sin(beta)) * et
+            p_qc = np.array([x_prop, 0.0, z_off], dtype=float) + float(r_val) * er
+            ring = p_qc[None, :] + np.outer((af[:, 0] - 0.25) * chord, ec) + np.outer(af[:, 1] * chord, en)
+            ring_pts.append(ring)
+
+        pts = np.vstack(ring_pts)
+        faces: list[int] = []
+        n_r = len(r_stations)
+        for i in range(n_r - 1):
+            off0 = i * n_sec
+            off1 = (i + 1) * n_sec
+            for j in range(n_sec):
+                jn = (j + 1) % n_sec
+                p00, p01 = off0 + j, off0 + jn
+                p10, p11 = off1 + j, off1 + jn
+                faces.extend([3, p00, p10, p11, 3, p00, p11, p01])
+        parts.append(pv.PolyData(pts, faces))
+
+    merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
+    if not merged.is_all_triangles:
+        merged = merged.triangulate()
+    if abs(float(prop_cfg.thrust_tilt_deg)) > 1e-9:
+        merged = merged.rotate_y(
+            -float(prop_cfg.thrust_tilt_deg),
+            point=(x_prop, 0.0, z_off),
+            inplace=False,
+        )
+    return merged
+
+
+def build_fast_aircraft_preview_mesh(
+    wing_geom: Any,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    fins: FinConfig | Mapping[str, Any] | None = None,
+    propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    n_airfoil_points: int = 24,
+) -> pv.PolyData:
+    """Build an ultra-fast (< 10 ms) 3D PolyData preview of wing, winglets, fins, and propeller."""
+    wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
+        wing_geom,
+        mission=mission,
+        param_mode=param_mode,
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+    )
+    resolved_fins = _extract_fins_from_design(wing_geom, fins)
+    resolved_prop = _extract_propeller_from_design(wing_geom, propeller)
+
+    airplane = build_airplane_3d(
+        wing_design,
+        mission=Mission(thickness_ratio=thickness_ratio),
+        param_mode=param_mode,
+        winglets=resolved_winglets,
+        fins=None,
+        propeller=None,
+        dihedral_deg=resolved_dihedral,
+        minimum_airfoil_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+        n_airfoil_points=int(n_airfoil_points),
+    )
+    parts: list[pv.PolyData] = [airplane_to_polydata(airplane, clean_tolerance=1e-7)]
+    pf = planform(wing_design)
+
+    if resolved_fins is not None and resolved_fins.enabled:
+        fin_xy = np.asarray(
+            enforce_minimum_te_thickness(asb.Airfoil(name=resolved_fins.airfoil_name.lower()), 0.001).coordinates,
+            dtype=float,
+        )
+        half_span = 0.5 * float(pf.span)
+        tan_dih = float(np.tan(np.radians(resolved_dihedral)))
+        n_sec = len(fin_xy)
+        for side, eta_abs in _fin_side_entries(resolved_fins, half_span):
+            y_abs = eta_abs * half_span
+            y_pos = side * y_abs
+            x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
+            c_w = float(np.interp(y_abs, pf.y, pf.c))
+            z_w = y_abs * tan_dih + 0.04 * c_w
+            x_fin_le = x_w_le + float(resolved_fins.x_offset_fraction) * c_w
+            c_root = float(resolved_fins.root_chord_m)
+            c_tip = c_root * float(resolved_fins.taper_ratio)
+            cant_deg_eff = 0.0 if side == 0.0 else float(resolved_fins.cant_deg)
+            toe_deg_eff = 0.0 if side == 0.0 else float(resolved_fins.toe_in_deg)
+            cant_rad = float(np.radians(cant_deg_eff))
+            dx_sw = float(resolved_fins.height_m) * float(np.tan(np.radians(resolved_fins.sweep_deg)))
+            dy_tip = 0.0 if side == 0.0 else side * float(resolved_fins.height_m) * float(np.sin(cant_rad))
+            dz_tip = float(resolved_fins.height_m) * float(np.cos(cant_rad))
+
+            pts0 = _fin_section_points_3d(
+                fin_xy,
+                (x_fin_le, y_pos, z_w),
+                c_root,
+                side=side,
+                cant_deg=cant_deg_eff,
+                toe_in_deg=toe_deg_eff,
+            )
+            pts1 = _fin_section_points_3d(
+                fin_xy,
+                (x_fin_le + dx_sw, y_pos + dy_tip, z_w + dz_tip),
+                c_tip,
+                side=side,
+                cant_deg=cant_deg_eff,
+                toe_in_deg=toe_deg_eff,
+            )
+            pts = np.vstack([pts0, pts1])
+            faces: list[int] = []
+            for j in range(n_sec):
+                jn = (j + 1) % n_sec
+                faces.extend([3, j, n_sec + j, n_sec + jn, 3, j, n_sec + jn, jn])
+            parts.append(pv.PolyData(pts, faces))
+
+    if resolved_prop is not None and resolved_prop.enabled:
+        x_te_root = float(pf.x_le[0]) + float(pf.c[0])
+        parts.append(build_fast_propeller_preview_mesh(resolved_prop, x_te_root=x_te_root))
+
+    merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
+    return merged.triangulate() if not merged.is_all_triangles else merged
+
+
+def export_cad_step_assembly(
+    wing_geom: Any,
+    output_step_path: str | Path,
+    *,
+    mission: Mission | None = None,
+    param_mode: str = "smooth",
+    winglets: WingletConfig | Mapping[str, Any] | None = None,
+    fins: FinConfig | Mapping[str, Any] | None = None,
+    propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    dihedral_deg: float | None = None,
+    minimum_te_thickness: float = DEFAULT_MIN_TE_THICKNESS,
+    n_airfoil_points: int = 36,
+    anchor_depth_m: float = DEFAULT_FIN_ANCHOR_DEPTH_M,
+    include_propeller_blades: bool = True,
+) -> Path:
+    """Export an ISO-10303-21 STEP B-Rep CAD assembly of wing, winglets, fins, and propeller."""
+    out_p = Path(output_step_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    min_te = _validate_finite_non_negative(minimum_te_thickness, "minimum_te_thickness")
+    wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
+        wing_geom,
+        mission=mission,
+        param_mode=param_mode,
+        winglets=winglets,
+        dihedral_deg=dihedral_deg,
+    )
+    resolved_fins = _extract_fins_from_design(wing_geom, fins)
+    resolved_prop = _extract_propeller_from_design(wing_geom, propeller)
+
+    if not _is_main_thread():
+        _run_gmsh_subprocess_job(
+            {
+                "task": "cad_step_assembly",
+                "wing_design": _wing_design_to_dict(wing_design),
+                "thickness_ratio": float(thickness_ratio),
+                "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
+                "fin_cfg": asdict(resolved_fins) if resolved_fins is not None else None,
+                "prop_cfg": asdict(resolved_prop) if resolved_prop is not None else None,
+                "dihedral_deg": float(resolved_dihedral),
+                "minimum_te_thickness": float(min_te),
+                "n_airfoil_points": int(n_airfoil_points),
+                "anchor_depth_m": float(anchor_depth_m),
+                "include_propeller_blades": bool(include_propeller_blades),
+                "step_out": str(out_p),
+            }
+        )
+        return out_p
+
+    with _gmsh_session("droneopt_cad_step_assembly") as gmsh:
+        _, meta = _populate_fused_occ_aircraft(
+            gmsh,
+            wing_design,
+            thickness_ratio,
+            winglets=resolved_winglets,
+            fins=resolved_fins,
+            dihedral_deg=resolved_dihedral,
+            minimum_te_thickness=min_te,
+            n_airfoil_points=int(n_airfoil_points),
+            anchor_depth_m=float(anchor_depth_m),
+        )
+        if resolved_prop is not None and resolved_prop.enabled:
+            pf_obj = meta["planform"]
+            x_te_val = float(pf_obj.x_le[0]) + float(pf_obj.c[0])
+            _populate_occ_propeller_assembly(
+                gmsh,
+                resolved_prop,
+                x_te_root=x_te_val,
+                n_radial_stations=6,
+                n_airfoil_points=28,
+                include_blades=bool(include_propeller_blades),
+            )
+        gmsh.model.occ.synchronize()
+        gmsh.write(str(out_p))
+    return out_p
 
 
 def _create_actuator_disk_occ_entities(
