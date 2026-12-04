@@ -22,18 +22,28 @@ from PySide6.QtWidgets import (
 )
 
 import droneopt
-from droneopt.config import FinConfig, JobConfig, PropellerConfig, WingletConfig
+from droneopt.config import (
+    FinConfig,
+    JobConfig,
+    PropellerConfig,
+    WingletConfig,
+    decode,
+    planform,
+)
 from droneopt.service import allocate_cfd_cpu_cores, evaluate_start_design
 
 from .tabs import ExportTab, OptimizerTab, ParetoCfdTab, PostProc3DTab, ProjectTab
 from .theme import apply_theme, badge_stylesheet
-from .viewport_3d import Viewport3DWidget
+from .viewport_3d import AerodynamicControlPanel, AerodynamicViewport3D, Viewport3DWidget
 from .workers import WorkerRunnable, WorkerSignals
 
 __all__ = [
+    "AerodynamicControlPanel",
+    "AerodynamicViewport3D",
     "DRONE_PRESETS",
     "DroneOptMainWindow",
     "KpiBadgeWidget",
+    "Viewport3DWidget",
     "WorkerRunnable",
     "WorkerSignals",
 ]
@@ -313,9 +323,10 @@ class DroneOptMainWindow(QMainWindow):
         self.wind_tunnel_dock.setFeatures(dock_features)
         self.wind_tunnel_dock.setMinimumWidth(380)
 
-        self.viewport_3d = Viewport3DWidget(self.wind_tunnel_dock, dark_mode=self._dark_mode)
+        self.viewport_3d = AerodynamicViewport3D(self.wind_tunnel_dock, dark_mode=self._dark_mode)
         self.wind_tunnel_dock.setWidget(self.viewport_3d)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.wind_tunnel_dock)
+        self.postproc_3d_tab.bind_viewport(self.viewport_3d)
 
         self.log_dock = QDockWidget("Moniteur de Logs Temps Réel", self)
         self.log_dock.setObjectName("LogMonitorDock")
@@ -358,6 +369,7 @@ class DroneOptMainWindow(QMainWindow):
             self.append_log(f"[Erreur évaluation] {exc}")
 
         self.update_kpi_badges(metrics=self.current_metrics, solver_status=self._solver_state)
+        self._sync_propeller_camera_focus()
         for tab in (
             self.project_tab,
             self.optimizer_tab,
@@ -366,6 +378,19 @@ class DroneOptMainWindow(QMainWindow):
             self.export_tab,
         ):
             tab.set_job_config(self.job, self.current_metrics)
+
+    def _sync_propeller_camera_focus(self) -> None:
+        """Align the rear-propeller camera target with the active airframe trailing edge and prop plane."""
+        try:
+            pf = planform(decode(self.job.start(), self.job.param_mode))
+            x_te_root = float(pf.x_le[0]) + float(pf.c[0])
+        except Exception:  # noqa: BLE001
+            _, _, c0, _ = self.job.bounds_for("c0")
+            x_te_root = float(c0)
+        prop = getattr(self.job, "propeller", None)
+        x_clear = float(prop.x_clearance_m) if prop is not None else 0.03
+        z_off = float(prop.z_offset_m) if prop is not None else 0.0
+        self.viewport_3d.propeller_focus_xyz = (x_te_root + x_clear, 0.0, z_off)
 
     def update_kpi_badges(
         self,
