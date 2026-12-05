@@ -1,0 +1,12 @@
+"""Éditeurs modulaires de l'espace de travail spatial style Blender 4.x pour DroneOpt Desktop.
+
+Modules cibles du Bloc 8 :
+- ``outliner_editor.py`` : ``OutlinerEditor`` (arborescence hiérarchique des collections 3D).
+- ``properties_editor.py`` : ``PropertiesEditor`` (éditeur de propriétés à onglets verticaux).
+- ``viewport_3d_studio.py`` : ``Viewport3DStudio`` (viewport 3D central, T-Panel, N-Panel, Gizmo).
+- ``timeline_editor.py`` : ``TimelineEditor`` (timeline interactive et morphing inter-générations).
+- ``analytics_drawer.py`` : ``AnalyticsDrawer`` (tiroir analytique PyQtGraph et comparaison CFD/VLM).
+"""
+from __future__ import annotations
+
+__all__: list[str] = []
