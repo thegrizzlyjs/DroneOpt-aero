@@ -9,4 +9,10 @@ Modules cibles du Bloc 8 :
 """
 from __future__ import annotations
 
-__all__: list[str] = []
+from .outliner_editor import OutlinerEditor
+from .properties_editor import PropertiesEditor
+
+__all__ = [
+    "OutlinerEditor",
+    "PropertiesEditor",
+]
