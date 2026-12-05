@@ -86,7 +86,6 @@ def test_outliner_visibility_toggle(qtbot) -> None:
     blades_item = outliner.find_item("Pales d'Hélice")
     assert blades_item is not None
 
-    # Déclenchement du clic sur la colonne 1 ("Œil")
     outliner.tree.itemClicked.emit(blades_item, 1)
     QApplication.processEvents()
 
@@ -94,7 +93,6 @@ def test_outliner_visibility_toggle(qtbot) -> None:
     assert mock_prop_actor.visible is False
     assert events[-1] == ("prop_blades", False)
 
-    # Second clic => réactivation
     outliner.tree.itemClicked.emit(blades_item, 1)
     QApplication.processEvents()
 
@@ -140,7 +138,6 @@ def test_bidirectional_sync_outliner_properties(qtbot) -> None:
     assert props.active_tab_key == "appendages"
     assert props.stacked_layout.currentIndex() == 2
 
-    # Sélection de Pales d'Hélice -> bascule sur Propulsion Arrière (index 3)
     outliner.select_item("Pales d'Hélice")
     QApplication.processEvents()
     assert props.active_tab_key == "propulsion"
@@ -157,7 +154,6 @@ def test_properties_slider_mutation(qtbot) -> None:
     props.jobChanged.connect(emitted_jobs.append)
     props.parameterChanged.connect(lambda k, v: emitted_params.append((k, v)))
 
-    # Mutation de l'envergure via le BlenderDragSlider dédié
     props.sliders["span"].value = 2.40
     QApplication.processEvents()
 
@@ -166,7 +162,6 @@ def test_properties_slider_mutation(qtbot) -> None:
     assert new_span == pytest.approx(2.40, abs=1e-6)
     assert emitted_params[-1] == ("span", pytest.approx(2.40, abs=1e-6))
 
-    # Activation et mutation du diamètre d'hélice pusher
     props.sec_prop.set_section_enabled(True)
     props.sliders["prop_diameter"].value = 0.320
     QApplication.processEvents()

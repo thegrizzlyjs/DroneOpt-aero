@@ -11,8 +11,11 @@ from __future__ import annotations
 
 from .outliner_editor import OutlinerEditor
 from .properties_editor import PropertiesEditor
+from .viewport_3d_studio import OrientationGizmoWidget, Viewport3DStudio
 
 __all__ = [
+    "OrientationGizmoWidget",
     "OutlinerEditor",
     "PropertiesEditor",
+    "Viewport3DStudio",
 ]
