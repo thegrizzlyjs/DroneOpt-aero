@@ -11,8 +11,12 @@ from __future__ import annotations
 
 from .collapsible_section import CollapsibleSection
 from .drag_slider import BlenderDragSlider
+from .hud_overlay import HudOverlayWidget
+from .pie_menu import PieMenuOverlay
 
 __all__ = [
     "BlenderDragSlider",
     "CollapsibleSection",
+    "HudOverlayWidget",
+    "PieMenuOverlay",
 ]
