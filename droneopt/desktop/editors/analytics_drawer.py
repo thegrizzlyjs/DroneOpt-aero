@@ -1,0 +1,366 @@
+"""Tiroir analytique PyQtGraph 60 FPS et rétrolien 2D -> 3D pour Workspace Optimization."""
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import numpy as np
+import pyqtgraph as pg  # type: ignore[import-untyped]
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from droneopt.config import default_vector, keys_for
+from droneopt.desktop.theme_blender import blender_icon
+
+
+class _HeaderDetachFilter(QObject):
+    """Detect Ctrl+Click on editor headers to trigger multi-monitor window detachment."""
+
+    def __init__(self, drawer: AnalyticsDrawer) -> None:
+        super().__init__(drawer)
+        self._drawer = drawer
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Emit detachRequested on Ctrl/Cmd + LeftButton click in header."""
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+            and (
+                event.modifiers()
+                & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+            )
+        ):
+            QTimer.singleShot(0, self._drawer.detachRequested.emit)
+            return True
+        return super().eventFilter(watched, event)
+
+
+def _finite_float(val: Any, fallback: float = 0.0) -> float:
+    """Convert raw numeric metric to finite float with safe fallback."""
+    if val is None or isinstance(val, bool):
+        return fallback
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    return out if math.isfinite(out) else fallback
+
+
+class AnalyticsDrawer(QFrame):
+    """Dual PyQtGraph convergence + interactive Pareto drawer with live 2D -> 3D hover linking."""
+
+    candidateHovered = Signal(object)
+    candidateSelected = Signal(object)
+    paretoCandidateTriggered = Signal(object)
+    candidateRecordActivated = Signal(dict)
+    detachRequested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """Build the header bar, coordinated vertical splitter, and 60 FPS PyQtGraph canvases."""
+        super().__init__(parent)
+        self.setObjectName("AnalyticsDrawer")
+        self.setProperty("blenderEditor", True)
+        self.setStyleSheet(
+            "QFrame#AnalyticsDrawer { background-color: #303030; border: 1px solid #222222; border-radius: 4px; }"
+        )
+
+        self._gens: list[int] = []
+        self._mean_fitness: list[float] = []
+        self._best_ld: list[float] = []
+        self._candidates: list[dict[str, Any]] = []
+        self._candidate_vectors: list[list[float]] = []
+        self._last_hovered_idx: int | None = None
+        self.active_candidate_index: int | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # -- En-tête compact 24 px (Ctrl+Clic ou bouton détachement) ---- #
+        self.header_frame = QFrame(self)
+        self.header_frame.setObjectName("AnalyticsHeader")
+        self.header_frame.setFixedHeight(24)
+        self.header_frame.setStyleSheet(
+            "QFrame#AnalyticsHeader { background-color: #242424; border-bottom: 1px solid #222222; }"
+        )
+        hdr_layout = QHBoxLayout(self.header_frame)
+        hdr_layout.setContentsMargins(8, 0, 6, 0)
+        hdr_layout.setSpacing(6)
+
+        lbl_title = QLabel("Tiroir Analytique — Convergence & Pareto", self.header_frame)
+        lbl_title.setStyleSheet("color: #E6E6E6; font-size: 11px; font-weight: 700;")
+        hdr_layout.addWidget(lbl_title)
+        hdr_layout.addStretch(1)
+
+        self.combo_axes = QComboBox(self.header_frame)
+        self.combo_axes.setObjectName("ParetoAxesCombo")
+        self.combo_axes.addItems(["CD vs CL", "Masse vs L/D"])
+        self.combo_axes.setFixedHeight(20)
+        self.combo_axes.currentTextChanged.connect(lambda _t: self._refresh_pareto_scatter())
+        hdr_layout.addWidget(self.combo_axes)
+
+        self.btn_detach = QPushButton(self.header_frame)
+        self.btn_detach.setObjectName("AnalyticsDetachButton")
+        self.btn_detach.setFixedSize(20, 20)
+        self.btn_detach.setToolTip("Détacher en fenêtre indépendante (ou Ctrl + Clic)")
+        ico = blender_icon("fa5s.external-link-alt", "#CCCCCC")
+        if not ico.isNull():
+            self.btn_detach.setIcon(ico)
+        else:
+            self.btn_detach.setText("↗")
+        self.btn_detach.clicked.connect(self.detachRequested.emit)
+        hdr_layout.addWidget(self.btn_detach)
+
+        self._header_filter = _HeaderDetachFilter(self)
+        self.header_frame.installEventFilter(self._header_filter)
+        root.addWidget(self.header_frame)
+
+        # -- Double Graphique Coordonné ---------------------------------- #
+        self.plots_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.plots_splitter.setObjectName("AnalyticsPlotsSplitter")
+
+        # 1. Graphique supérieur : Historique de convergence
+        self.convergence_plot = pg.PlotWidget(title="Convergence Fitness Moyenne & Meilleure Finesse L/D")
+        self.convergence_plot.setObjectName("AnalyticsConvergencePlot")
+        self.convergence_plot.setBackground("#242424")
+        self.convergence_plot.showGrid(x=True, y=True, alpha=0.22)
+        self.convergence_plot.addLegend(offset=(8, 8))
+        self.convergence_plot.setLabel("bottom", "Génération")
+        self.convergence_plot.setLabel("left", "Fitness / L/D")
+        self.curve_mean_fitness = self.convergence_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#4772B3", width=2),
+            name="Fitness moyenne",
+        )
+        self.curve_best_ld = self.convergence_plot.plot(
+            [],
+            [],
+            pen=pg.mkPen("#E87D0D", width=2),
+            name="Meilleure finesse L/D",
+        )
+        self.plots_splitter.addWidget(self.convergence_plot)
+
+        # 2. Graphique inférieur : Nuage Pareto 2D interactif
+        self.pareto_plot = pg.PlotWidget(title="Front de Pareto 2D (Survol / Clic → Maquette 3D)")
+        self.pareto_plot.setObjectName("AnalyticsParetoPlot")
+        self.pareto_plot.setBackground("#242424")
+        self.pareto_plot.showGrid(x=True, y=True, alpha=0.22)
+        self.pareto_scatter = pg.ScatterPlotItem(
+            size=11,
+            hoverable=True,
+            hoverSize=15,
+            pen=pg.mkPen("#E6E6E6", width=1),
+            brush=pg.mkBrush("#4772B3"),
+            hoverPen=pg.mkPen("#FFFFFF", width=2),
+            hoverBrush=pg.mkBrush("#E87D0D"),
+        )
+        self.pareto_scatter.sigHovered.connect(self._on_scatter_hovered)
+        self.pareto_scatter.sigClicked.connect(self._on_scatter_clicked)
+        self.pareto_plot.addItem(self.pareto_scatter)
+        self.pareto_plot.scene().sigMouseMoved.connect(self._on_scene_mouse_moved)
+        self.plots_splitter.addWidget(self.pareto_plot)
+
+        self.plots_splitter.setStretchFactor(0, 4)
+        self.plots_splitter.setStretchFactor(1, 6)
+        root.addWidget(self.plots_splitter, stretch=1)
+
+        # Barre d'état compacte du candidat survolé / sélectionné
+        self.lbl_active_candidate = QLabel("Aucun candidat Pareto actif.", self)
+        self.lbl_active_candidate.setObjectName("AnalyticsActiveCandidateLabel")
+        self.lbl_active_candidate.setStyleSheet(
+            "background-color: #242424; color: #9E9E9E; border-top: 1px solid #222222;"
+            " padding: 3px 8px; font-size: 11px;"
+        )
+        root.addWidget(self.lbl_active_candidate)
+
+    # ------------------------------------------------------------------ #
+    # Courbes de convergence
+    # ------------------------------------------------------------------ #
+    def clear_convergence(self) -> None:
+        """Clear all convergence history points from the top plot."""
+        self._gens.clear()
+        self._mean_fitness.clear()
+        self._best_ld.clear()
+        self.curve_mean_fitness.setData([], [])
+        self.curve_best_ld.setData([], [])
+
+    def append_convergence_point(
+        self,
+        gen: int,
+        mean_fitness: float,
+        best_ld: float,
+    ) -> None:
+        """Append one generation point to the 60 FPS convergence chart."""
+        self._gens.append(int(gen))
+        self._mean_fitness.append(float(mean_fitness))
+        self._best_ld.append(float(best_ld))
+        gx = np.asarray(self._gens, dtype=float)
+        self.curve_mean_fitness.setData(gx, np.asarray(self._mean_fitness, dtype=float))
+        self.curve_best_ld.setData(gx, np.asarray(self._best_ld, dtype=float))
+
+    def set_convergence_history(
+        self,
+        generations: Sequence[int],
+        mean_fitness: Sequence[float],
+        best_ld: Sequence[float],
+    ) -> None:
+        """Replace the full convergence curves efficiently in a single batch."""
+        self._gens = [int(g) for g in generations]
+        self._mean_fitness = [float(v) for v in mean_fitness]
+        self._best_ld = [float(v) for v in best_ld]
+        gx = np.asarray(self._gens, dtype=float)
+        self.curve_mean_fitness.setData(gx, np.asarray(self._mean_fitness, dtype=float))
+        self.curve_best_ld.setData(gx, np.asarray(self._best_ld, dtype=float))
+
+    # ------------------------------------------------------------------ #
+    # Front de Pareto & Rétrolien 2D -> 3D
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _extract_dna_vector(rec: Mapping[str, Any]) -> list[float]:
+        """Extract or reconstruct the 11-variable smooth DNA vector from a Pareto record."""
+        smooth_keys = keys_for("smooth")
+        raw_x = rec.get("x", rec.get("vector"))
+        if isinstance(raw_x, (list, tuple, np.ndarray)) and len(raw_x) == len(smooth_keys):
+            return [float(v) for v in raw_x]
+
+        base = [float(v) for v in default_vector("smooth")]
+        for idx, k in enumerate(smooth_keys):
+            if k in rec and rec[k] is not None:
+                base[idx] = _finite_float(rec[k], base[idx])
+            elif k == "span" and "span_m" in rec and rec["span_m"] is not None:
+                base[idx] = _finite_float(rec["span_m"], base[idx])
+        return base
+
+    def set_pareto_candidates(self, candidates: Sequence[Mapping[str, Any]]) -> None:
+        """Populate the interactive 2D Pareto scatter plot with candidate DNA vectors."""
+        self._candidates = [dict(c) for c in candidates]
+        self._candidate_vectors = [self._extract_dna_vector(c) for c in self._candidates]
+        self._last_hovered_idx = None
+        self.active_candidate_index = None
+        self._refresh_pareto_scatter()
+
+    def _candidate_xy(self, rec: Mapping[str, Any], axes_mode: str) -> tuple[float, float]:
+        cl = _finite_float(rec.get("CL_cruise", rec.get("cl_vlm", rec.get("cl", 0.45))), 0.45)
+        cd = _finite_float(rec.get("CD", rec.get("cd_vlm", rec.get("cd", 0.02))), 0.02)
+        mass = _finite_float(rec.get("mass_kg", rec.get("mass", 2.0)), 2.0)
+        ld = _finite_float(rec.get("finesse", rec.get("ld")), cl / max(cd, 1e-6))
+        if axes_mode == "Masse vs L/D":
+            return (mass, ld)
+        return (cd, cl)
+
+    def _refresh_pareto_scatter(self) -> None:
+        axes_mode = self.combo_axes.currentText() or "CD vs CL"
+        if axes_mode == "Masse vs L/D":
+            self.pareto_plot.setLabel("bottom", "Masse Totale (kg)")
+            self.pareto_plot.setLabel("left", "Finesse (L/D)")
+        else:
+            self.pareto_plot.setLabel("bottom", "Traînée CD")
+            self.pareto_plot.setLabel("left", "Portance CL")
+
+        if not self._candidates:
+            self.pareto_scatter.setData([])
+            return
+
+        spots: list[dict[str, Any]] = []
+        xs: list[float] = []
+        ys: list[float] = []
+        for idx, rec in enumerate(self._candidates):
+            px, py = self._candidate_xy(rec, axes_mode)
+            xs.append(px)
+            ys.append(py)
+            is_active = idx == self.active_candidate_index
+            brush = pg.mkBrush("#E87D0D" if is_active else "#4772B3")
+            spots.append({"pos": (px, py), "data": idx, "brush": brush})
+
+        self.pareto_scatter.setData(spots)
+        if len(xs) >= 1:
+            x_min, x_max = min(xs), max(xs)
+            y_min, y_max = min(ys), max(ys)
+            dx = max(1e-4, (x_max - x_min) * 0.15)
+            dy = max(1e-3, (y_max - y_min) * 0.15)
+            self.pareto_plot.getPlotItem().setRange(
+                xRange=(x_min - dx, x_max + dx),
+                yRange=(y_min - dy, y_max + dy),
+                padding=0.0,
+            )
+
+    def point_widget_position(self, index: int) -> QPoint:
+        """Map Pareto point view coordinates into pareto_plot viewport widget pixels."""
+        if not (0 <= index < len(self._candidates)):
+            raise IndexError(f"Indice candidat Pareto hors plage : {index}")
+        axes_mode = self.combo_axes.currentText() or "CD vs CL"
+        px, py = self._candidate_xy(self._candidates[index], axes_mode)
+        scene_pt = self.pareto_plot.getPlotItem().vb.mapViewToScene(QPointF(px, py))
+        return self.pareto_plot.mapFromScene(scene_pt)
+
+    def activate_candidate(self, index: int, *, hover: bool = False) -> list[float] | None:
+        """Activate a candidate by index and emit 2D -> 3D synchronization signals."""
+        if not (0 <= index < len(self._candidates)):
+            return None
+        self.active_candidate_index = index
+        rec = dict(self._candidates[index])
+        vec = list(self._candidate_vectors[index])
+        cid = str(rec.get("id") or rec.get("design_id") or f"#{index + 1:03d}")
+        span_val = vec[0] if vec else 0.0
+        cl = _finite_float(rec.get("CL_cruise", rec.get("cl_vlm", rec.get("cl", 0.0))), 0.0)
+        cd = _finite_float(rec.get("CD", rec.get("cd_vlm", rec.get("cd", 0.0))), 0.0)
+        ld = _finite_float(rec.get("finesse", rec.get("ld")), cl / max(cd, 1e-6))
+
+        self.lbl_active_candidate.setText(
+            f"Candidat {cid} | Envergure: {span_val:.2f} m | CL: {cl:.3f} | CD: {cd:.4f} | L/D: {ld:.2f}"
+        )
+        self.lbl_active_candidate.setStyleSheet(
+            "background-color: #242424; color: #E6E6E6; border-top: 1px solid #222222;"
+            " padding: 3px 8px; font-size: 11px;"
+        )
+
+        if hover:
+            self.candidateHovered.emit(vec)
+        else:
+            self.candidateSelected.emit(vec)
+        self.paretoCandidateTriggered.emit(vec)
+        self.candidateRecordActivated.emit(rec)
+        return vec
+
+    def _on_scatter_hovered(self, _scatter: Any, points: list[Any], *_args: Any) -> None:
+        if not points:
+            return
+        idx = points[0].data()
+        if isinstance(idx, int) and idx != self._last_hovered_idx:
+            self._last_hovered_idx = idx
+            self.activate_candidate(idx, hover=True)
+
+    def _on_scatter_clicked(self, _scatter: Any, points: list[Any], *_args: Any) -> None:
+        if not points:
+            return
+        idx = points[0].data()
+        if isinstance(idx, int):
+            self._last_hovered_idx = idx
+            self.activate_candidate(idx, hover=False)
+
+    def _on_scene_mouse_moved(self, scene_pos: QPointF) -> None:
+        if not self._candidates:
+            return
+        vb = self.pareto_plot.getPlotItem().vb
+        if not vb.sceneBoundingRect().contains(scene_pos):
+            return
+        view_pos = vb.mapSceneToView(scene_pos)
+        hits = self.pareto_scatter.pointsAt(view_pos)
+        if len(hits) > 0:
+            idx = hits[0].data()
+            if isinstance(idx, int) and idx != self._last_hovered_idx:
+                self._last_hovered_idx = idx
+                self.activate_candidate(idx, hover=True)
