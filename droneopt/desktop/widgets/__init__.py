@@ -9,4 +9,10 @@ Modules cibles du Bloc 8 :
 """
 from __future__ import annotations
 
-__all__: list[str] = []
+from .collapsible_section import CollapsibleSection
+from .drag_slider import BlenderDragSlider
+
+__all__ = [
+    "BlenderDragSlider",
+    "CollapsibleSection",
+]
