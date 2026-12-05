@@ -39,6 +39,7 @@ from .cfd_runner import (
     CandidateResult,
     CfdOptions,
     allocate_cfd_cpu_cores,
+    default_standard_binary_dirs,
     detect_cfd_solvers,
     launch_cfd_case,
     list_cfd_cases,
@@ -46,6 +47,7 @@ from .cfd_runner import (
     prepare_cfd_case,
     read_cfd_status,
     read_solver_log_tail,
+    resolve_resource_path,
     run_cfd_batch,
     stop_cfd_case,
 )

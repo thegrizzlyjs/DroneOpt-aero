@@ -98,6 +98,7 @@ class ParetoCfdTab(QWidget):
         self._thread_pool: QThreadPool | None = None
         self._records: list[dict[str, Any]] = []
         self._cfd_results: list[Any] = []
+        self._cfd_available: bool = True
         self.selected_candidate: dict[str, Any] | None = None
 
         root = QVBoxLayout(self)
@@ -153,6 +154,13 @@ class ParetoCfdTab(QWidget):
         ctrl_row.addWidget(self.btn_rerank_cfd)
         ctrl_row.addStretch(1)
         hdr_layout.addLayout(ctrl_row)
+
+        self.lbl_cfd_unavailable_banner = QLabel("", hdr_card)
+        self.lbl_cfd_unavailable_banner.setObjectName("CfdUnavailableBanner")
+        self.lbl_cfd_unavailable_banner.setWordWrap(True)
+        self.lbl_cfd_unavailable_banner.setStyleSheet("color: #F59E0B; font-weight: 600;")
+        self.lbl_cfd_unavailable_banner.setVisible(False)
+        hdr_layout.addWidget(self.lbl_cfd_unavailable_banner)
         root.addWidget(hdr_card)
 
         # -- Splitter Nuage Pareto (gauche) / Fiche & Silhouette (droite) #
@@ -204,6 +212,45 @@ class ParetoCfdTab(QWidget):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.candidates_table.cellClicked.connect(self._on_table_row_clicked)
         root.addWidget(self.candidates_table, stretch=2)
+
+    @property
+    def cfd_available(self) -> bool:
+        """Return True when an external Navier-Stokes CFD solver (SU2/OpenFOAM) is detected."""
+        return self._cfd_available
+
+    def apply_solver_availability(self, availability: Any) -> None:
+        """Gracefully disable live CFD runs when external Navier-Stokes binaries are absent."""
+        if isinstance(availability, Mapping):
+            cfd_ok = bool(availability.get("su2_cfd")) or bool(
+                availability.get("has_native_solver")
+            )
+        elif availability is None:
+            cfd_ok = False
+        else:
+            cfd_ok = bool(getattr(availability, "su2_cfd", None)) or bool(
+                getattr(availability, "has_native_solver", False)
+            )
+
+        self._cfd_available = cfd_ok
+        self.btn_audit_cfd.setEnabled(cfd_ok)
+        self.spin_top_n.setEnabled(cfd_ok)
+        if cfd_ok:
+            self.btn_audit_cfd.setToolTip(
+                "Lancer l'audit RANS Navier-Stokes SU2 sur les N meilleurs candidats Pareto."
+            )
+            self.lbl_cfd_unavailable_banner.clear()
+            self.lbl_cfd_unavailable_banner.setVisible(False)
+        else:
+            self.btn_audit_cfd.setToolTip(
+                "Binaires CFD (SU2_CFD) non détectés : calculs Navier-Stokes désactivés. "
+                "Les calculs VLM, le dimensionnement structural, NSGA-II et l'affichage 3D "
+                "restent 100 % opérationnels."
+            )
+            self.lbl_cfd_unavailable_banner.setText(
+                "Solveur CFD externe (SU2_CFD) non détecté — Audit Navier-Stokes désactivé ; "
+                "calculs VLM, dimensionnement structural, NSGA-II et vue 3D 100 % actifs."
+            )
+            self.lbl_cfd_unavailable_banner.setVisible(True)
 
     def bind_thread_pool(self, thread_pool: QThreadPool) -> None:
         """Bind a QThreadPool for non-blocking SU2 Top-N batch CFD runs."""
@@ -375,7 +422,7 @@ class ParetoCfdTab(QWidget):
 
     def launch_top_n_audit(self, *, output_dir: Path | str | None = None) -> WorkerRunnable | None:
         """Dispatch run_pareto_cfd_batch for top N candidates onto QThreadPool."""
-        if not self._records:
+        if not self._cfd_available or not self._records:
             return None
         top_n = int(self.spin_top_n.value())
         for rec in self._records[:top_n]:

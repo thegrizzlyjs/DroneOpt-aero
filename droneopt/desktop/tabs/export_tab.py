@@ -1,6 +1,7 @@
 """Onglet 5 : Export CAO STL/STEP, Package CFD SU2 autonome et Rapport d'Homologation."""
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,6 +50,7 @@ class ExportTab(QWidget):
         self._mass_summary: dict[str, Any] | None = None
         self._cfd_rows: list[dict[str, Any]] = []
         self._viewport: AerodynamicViewport3D | None = None
+        self._gmsh_available: bool = True
 
         self.last_exported_stl: Path | None = None
         self.last_exported_step: Path | None = None
@@ -146,6 +148,48 @@ class ExportTab(QWidget):
         self.lbl_export_status.setProperty("muted", True)
         root.addWidget(self.lbl_export_status)
         root.addStretch(1)
+
+    def apply_solver_availability(
+        self,
+        availability: Any,
+        *,
+        python_gmsh_available: bool | None = None,
+    ) -> None:
+        """Gracefully disable Gmsh meshing / STEP B-Rep export when no Gmsh runtime exists."""
+        if isinstance(availability, Mapping):
+            gmsh_cli = availability.get("gmsh")
+        elif availability is None:
+            gmsh_cli = None
+        else:
+            gmsh_cli = getattr(availability, "gmsh", None)
+
+        py_gmsh = (
+            importlib.util.find_spec("gmsh") is not None
+            if python_gmsh_available is None
+            else bool(python_gmsh_available)
+        )
+        can_mesh = bool(gmsh_cli) or py_gmsh
+        self._gmsh_available = can_mesh
+
+        if can_mesh:
+            self.chk_include_volume_mesh.setEnabled(True)
+            self.chk_include_volume_mesh.setToolTip(
+                "Générer et inclure le maillage tétraédrique Gmsh (mesh.su2) dans l'archive."
+            )
+            self.btn_export_step.setEnabled(True)
+            self.btn_export_step.setToolTip(
+                "Exporter l'assemblage solide B-Rep au format ISO-10303-21 STEP (.step)."
+            )
+        else:
+            self.chk_include_volume_mesh.setChecked(False)
+            self.chk_include_volume_mesh.setEnabled(False)
+            self.chk_include_volume_mesh.setToolTip(
+                "Mailleur Gmsh non détecté : archive SU2 limitée à config.cfg et job.json."
+            )
+            self.btn_export_step.setEnabled(False)
+            self.btn_export_step.setToolTip(
+                "Noyau OpenCASCADE/Gmsh requis pour l'export STEP ; export STL et rapports actifs."
+            )
 
     def bind_viewport(self, viewport: AerodynamicViewport3D) -> None:
         """Bind active 3D viewport so HD post-processing captures embed into certification reports."""

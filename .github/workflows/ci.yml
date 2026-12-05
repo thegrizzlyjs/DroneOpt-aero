@@ -30,7 +30,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgl1 libglx-mesa0 libglu1-mesa xvfb libxrender1 libxcursor1 libxft2 libxinerama1
+          sudo apt-get install -y libgl1 libglx-mesa0 libglu1-mesa xvfb libxrender1 libxcursor1 libxft2 libxinerama1 libxkbcommon0 libdbus-1-3 libegl1 libfontconfig1
 
       - name: Installer les dépendances Python
         run: |
@@ -41,6 +41,7 @@ jobs:
       - name: Lancer la suite de tests (mode headless Linux)
         if: runner.os == 'Linux'
         env:
+          QT_QPA_PLATFORM: "offscreen"
           PYVISTA_OFF_SCREEN: "true"
           VTK_SILENT_OUTPUT: "1"
         run: |
@@ -49,6 +50,7 @@ jobs:
       - name: Lancer la suite de tests (mode headless macOS / Windows)
         if: runner.os != 'Linux'
         env:
+          QT_QPA_PLATFORM: "offscreen"
           PYVISTA_OFF_SCREEN: "true"
           VTK_SILENT_OUTPUT: "1"
         run: |

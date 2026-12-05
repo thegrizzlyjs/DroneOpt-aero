@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 import droneopt
+from droneopt.cfd_runner import SolverAvailability, detect_cfd_solvers
 from droneopt.config import (
     FinConfig,
     JobConfig,
@@ -179,7 +180,13 @@ class KpiBadgeWidget(QFrame):
 class DroneOptMainWindow(QMainWindow):
     """Main native PySide6 CAD/CFD studio window for DroneOpt."""
 
-    def __init__(self, parent: QWidget | None = None, *, dark_mode: bool = True) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        dark_mode: bool = True,
+        solver_availability: SolverAvailability | Mapping[str, Any] | None = None,
+    ) -> None:
         """Build the unified header, 5 native tabs, detachable docks, and QThreadPool."""
         super().__init__(parent)
         self.setObjectName("DroneOptMainWindow")
@@ -189,6 +196,8 @@ class DroneOptMainWindow(QMainWindow):
 
         self._dark_mode = bool(dark_mode)
         self._solver_state = "IDLE"
+        self._cfd_binaries_available: bool = True
+        self.solver_availability: SolverAvailability | Mapping[str, Any] | None = None
         self.thread_pool = QThreadPool(self)
         self._active_workers: set[WorkerRunnable] = set()
 
@@ -201,7 +210,43 @@ class DroneOptMainWindow(QMainWindow):
         apply_theme(app if app is not None else self, dark_mode=self._dark_mode)
 
         self._build_ui(preset_names)
+        self.apply_solver_availability(solver_availability)
         self._apply_preset(preset_names[0])
+
+    @property
+    def cfd_binaries_available(self) -> bool:
+        """Return True when at least one external Navier-Stokes CFD solver is available."""
+        return self._cfd_binaries_available
+
+    def apply_solver_availability(
+        self,
+        availability: SolverAvailability | Mapping[str, Any] | None = None,
+        *,
+        python_gmsh_available: bool | None = None,
+    ) -> SolverAvailability | Mapping[str, Any]:
+        """Propagate external binary detection across tabs for graceful degradation."""
+        avail = detect_cfd_solvers() if availability is None else availability
+        self.solver_availability = avail
+
+        if isinstance(avail, Mapping):
+            cfd_ok = bool(avail.get("su2_cfd")) or bool(avail.get("has_native_solver"))
+        else:
+            cfd_ok = bool(getattr(avail, "su2_cfd", None)) or bool(
+                getattr(avail, "has_native_solver", False)
+            )
+
+        self._cfd_binaries_available = cfd_ok
+        self.pareto_cfd_tab.apply_solver_availability(avail)
+        self.export_tab.apply_solver_availability(
+            avail, python_gmsh_available=python_gmsh_available
+        )
+        self.update_kpi_badges(solver_status=self._solver_state)
+        if not cfd_ok:
+            self.append_log(
+                "[INFO] Binaires CFD (SU2_CFD) non détectés : mode VLM, dimensionnement "
+                "structural, NSGA-II et affichage 3D 100 % opérationnels."
+            )
+        return avail
 
     @property
     def dark_mode(self) -> bool:
@@ -453,7 +498,10 @@ class DroneOptMainWindow(QMainWindow):
             self.badge_solver.set_value(normalized, status=status_map.get(normalized, "info"))
 
         cores = int(mpi_cores) if mpi_cores is not None else int(allocate_cfd_cpu_cores(0))
-        self.badge_mpi.set_value(f"{cores} cœurs", status="info")
+        if not self._cfd_binaries_available and mpi_cores is None:
+            self.badge_mpi.set_value("0 cœurs (VLM)", status="warn")
+        else:
+            self.badge_mpi.set_value(f"{cores} cœurs", status="info")
 
     def toggle_wind_tunnel_floating(self) -> bool:
         """Toggle floating/docked state of the 3D Wind Tunnel QDockWidget."""

@@ -1,10 +1,13 @@
 """Pipeline and AeroSandbox integration tests: python -m pytest tests -q."""
-import os, sys, tempfile
+from pathlib import Path
+import sys
+import tempfile
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.dirname(__file__))
+_TEST_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_TEST_DIR.parent))
+sys.path.insert(0, str(_TEST_DIR))
 
 from droneopt.config import JobConfig, WingletConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
 from droneopt.structure import converge_mass
@@ -364,8 +367,9 @@ def test_stl_is_closed_manifold():
             edges[e] = edges.get(e, 0) + 1
     assert set(edges.values()) == {2}, set(edges.values())
     with tempfile.TemporaryDirectory() as d:
-        write_stl(os.path.join(d, "a.stl"), tris)
-        assert os.path.getsize(os.path.join(d, "a.stl")) == 84 + 50 * len(tris)
+        stl_file = Path(d) / "a.stl"
+        write_stl(str(stl_file), tris)
+        assert stl_file.stat().st_size == 84 + 50 * len(tris)
 
 
 def test_airfoil_has_reflex():

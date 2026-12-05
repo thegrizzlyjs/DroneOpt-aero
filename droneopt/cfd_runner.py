@@ -12,7 +12,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
@@ -296,6 +296,21 @@ class SolverAvailability:
             return "openfoam_docker"
         return "fallback"
 
+    @property
+    def has_su2(self) -> bool:
+        """Return True when the SU2_CFD executable is available."""
+        return bool(self.su2_cfd)
+
+    @property
+    def has_gmsh_cli(self) -> bool:
+        """Return True when the standalone Gmsh executable is available."""
+        return bool(self.gmsh)
+
+    @property
+    def has_mpi(self) -> bool:
+        """Return True when an MPI launcher (mpirun/mpiexec) is available."""
+        return bool(self.mpirun)
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize availability flags and paths to a plain dictionary."""
         return {
@@ -361,6 +376,104 @@ def compute_rans_boundary_conditions(cfg: CFDConfig, ref_chord_m: float) -> Boun
     )
 
 
+def resolve_resource_path(relative_path: Path | str) -> Path:
+    """Resolve an asset or resource path in source checkouts or PyInstaller frozen bundles."""
+    rel = Path(relative_path)
+    if rel.is_absolute():
+        return rel
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        return Path(str(meipass)) / rel
+    return Path(__file__).resolve().parents[1] / rel
+
+
+def default_standard_binary_dirs(
+    platform_name: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return ordered standard installation directories for Gmsh, SU2, and MPI across OSes."""
+    env_map = os.environ if env is None else env
+    plat = (platform_name or sys.platform).lower()
+    candidates: list[Path] = []
+
+    for var_name in ("SU2_RUN", "GMSH_BIN_DIR", "MSMPI_BIN"):
+        raw = env_map.get(var_name, "").strip()
+        if raw:
+            candidates.append(Path(raw))
+    for var_name in ("SU2_HOME", "MPI_HOME"):
+        raw = env_map.get(var_name, "").strip()
+        if raw:
+            candidates.append(Path(raw) / "bin")
+
+    if plat == "darwin":
+        candidates.extend(
+            [
+                Path("/opt/homebrew/bin"),
+                Path("/usr/local/bin"),
+                Path("/opt/local/bin"),
+                Path("/opt/su2/bin"),
+                Path("/Applications/Gmsh.app/Contents/MacOS"),
+                Path.home() / "Applications" / "Gmsh.app" / "Contents" / "MacOS",
+            ]
+        )
+    elif plat.startswith("win"):
+        prog_files = Path(env_map.get("ProgramFiles", "C:/Program Files"))
+        prog_files_x86 = Path(env_map.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
+        local_app_data = Path(
+            env_map.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+        )
+        candidates.extend(
+            [
+                prog_files / "SU2" / "bin",
+                prog_files / "SU2",
+                prog_files / "Gmsh",
+                prog_files_x86 / "Gmsh",
+                prog_files / "Microsoft MPI" / "Bin",
+                prog_files / "MPICH2" / "bin",
+                prog_files / "Intel" / "oneAPI" / "mpi" / "latest" / "bin",
+                local_app_data / "Programs" / "SU2" / "bin",
+                local_app_data / "Programs" / "Gmsh",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                Path("/usr/local/bin"),
+                Path("/usr/bin"),
+                Path("/opt/su2/bin"),
+                Path("/opt/gmsh/bin"),
+                Path("/snap/bin"),
+                Path.home() / ".local" / "bin",
+            ]
+        )
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for entry in candidates:
+        key = str(entry)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(entry)
+    return deduped
+
+
+def _find_in_standard_dirs(
+    names: tuple[str, ...],
+    dirs: Sequence[Path],
+    *,
+    is_windows: bool = False,
+) -> str | None:
+    """Search standard installation directories for an executable matching candidate names."""
+    for directory in dirs:
+        base = Path(directory)
+        for name in names:
+            candidate = base / name
+            if candidate.is_file() and (is_windows or os.access(candidate, os.X_OK)):
+                return str(candidate)
+    return None
+
+
 def _which_any(
     names: tuple[str, ...],
     search_path: str | None = None,
@@ -413,10 +526,19 @@ def detect_cfd_solvers(
     wsl_probe: Callable[[str], bool] | None = None,
     docker_image: str = "opencfd/openfoam-default",
     which_fn: Callable[..., str | None] | None = None,
+    standard_dirs: Sequence[Path | str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> SolverAvailability:
     """Detect native SU2/OpenFOAM executables and optional Docker/WSL2 backends across OSes."""
     plat = platform_name or sys.platform
     is_win = plat.startswith("win")
+
+    if standard_dirs is not None:
+        fallback_dirs = [Path(d) for d in standard_dirs]
+    elif search_path is None and which_fn is None:
+        fallback_dirs = default_standard_binary_dirs(plat, env=env)
+    else:
+        fallback_dirs = []
 
     su2_names = ("SU2_CFD.exe", "SU2_CFD") if is_win else ("SU2_CFD",)
     foam_names = ("simpleFoam.exe", "simpleFoam") if is_win else ("simpleFoam",)
@@ -427,14 +549,33 @@ def detect_cfd_solvers(
     docker_names = ("docker.exe", "docker") if is_win else ("docker",)
     wsl_names = ("wsl.exe", "wsl") if is_win else ()
 
-    su2_bin = _which_any(su2_names, search_path, which_fn)
-    foam_bin = _which_any(foam_names, search_path, which_fn)
-    block_bin = _which_any(block_names, search_path, which_fn)
-    snappy_bin = _which_any(snappy_names, search_path, which_fn)
-    gmsh_bin = _which_any(gmsh_names, search_path, which_fn)
-    mpi_bin = _which_any(mpi_names, search_path, which_fn)
-    docker_bin = _which_any(docker_names, search_path, which_fn)
-    wsl_bin = _which_any(wsl_names, search_path, which_fn) if wsl_names else None
+    su2_bin = _which_any(su2_names, search_path, which_fn) or _find_in_standard_dirs(
+        su2_names, fallback_dirs, is_windows=is_win
+    )
+    foam_bin = _which_any(foam_names, search_path, which_fn) or _find_in_standard_dirs(
+        foam_names, fallback_dirs, is_windows=is_win
+    )
+    block_bin = _which_any(block_names, search_path, which_fn) or _find_in_standard_dirs(
+        block_names, fallback_dirs, is_windows=is_win
+    )
+    snappy_bin = _which_any(snappy_names, search_path, which_fn) or _find_in_standard_dirs(
+        snappy_names, fallback_dirs, is_windows=is_win
+    )
+    gmsh_bin = _which_any(gmsh_names, search_path, which_fn) or _find_in_standard_dirs(
+        gmsh_names, fallback_dirs, is_windows=is_win
+    )
+    mpi_bin = _which_any(mpi_names, search_path, which_fn) or _find_in_standard_dirs(
+        mpi_names, fallback_dirs, is_windows=is_win
+    )
+    docker_bin = _which_any(docker_names, search_path, which_fn) or _find_in_standard_dirs(
+        docker_names, fallback_dirs, is_windows=is_win
+    )
+    wsl_bin = (
+        _which_any(wsl_names, search_path, which_fn)
+        or _find_in_standard_dirs(wsl_names, fallback_dirs, is_windows=is_win)
+        if wsl_names
+        else None
+    )
 
     wsl_ok = False
     if wsl_bin:
@@ -2523,6 +2664,21 @@ class BatchCfdCandidateResult:
             self.delta_cd_pct = float(((self.cd_cfd - self.cd_vlm) / self.cd_vlm) * 100.0)
         if self.ld_cfd is not None and np.isfinite(self.ld_cfd) and np.isfinite(self.ld_vlm) and self.ld_vlm != 0.0:
             self.delta_ld_pct = float(((self.ld_cfd - self.ld_vlm) / self.ld_vlm) * 100.0)
+
+    @property
+    def has_su2(self) -> bool:
+        """Return True when the SU2_CFD executable is available."""
+        return bool(self.su2_cfd)
+
+    @property
+    def has_gmsh_cli(self) -> bool:
+        """Return True when the standalone Gmsh executable is available."""
+        return bool(self.gmsh)
+
+    @property
+    def has_mpi(self) -> bool:
+        """Return True when an MPI launcher (mpirun/mpiexec) is available."""
+        return bool(self.mpirun)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize candidate batch result to a JSON-safe dictionary."""
