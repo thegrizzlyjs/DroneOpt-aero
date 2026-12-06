@@ -58,11 +58,21 @@ def _finite_float(val: Any, fallback: float = 0.0) -> float:
     return out if math.isfinite(out) else fallback
 
 
+def _pick_metric(rec: Mapping[str, Any], keys: Sequence[str], fallback: float = 0.0) -> float:
+    """Return the first present finite float value among candidate alias keys."""
+    for key in keys:
+        if key in rec and rec[key] is not None:
+            val = _finite_float(rec[key], float("nan"))
+            if math.isfinite(val):
+                return val
+    return fallback
+
+
 class AnalyticsDrawer(QFrame):
     """Dual PyQtGraph convergence + interactive Pareto drawer with live 2D -> 3D hover linking."""
 
-    candidateHovered = Signal(object)
-    candidateSelected = Signal(object)
+    candidateHovered = Signal(dict)
+    candidateSelected = Signal(dict)
     paretoCandidateTriggered = Signal(object)
     candidateRecordActivated = Signal(dict)
     detachRequested = Signal()
@@ -225,6 +235,58 @@ class AnalyticsDrawer(QFrame):
         self.curve_mean_fitness.setData(gx, np.asarray(self._mean_fitness, dtype=float))
         self.curve_best_ld.setData(gx, np.asarray(self._best_ld, dtype=float))
 
+    def update_convergence(self, history: Sequence[Any]) -> None:
+        """Update convergence curves from a list of history dicts or (gen, mean_fitness, best_ld) tuples."""
+        if not history:
+            self.clear_convergence()
+            return
+
+        gens: list[int] = []
+        mean_fit: list[float] = []
+        best_lds: list[float] = []
+
+        for idx, item in enumerate(history):
+            if isinstance(item, Mapping):
+                gen_raw = _pick_metric(
+                    item,
+                    ("gen", "generation", "iter", "iteration", "step"),
+                    float(idx + 1),
+                )
+                mean_val = _pick_metric(
+                    item,
+                    ("mean_fitness", "fitness_mean", "mean", "avg_fitness", "fitness"),
+                    0.0,
+                )
+                ld_val = _pick_metric(
+                    item,
+                    ("best_ld", "best_finesse", "ld", "L/D", "finesse", "max_ld"),
+                    0.0,
+                )
+                gens.append(int(round(gen_raw)))
+                mean_fit.append(mean_val)
+                best_lds.append(ld_val)
+            elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+                if len(item) >= 3:
+                    gens.append(int(round(_finite_float(item[0], float(idx + 1)))))
+                    mean_fit.append(_finite_float(item[1], 0.0))
+                    best_lds.append(_finite_float(item[2], 0.0))
+                elif len(item) == 2:
+                    gens.append(idx + 1)
+                    mean_fit.append(_finite_float(item[0], 0.0))
+                    best_lds.append(_finite_float(item[1], 0.0))
+                elif len(item) == 1:
+                    val = _finite_float(item[0], 0.0)
+                    gens.append(idx + 1)
+                    mean_fit.append(val)
+                    best_lds.append(val)
+            else:
+                val = _finite_float(item, 0.0)
+                gens.append(idx + 1)
+                mean_fit.append(val)
+                best_lds.append(val)
+
+        self.set_convergence_history(gens, mean_fit, best_lds)
+
     # ------------------------------------------------------------------ #
     # Front de Pareto & Rétrolien 2D -> 3D
     # ------------------------------------------------------------------ #
@@ -236,12 +298,20 @@ class AnalyticsDrawer(QFrame):
         if isinstance(raw_x, (list, tuple, np.ndarray)) and len(raw_x) == len(smooth_keys):
             return [float(v) for v in raw_x]
 
+        key_aliases: dict[str, tuple[str, ...]] = {
+            "span": ("span", "span_m", "b"),
+            "c0": ("c0", "chord_root", "root_chord"),
+            "sweep_inner": ("sweep_inner", "sweep"),
+            "sweep_outer": ("sweep_outer", "sweep"),
+            "tw_tip": ("tw_tip", "twist_tip", "twist"),
+        }
         base = [float(v) for v in default_vector("smooth")]
         for idx, k in enumerate(smooth_keys):
-            if k in rec and rec[k] is not None:
-                base[idx] = _finite_float(rec[k], base[idx])
-            elif k == "span" and "span_m" in rec and rec["span_m"] is not None:
-                base[idx] = _finite_float(rec["span_m"], base[idx])
+            aliases = key_aliases.get(k, (k,))
+            for alias in aliases:
+                if alias in rec and rec[alias] is not None:
+                    base[idx] = _finite_float(rec[alias], base[idx])
+                    break
         return base
 
     def set_pareto_candidates(self, candidates: Sequence[Mapping[str, Any]]) -> None:
@@ -252,11 +322,16 @@ class AnalyticsDrawer(QFrame):
         self.active_candidate_index = None
         self._refresh_pareto_scatter()
 
+    def update_pareto_front(self, candidates: Sequence[Mapping[str, Any]]) -> None:
+        """Update the 2D Pareto front scatter plot from a list of candidate dicts."""
+        self.set_pareto_candidates(candidates)
+
     def _candidate_xy(self, rec: Mapping[str, Any], axes_mode: str) -> tuple[float, float]:
-        cl = _finite_float(rec.get("CL_cruise", rec.get("cl_vlm", rec.get("cl", 0.45))), 0.45)
-        cd = _finite_float(rec.get("CD", rec.get("cd_vlm", rec.get("cd", 0.02))), 0.02)
-        mass = _finite_float(rec.get("mass_kg", rec.get("mass", 2.0)), 2.0)
-        ld = _finite_float(rec.get("finesse", rec.get("ld")), cl / max(cd, 1e-6))
+        cl = _pick_metric(rec, ("CL_cruise", "CL", "cl_vlm", "cl_cfd", "cl"), 0.45)
+        cd = _pick_metric(rec, ("CD", "cd_vlm", "cd_cfd", "cd"), 0.02)
+        mass = _pick_metric(rec, ("mass_kg", "m_tot", "mass"), 2.0)
+        ld_default = cl / max(cd, 1e-6)
+        ld = _pick_metric(rec, ("finesse", "L/D", "ld", "best_ld"), ld_default)
         if axes_mode == "Masse vs L/D":
             return (mass, ld)
         return (cd, cl)
@@ -306,18 +381,24 @@ class AnalyticsDrawer(QFrame):
         scene_pt = self.pareto_plot.getPlotItem().vb.mapViewToScene(QPointF(px, py))
         return self.pareto_plot.mapFromScene(scene_pt)
 
-    def activate_candidate(self, index: int, *, hover: bool = False) -> list[float] | None:
+    def activate_candidate(self, index: int, *, hover: bool = False) -> dict[str, Any] | None:
         """Activate a candidate by index and emit 2D -> 3D synchronization signals."""
         if not (0 <= index < len(self._candidates)):
             return None
         self.active_candidate_index = index
         rec = dict(self._candidates[index])
         vec = list(self._candidate_vectors[index])
-        cid = str(rec.get("id") or rec.get("design_id") or f"#{index + 1:03d}")
-        span_val = vec[0] if vec else 0.0
-        cl = _finite_float(rec.get("CL_cruise", rec.get("cl_vlm", rec.get("cl", 0.0))), 0.0)
-        cd = _finite_float(rec.get("CD", rec.get("cd_vlm", rec.get("cd", 0.0))), 0.0)
-        ld = _finite_float(rec.get("finesse", rec.get("ld")), cl / max(cd, 1e-6))
+        payload: dict[str, Any] = dict(rec)
+        payload["x"] = vec
+        if vec:
+            payload.setdefault("span", float(vec[0]))
+
+        cid = str(payload.get("id") or payload.get("design_id") or f"#{index + 1:03d}")
+        span_val = float(vec[0]) if vec else _pick_metric(payload, ("span", "span_m", "b"), 0.0)
+        cl = _pick_metric(payload, ("CL_cruise", "CL", "cl_vlm", "cl_cfd", "cl"), 0.0)
+        cd = _pick_metric(payload, ("CD", "cd_vlm", "cd_cfd", "cd"), 0.0)
+        ld_default = cl / max(cd, 1e-6) if cd > 0.0 else 0.0
+        ld = _pick_metric(payload, ("finesse", "L/D", "ld", "best_ld"), ld_default)
 
         self.lbl_active_candidate.setText(
             f"Candidat {cid} | Envergure: {span_val:.2f} m | CL: {cl:.3f} | CD: {cd:.4f} | L/D: {ld:.2f}"
@@ -328,12 +409,12 @@ class AnalyticsDrawer(QFrame):
         )
 
         if hover:
-            self.candidateHovered.emit(vec)
+            self.candidateHovered.emit(payload)
         else:
-            self.candidateSelected.emit(vec)
+            self.candidateSelected.emit(payload)
         self.paretoCandidateTriggered.emit(vec)
-        self.candidateRecordActivated.emit(rec)
-        return vec
+        self.candidateRecordActivated.emit(payload)
+        return payload
 
     def _on_scatter_hovered(self, _scatter: Any, points: list[Any], *_args: Any) -> None:
         if not points:

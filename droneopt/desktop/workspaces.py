@@ -34,7 +34,6 @@ from droneopt.config import JobConfig, decode, planform
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
 from droneopt.desktop.editors.properties_editor import PropertiesEditor
-from droneopt.desktop.editors.viewport_3d_studio import SHADING_MODES, Viewport3DStudio
 from droneopt.desktop.theme_blender import apply_blender_theme, blender_icon
 from droneopt.service import (
     DEFAULT_MIN_TE_THICKNESS,
@@ -45,6 +44,7 @@ from droneopt.service import (
     validate_mesh,
 )
 
+SHADING_MODES: tuple[str, ...] = ("Wireframe", "Solid Clay", "X-Ray", "CFD Physics")
 WORKSPACES: tuple[str, ...] = ("Modeling", "Optimization", "CFD Tunnel", "Export & Fab")
 
 WORKSPACE_RATIOS: dict[str, tuple[float, float]] = {
@@ -251,9 +251,14 @@ class DetachablePanelHost(QFrame):
         hdr_layout.addWidget(self.lbl_title)
         hdr_layout.addStretch(1)
 
-        self.btn_detach = QPushButton("↗", self.header_frame)
+        self.btn_detach = QPushButton(self.header_frame)
         self.btn_detach.setFixedSize(18, 18)
         self.btn_detach.setToolTip("Détacher / Réintégrer ce panneau (Ctrl + Clic)")
+        ico = blender_icon("fa5s.external-link-alt", "#CCCCCC")
+        if not ico.isNull():
+            self.btn_detach.setIcon(ico)
+        else:
+            self.btn_detach.setText("↗")
         self.btn_detach.clicked.connect(self.toggle_detach)
         hdr_layout.addWidget(self.btn_detach)
 
@@ -529,6 +534,7 @@ class StudioWorkspaceManager(QWidget):
 
     workspaceChanged = Signal(str)
     pareto3dUpdated = Signal(object)
+    probePointReceived = Signal(dict)
 
     def __init__(
         self,
@@ -536,6 +542,7 @@ class StudioWorkspaceManager(QWidget):
         parent: QWidget | None = None,
         *,
         dark_mode: bool = True,
+        viewport: QWidget | None = None,
     ) -> None:
         """Construct the multi-workspace Blender studio shell and wire all cross-editor signals."""
         super().__init__(parent)
@@ -546,6 +553,7 @@ class StudioWorkspaceManager(QWidget):
         self._job: JobConfig = job if job is not None else JobConfig()
         self._active_workspace: str = "Modeling"
         self._hosts_by_name: dict[str, DetachablePanelHost] = {}
+        self.last_probe_point: dict[str, Any] | None = None
 
         apply_blender_theme(self, dark_mode=self._dark_mode)
 
@@ -569,7 +577,15 @@ class StudioWorkspaceManager(QWidget):
         self.center_splitter.setObjectName("WorkspaceCenterSplitter")
         self.center_splitter.setHandleWidth(2)
 
-        self.viewport_studio = Viewport3DStudio(self._job, self.center_splitter, dark_mode=self._dark_mode)
+        if viewport is not None:
+            self.viewport_studio: Any = viewport
+        else:
+            from droneopt.desktop.editors import viewport_3d_studio as _vp_mod
+
+            vp_cls = getattr(_vp_mod, "AerodynamicViewportStudio", None) or getattr(
+                _vp_mod, "Viewport3DStudio"
+            )
+            self.viewport_studio = vp_cls(self._job, self.center_splitter, dark_mode=self._dark_mode)
         self.viewport_studio.setMinimumWidth(200)
         self.center_splitter.addWidget(self.viewport_studio)
 
@@ -667,55 +683,118 @@ class StudioWorkspaceManager(QWidget):
         self.outliner_editor.visibilityChanged.connect(self._on_outliner_visibility_changed)
         self.outliner_editor.wireframeToggled.connect(self._on_outliner_wireframe_toggled)
 
-        self.top_bar.shadingSelected.connect(self.viewport_studio.set_shading_mode)
-        self.viewport_studio.shadingModeChanged.connect(self.top_bar.set_active_shading)
+        set_shading = getattr(self.viewport_studio, "set_shading_mode", None)
+        if callable(set_shading):
+            self.top_bar.shadingSelected.connect(set_shading)
 
-        self.analytics_drawer.paretoCandidateTriggered.connect(self._on_pareto_candidate_triggered)
-        self.analytics_drawer.candidateRecordActivated.connect(self._on_pareto_record_activated)
+        shading_sig = getattr(self.viewport_studio, "shadingModeChanged", None)
+        if shading_sig is not None and hasattr(shading_sig, "connect"):
+            shading_sig.connect(self.top_bar.set_active_shading)
+
+        probe_sig = getattr(self.viewport_studio, "probePointSelected", None)
+        if probe_sig is not None and hasattr(probe_sig, "connect"):
+            probe_sig.connect(self._on_viewport_probe_selected)
+
+        self.combo_tunnel_scalar.currentTextChanged.connect(self._on_tunnel_scalar_changed)
+
+        self.analytics_drawer.candidateHovered.connect(self._on_pareto_candidate_activated)
+        self.analytics_drawer.candidateSelected.connect(self._on_pareto_candidate_activated)
 
         for host in self._hosts_by_name.values():
             host.detachedChanged.connect(lambda _detached: self._apply_splitter_ratios(self._active_workspace))
 
+    def _on_viewport_probe_selected(self, payload: Mapping[str, Any]) -> None:
+        self.last_probe_point = dict(payload)
+        self.probePointReceived.emit(dict(payload))
+
+    def _on_tunnel_scalar_changed(self, scalar_name: str) -> None:
+        combo = getattr(self.viewport_studio, "combo_scalar", None)
+        if combo is not None and hasattr(combo, "setCurrentText"):
+            combo.setCurrentText(scalar_name)
+        set_shading = getattr(self.viewport_studio, "set_shading_mode", None)
+        if callable(set_shading) and self._active_workspace == "CFD Tunnel":
+            set_shading("CFD Physics")
+
     def _on_job_edited(self, updated_job: JobConfig) -> None:
         self._job = updated_job
-        self.viewport_studio.set_job_config(updated_job, reset_camera=False)
+        set_job = getattr(self.viewport_studio, "set_job_config", None)
+        if callable(set_job):
+            set_job(updated_job, reset_camera=False)
+        else:
+            loader = getattr(self.viewport_studio, "load_candidate_geometry", None)
+            if callable(loader):
+                loader({"x": [float(v) for v in updated_job.start()], "name": updated_job.name})
         self.outliner_editor.populate_from_job(updated_job)
         self.export_panel.set_job_config(updated_job)
 
     def _on_outliner_visibility_changed(self, item_key: str, visible: bool) -> None:
         actor_map = {
-            "wing_surfaces": self.viewport_studio.main_surface_actor,
-            "internal_structure": self.viewport_studio.internal_spars_actor,
-            "cg_markers": self.viewport_studio.cg_actor,
-            "prop_blades": self.viewport_studio.propeller_actor,
+            "wing_surfaces": getattr(self.viewport_studio, "main_surface_actor", None),
+            "internal_structure": getattr(self.viewport_studio, "internal_spars_actor", None),
+            "cg_markers": getattr(self.viewport_studio, "cg_actor", None),
+            "prop_blades": getattr(self.viewport_studio, "propeller_actor", None),
         }
         actor = actor_map.get(item_key)
         if actor is not None and hasattr(actor, "SetVisibility"):
             actor.SetVisibility(bool(visible))
-            if self.viewport_studio.plotter is not None:
-                self.viewport_studio.plotter.render()
+            plotter = getattr(self.viewport_studio, "plotter", None)
+            if plotter is not None and hasattr(plotter, "render"):
+                plotter.render()
 
     def _on_outliner_wireframe_toggled(self, item_key: str, wireframe: bool) -> None:
-        if item_key == "wing_surfaces" and self.viewport_studio.main_surface_actor is not None:
-            prop = self.viewport_studio.main_surface_actor.GetProperty()
+        main_actor = getattr(self.viewport_studio, "main_surface_actor", None)
+        if item_key == "wing_surfaces" and main_actor is not None:
+            prop = main_actor.GetProperty()
             if wireframe:
                 prop.SetRepresentationToWireframe()
             else:
                 prop.SetRepresentationToSurface()
-            if self.viewport_studio.plotter is not None:
-                self.viewport_studio.plotter.render()
+            plotter = getattr(self.viewport_studio, "plotter", None)
+            if plotter is not None and hasattr(plotter, "render"):
+                plotter.render()
 
-    def _on_pareto_candidate_triggered(self, dna_vector: Sequence[float]) -> None:
-        idx = self.analytics_drawer.active_candidate_index
-        metrics: Mapping[str, Any] | None = None
-        if idx is not None and 0 <= idx < len(self.analytics_drawer._candidates):
-            metrics = self.analytics_drawer._candidates[idx]
-        self.viewport_studio.update_from_vector(dna_vector, self._job, metrics=metrics)
-        self.pareto3dUpdated.emit(list(dna_vector))
+    def _on_pareto_candidate_activated(self, candidate: Mapping[str, Any]) -> None:
+        payload = dict(candidate)
+        raw_x = payload.get("x", payload.get("vector"))
+        dna_vec = (
+            [float(v) for v in raw_x]
+            if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes))
+            else []
+        )
 
-    def _on_pareto_record_activated(self, _rec: dict[str, Any]) -> None:
-        # Ensure latest metrics propagate even if vector was updated first
-        pass
+        loader = getattr(self.viewport_studio, "load_candidate_geometry", None)
+        if callable(loader):
+            loader(payload)
+        else:
+            updater = getattr(self.viewport_studio, "update_from_vector", None)
+            if callable(updater) and dna_vec:
+                updater(dna_vec, self._job, metrics=payload)
+            else:
+                hud_updater = getattr(self.viewport_studio, "update_hud_metrics", None)
+                if callable(hud_updater):
+                    hud_updater(payload)
+
+        self.pareto3dUpdated.emit(payload)
+
+    def _set_viewport_panel_visible(self, panel_attr: str, toggle_method: str, visible: bool) -> None:
+        """Safely synchronize a viewport T/N panel visibility via duck-typing."""
+        panel = getattr(self.viewport_studio, panel_attr, None)
+        toggle_fn = getattr(self.viewport_studio, toggle_method, None)
+
+        if panel is not None and hasattr(panel, "isHidden") and hasattr(panel, "setVisible"):
+            current_vis = not bool(panel.isHidden())
+            if current_vis != visible:
+                if callable(toggle_fn):
+                    toggle_fn()
+                if (not bool(panel.isHidden())) != visible:
+                    panel.setVisible(visible)
+            return
+
+        state_attr = f"{panel_attr}_visible"
+        if hasattr(self.viewport_studio, state_attr):
+            current_vis = bool(getattr(self.viewport_studio, state_attr))
+            if current_vis != visible and callable(toggle_fn):
+                toggle_fn()
 
     def _apply_splitter_ratios(self, workspace_name: str) -> tuple[int, int]:
         r_left, r_right = WORKSPACE_RATIOS[workspace_name]
@@ -749,14 +828,12 @@ class StudioWorkspaceManager(QWidget):
         in_cfd = norm == "CFD Tunnel"
         self.cfd_drawer_host.setVisible(in_cfd)
         if in_cfd:
-            self.viewport_studio.t_panel.setVisible(True)
-            self.viewport_studio.n_panel.setVisible(False)
+            self._set_viewport_panel_visible("t_panel", "toggle_t_panel", True)
+            self._set_viewport_panel_visible("n_panel", "toggle_n_panel", False)
             total_h = max(600, sum(self.center_splitter.sizes()) or self.height())
             self.center_splitter.setSizes([int(round(0.78 * total_h)), int(round(0.22 * total_h))])
-        elif norm == "Modeling":
-            self.viewport_studio.n_panel.setVisible(False)
         else:
-            self.viewport_studio.n_panel.setVisible(False)
+            self._set_viewport_panel_visible("n_panel", "toggle_n_panel", False)
 
         sizes = self._apply_splitter_ratios(norm)
         self.workspaceChanged.emit(norm)
@@ -795,7 +872,9 @@ class StudioWorkspaceManager(QWidget):
         for host in self._hosts_by_name.values():
             if host.is_detached:
                 host.reattach()
-        self.viewport_studio.close_resources()
+        close_fn = getattr(self.viewport_studio, "close_resources", None)
+        if callable(close_fn):
+            close_fn()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Release studio resources cleanly on window close."""
