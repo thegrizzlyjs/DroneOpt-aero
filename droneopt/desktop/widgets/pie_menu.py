@@ -65,6 +65,13 @@ class PieMenuOverlay(QWidget):
         self.setFocus()
         self.update()
 
+    def mode_for_point(self, mouse_pos: QPoint) -> str | None:
+        """Return shading mode name for local widget coordinates, or None outside active ring."""
+        idx = self._get_quadrant_under_mouse(mouse_pos)
+        if 0 <= idx < len(self.MODES):
+            return self.MODES[idx][0]
+        return None
+
     def _get_quadrant_under_mouse(self, mouse_pos: QPoint) -> int:
         """Map local widget coordinates to quadrant index 0..3, or -1 outside active ring."""
         dx = float(mouse_pos.x() - self._center.x())
