@@ -7,6 +7,8 @@ from typing import Any
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QWidget
 
+from droneopt.desktop.platform_graphics import platform_font_family, platform_font_size_px
+
 
 @dataclass(frozen=True)
 class BlenderThemeTokens:
@@ -96,9 +98,42 @@ BLENDER_LIGHT_TOKENS = BlenderThemeTokens(
 )
 
 
-def get_blender_tokens(dark_mode: bool = True) -> BlenderThemeTokens:
-    """Return active Blender 4.x studio theme tokens."""
-    return BLENDER_DARK_TOKENS if dark_mode else BLENDER_LIGHT_TOKENS
+def get_blender_tokens(
+    dark_mode: bool = True,
+    *,
+    platform_name: str | None = None,
+) -> BlenderThemeTokens:
+    """Return active Blender 4.x studio theme tokens with OS-calibrated typography."""
+    base = BLENDER_DARK_TOKENS if dark_mode else BLENDER_LIGHT_TOKENS
+    if platform_name is None:
+        return base
+    return BlenderThemeTokens(
+        name=base.name,
+        viewport_bg_bottom=base.viewport_bg_bottom,
+        viewport_bg_top=base.viewport_bg_top,
+        grid_line=base.grid_line,
+        axis_x=base.axis_x,
+        axis_y=base.axis_y,
+        axis_z=base.axis_z,
+        bg_editor=base.bg_editor,
+        bg_header=base.bg_header,
+        bg_input=base.bg_input,
+        splitter_bg=base.splitter_bg,
+        bg_hover=base.bg_hover,
+        accent_focus=base.accent_focus,
+        accent_active=base.accent_active,
+        text_primary=base.text_primary,
+        text_secondary=base.text_secondary,
+        border=base.border,
+        border_hover=base.border_hover,
+        status_ok=base.status_ok,
+        status_warn=base.status_warn,
+        status_error=base.status_error,
+        font_family=platform_font_family(platform_name),
+        font_size_pt=base.font_size_pt,
+        font_size_px=platform_font_size_px(platform_name),
+        radius_px=base.radius_px,
+    )
 
 
 def blender_icon(icon_name: str, color: str = "#CCCCCC") -> QIcon:
@@ -112,17 +147,23 @@ def blender_icon(icon_name: str, color: str = "#CCCCCC") -> QIcon:
         return QIcon()
 
 
-def build_blender_stylesheet(dark_mode: bool = True) -> str:
+def build_blender_stylesheet(
+    dark_mode: bool = True,
+    *,
+    platform_name: str | None = None,
+) -> str:
     """Build the global Blender 4.x QSS stylesheet with 2 px splitters and 4 px corners."""
-    t = get_blender_tokens(dark_mode)
+    t = get_blender_tokens(dark_mode, platform_name=platform_name)
+    font_family = platform_font_family(platform_name)
+    font_size_px = platform_font_size_px(platform_name) if platform_name is not None else t.font_size_px
     marker = "dark" if dark_mode else "light"
     r = t.radius_px
     return f"""/* droneopt-blender-theme: {marker} */
 QMainWindow, QWidget {{
     background-color: {t.bg_editor};
     color: {t.text_primary};
-    font-family: {t.font_family};
-    font-size: {t.font_size_px}px;
+    font-family: {font_family};
+    font-size: {font_size_px}px;
 }}
 
 QFrame[blenderEditor="true"] {{
@@ -355,10 +396,15 @@ def _sync_pyqtgraph_blender_theme(tokens: BlenderThemeTokens) -> None:
     pg.setConfigOption("antialias", True)
 
 
-def apply_blender_theme(target: QApplication | QWidget | Any, dark_mode: bool = True) -> str:
+def apply_blender_theme(
+    target: QApplication | QWidget | Any,
+    dark_mode: bool = True,
+    *,
+    platform_name: str | None = None,
+) -> str:
     """Apply the Blender 4.x QSS stylesheet to a QApplication or root widget."""
-    tokens = get_blender_tokens(dark_mode=dark_mode)
-    qss = build_blender_stylesheet(dark_mode=dark_mode)
+    tokens = get_blender_tokens(dark_mode=dark_mode, platform_name=platform_name)
+    qss = build_blender_stylesheet(dark_mode=dark_mode, platform_name=platform_name)
     if target is not None:
         if hasattr(target, "setProperty"):
             target.setProperty("dark_mode", bool(dark_mode))

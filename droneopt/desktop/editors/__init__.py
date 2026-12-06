@@ -12,6 +12,7 @@ from __future__ import annotations
 from .analytics_drawer import AnalyticsDrawer
 from .outliner_editor import OutlinerEditor
 from .properties_editor import PropertiesEditor
+from .timeline_editor import TimelineEditor, TimelineKeyframe
 from .viewport_3d_studio import OrientationGizmoWidget, Viewport3DStudio
 
 __all__ = [
@@ -19,5 +20,7 @@ __all__ = [
     "OrientationGizmoWidget",
     "OutlinerEditor",
     "PropertiesEditor",
+    "TimelineEditor",
+    "TimelineKeyframe",
     "Viewport3DStudio",
 ]

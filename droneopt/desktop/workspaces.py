@@ -34,7 +34,21 @@ from droneopt.config import JobConfig, decode, planform
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
 from droneopt.desktop.editors.properties_editor import PropertiesEditor
+from droneopt.desktop.editors.timeline_editor import (
+    MODE_CFD_PARTICLES,
+    MODE_EVOLUTION,
+    TimelineEditor,
+)
 from droneopt.desktop.theme_blender import apply_blender_theme, blender_icon
+from droneopt.desktop.viewport_3d import is_headless_qt
+from droneopt.desktop.workspace_state import (
+    DEFAULT_SHORTCUTS,
+    MAX_RECENT_PROJECTS,
+    WorkspaceState,
+    default_workspace_state_path,
+    load_workspace_state,
+    save_workspace_state as persist_workspace_state,
+)
 from droneopt.service import (
     DEFAULT_MIN_TE_THICKNESS,
     build_certification_report_markdown,
@@ -534,6 +548,7 @@ class StudioWorkspaceManager(QWidget):
 
     workspaceChanged = Signal(str)
     pareto3dUpdated = Signal(object)
+    timelineMorphUpdated = Signal(dict)
     probePointReceived = Signal(dict)
 
     def __init__(
@@ -543,6 +558,8 @@ class StudioWorkspaceManager(QWidget):
         *,
         dark_mode: bool = True,
         viewport: QWidget | None = None,
+        state_path: Path | str | None = None,
+        auto_persist_state: bool | None = None,
     ) -> None:
         """Construct the multi-workspace Blender studio shell and wire all cross-editor signals."""
         super().__init__(parent)
@@ -554,6 +571,23 @@ class StudioWorkspaceManager(QWidget):
         self._active_workspace: str = "Modeling"
         self._hosts_by_name: dict[str, DetachablePanelHost] = {}
         self.last_probe_point: dict[str, Any] | None = None
+
+        self._state_path: Path = (
+            Path(state_path) if state_path is not None else default_workspace_state_path()
+        )
+        if auto_persist_state is None:
+            self._auto_persist_state: bool = (state_path is not None) or (
+                not is_headless_qt() and "PYTEST_CURRENT_TEST" not in os.environ
+            )
+        else:
+            self._auto_persist_state = bool(auto_persist_state)
+        self._used_state_fallback: bool = False
+        self._resources_closed: bool = False
+        self._custom_shortcuts: dict[str, str] = dict(DEFAULT_SHORTCUTS)
+        self._recent_projects: list[str] = []
+        self._t_panel_width: int = 42
+        self._n_panel_width: int = 220
+        self._last_splitter_sizes: dict[str, list[int]] = WorkspaceState.factory_defaults().splitters
 
         apply_blender_theme(self, dark_mode=self._dark_mode)
 
@@ -652,6 +686,10 @@ class StudioWorkspaceManager(QWidget):
         self.main_splitter.addWidget(self.right_stack)
         root.addWidget(self.main_splitter, stretch=1)
 
+        # -- Dope Sheet / Timeline Interactive (95 px) ------------------- #
+        self.timeline_editor = TimelineEditor(self)
+        root.addWidget(self.timeline_editor)
+
         self._hosts_by_name = {
             "outliner": self.outliner_host,
             "properties": self.properties_host,
@@ -665,7 +703,10 @@ class StudioWorkspaceManager(QWidget):
         self._telemetry_timer.timeout.connect(self.top_bar.refresh_telemetry)
 
         self._wire_cross_editors()
-        self.set_workspace("Modeling")
+        if self._auto_persist_state:
+            self.restore_workspace_state()
+        else:
+            self.set_workspace("Modeling")
 
     @property
     def active_workspace(self) -> str:
@@ -676,6 +717,51 @@ class StudioWorkspaceManager(QWidget):
     def job_config(self) -> JobConfig:
         """Return active JobConfig across all studio editors."""
         return self._job
+
+    @property
+    def state_path(self) -> Path:
+        """Return target JSON path for workspace state persistence."""
+        return self._state_path
+
+    @property
+    def used_state_fallback(self) -> bool:
+        """Return True when last workspace state restore fell back to factory defaults."""
+        return self._used_state_fallback
+
+    @property
+    def custom_shortcuts(self) -> dict[str, str]:
+        """Return configured studio keyboard shortcuts."""
+        return dict(self._custom_shortcuts)
+
+    def set_custom_shortcut(self, action: str, key_sequence: str) -> None:
+        """Assign a custom keyboard shortcut for a studio action."""
+        act = str(action).strip()
+        seq = str(key_sequence).strip()
+        if act and seq:
+            self._custom_shortcuts[act] = seq
+
+    def reset_custom_shortcuts(self) -> None:
+        """Restore default studio keyboard shortcuts."""
+        self._custom_shortcuts = dict(DEFAULT_SHORTCUTS)
+
+    @property
+    def recent_projects(self) -> list[str]:
+        """Return recently explored project file paths (most recent first)."""
+        return list(self._recent_projects)
+
+    def add_recent_project(self, project_path: Path | str) -> list[str]:
+        """Record a project file path at the front of the deduplicated MRU history."""
+        cleaned = str(project_path).strip()
+        if not cleaned:
+            return list(self._recent_projects)
+        self._recent_projects = [p for p in self._recent_projects if p != cleaned]
+        self._recent_projects.insert(0, cleaned)
+        self._recent_projects = self._recent_projects[:MAX_RECENT_PROJECTS]
+        return list(self._recent_projects)
+
+    def clear_recent_projects(self) -> None:
+        """Clear the recently opened projects list."""
+        self._recent_projects.clear()
 
     def _wire_cross_editors(self) -> None:
         self.properties_editor.bind_outliner(self.outliner_editor)
@@ -699,6 +785,9 @@ class StudioWorkspaceManager(QWidget):
 
         self.analytics_drawer.candidateHovered.connect(self._on_pareto_candidate_activated)
         self.analytics_drawer.candidateSelected.connect(self._on_pareto_candidate_activated)
+
+        self.timeline_editor.geometryMorphRequested.connect(self._on_timeline_geometry_morph)
+        self.timeline_editor.cfdParticlePayloadRequested.connect(self._on_timeline_cfd_particles)
 
         for host in self._hosts_by_name.values():
             host.detachedChanged.connect(lambda _detached: self._apply_splitter_ratios(self._active_workspace))
@@ -753,7 +842,7 @@ class StudioWorkspaceManager(QWidget):
             if plotter is not None and hasattr(plotter, "render"):
                 plotter.render()
 
-    def _on_pareto_candidate_activated(self, candidate: Mapping[str, Any]) -> None:
+    def _dispatch_candidate_to_viewport(self, candidate: Mapping[str, Any]) -> dict[str, Any]:
         payload = dict(candidate)
         raw_x = payload.get("x", payload.get("vector"))
         dna_vec = (
@@ -773,8 +862,18 @@ class StudioWorkspaceManager(QWidget):
                 hud_updater = getattr(self.viewport_studio, "update_hud_metrics", None)
                 if callable(hud_updater):
                     hud_updater(payload)
+        return payload
 
+    def _on_pareto_candidate_activated(self, candidate: Mapping[str, Any]) -> None:
+        payload = self._dispatch_candidate_to_viewport(candidate)
         self.pareto3dUpdated.emit(payload)
+
+    def _on_timeline_geometry_morph(self, payload: Mapping[str, Any]) -> None:
+        dispatched = self._dispatch_candidate_to_viewport(payload)
+        self.timelineMorphUpdated.emit(dispatched)
+
+    def _on_timeline_cfd_particles(self, payload: Mapping[str, Any]) -> None:
+        TimelineEditor.dispatch_cfd_particle_step(self.viewport_studio, payload)
 
     def _set_viewport_panel_visible(self, panel_attr: str, toggle_method: str, visible: bool) -> None:
         """Safely synchronize a viewport T/N panel visibility via duck-typing."""
@@ -827,6 +926,7 @@ class StudioWorkspaceManager(QWidget):
 
         in_cfd = norm == "CFD Tunnel"
         self.cfd_drawer_host.setVisible(in_cfd)
+        self.timeline_editor.set_mode(MODE_CFD_PARTICLES if in_cfd else MODE_EVOLUTION)
         if in_cfd:
             self._set_viewport_panel_visible("t_panel", "toggle_t_panel", True)
             self._set_viewport_panel_visible("n_panel", "toggle_n_panel", False)
@@ -865,8 +965,173 @@ class StudioWorkspaceManager(QWidget):
         self._apply_splitter_ratios(self._active_workspace)
         return widget
 
+    def _read_viewport_panel_state(
+        self,
+        panel_attr: str,
+        width_attr: str,
+        default_vis: bool,
+        default_width: int,
+    ) -> tuple[bool, int]:
+        """Safely read T/N panel visibility and width from viewport_studio via duck-typing."""
+        panel = getattr(self.viewport_studio, panel_attr, None)
+        stored_w = int(getattr(self, width_attr, default_width))
+        if panel is not None and hasattr(panel, "isHidden"):
+            visible = not bool(panel.isHidden())
+            width = stored_w
+            if hasattr(panel, "minimumWidth") and hasattr(panel, "maximumWidth"):
+                min_w = int(panel.minimumWidth())
+                max_w = int(panel.maximumWidth())
+                if 0 < min_w == max_w < 10000:
+                    width = max_w
+                elif visible and self.isVisible() and hasattr(panel, "width") and int(panel.width()) > 0:
+                    width = int(panel.width())
+            elif visible and self.isVisible() and hasattr(panel, "width") and int(panel.width()) > 0:
+                width = int(panel.width())
+            return (visible, width)
+
+        state_attr = f"{panel_attr}_visible"
+        visible = bool(getattr(self.viewport_studio, state_attr, default_vis))
+        return (visible, stored_w)
+
+    def _apply_viewport_panel_width(self, panel_attr: str, width_attr: str, width: int) -> None:
+        """Apply persisted T/N panel width safely via duck-typing."""
+        setattr(self, width_attr, int(width))
+        panel = getattr(self.viewport_studio, panel_attr, None)
+        if panel is not None and hasattr(panel, "setFixedWidth"):
+            panel.setFixedWidth(int(width))
+            reposition = getattr(self.viewport_studio, "_reposition_overlays", None)
+            if callable(reposition):
+                reposition()
+
+    def _read_splitter_sizes(self, name: str, splitter: QSplitter | None) -> list[int]:
+        """Read positive QSplitter pane sizes, falling back to last known valid sizes."""
+        if splitter is not None:
+            sizes = [int(s) for s in splitter.sizes()]
+            if len(sizes) >= 2 and sum(sizes) > 0 and all(s > 0 for s in sizes):
+                self._last_splitter_sizes[name] = sizes
+                return sizes
+        return list(self._last_splitter_sizes.get(name, [100, 100]))
+
+    def capture_workspace_state(self) -> WorkspaceState:
+        """Capture current QSplitter ratios, T/N panel geometry, shading, shortcuts, and MRU."""
+        splitters = {
+            "main_splitter": self._read_splitter_sizes("main_splitter", self.main_splitter),
+            "center_splitter": self._read_splitter_sizes("center_splitter", self.center_splitter),
+            "modeling_right_splitter": self._read_splitter_sizes(
+                "modeling_right_splitter", self.modeling_right_splitter
+            ),
+            "analytics_plots_splitter": self._read_splitter_sizes(
+                "analytics_plots_splitter",
+                getattr(self.analytics_drawer, "plots_splitter", None),
+            ),
+        }
+        t_vis, t_width = self._read_viewport_panel_state("t_panel", "_t_panel_width", True, 42)
+        n_vis, n_width = self._read_viewport_panel_state("n_panel", "_n_panel_width", False, 220)
+
+        shading_mode = str(getattr(self.viewport_studio, "shading_mode", "Solid Clay"))
+        if shading_mode not in ("Wireframe", "Solid Clay", "X-Ray", "CFD Physics"):
+            shading_mode = "Solid Clay"
+
+        cfd_field = str(
+            getattr(self.viewport_studio, "active_cfd_field", "")
+            or self.combo_tunnel_scalar.currentText()
+            or "Cp"
+        )
+
+        win_w = max(900, int(self.width()))
+        win_h = max(560, int(self.height()))
+        return WorkspaceState(
+            active_workspace=self._active_workspace,
+            dark_mode=self._dark_mode,
+            window_size=(win_w, win_h),
+            splitters=splitters,
+            t_panel_visible=t_vis,
+            t_panel_width=t_width,
+            n_panel_visible=n_vis,
+            n_panel_width=n_width,
+            shading_mode=shading_mode,
+            cfd_scalar_field=cfd_field,
+            custom_shortcuts=dict(self._custom_shortcuts),
+            recent_projects=list(self._recent_projects),
+        )
+
+    def apply_workspace_state(self, state: WorkspaceState) -> None:
+        """Restore a validated ``WorkspaceState`` cleanly across all editors and splitters."""
+        self._custom_shortcuts = dict(state.custom_shortcuts)
+        self._recent_projects = list(state.recent_projects)
+        self._last_splitter_sizes = {k: list(v) for k, v in state.splitters.items()}
+
+        if bool(state.dark_mode) != self._dark_mode:
+            self._dark_mode = bool(state.dark_mode)
+            apply_blender_theme(self, dark_mode=self._dark_mode)
+
+        self.resize(int(state.window_size[0]), int(state.window_size[1]))
+        self.set_workspace(state.active_workspace)
+
+        self._apply_viewport_panel_width("t_panel", "_t_panel_width", state.t_panel_width)
+        self._apply_viewport_panel_width("n_panel", "_n_panel_width", state.n_panel_width)
+        self._set_viewport_panel_visible("t_panel", "toggle_t_panel", state.t_panel_visible)
+        self._set_viewport_panel_visible("n_panel", "toggle_n_panel", state.n_panel_visible)
+
+        set_shading = getattr(self.viewport_studio, "set_shading_mode", None)
+        if callable(set_shading):
+            try:
+                set_shading(state.shading_mode)
+            except Exception:  # noqa: BLE001
+                pass
+        self.top_bar.set_active_shading(state.shading_mode)
+
+        set_cfd_field = getattr(self.viewport_studio, "set_cfd_scalar_field", None)
+        if callable(set_cfd_field) and state.cfd_scalar_field:
+            try:
+                set_cfd_field(state.cfd_scalar_field)
+            except Exception:  # noqa: BLE001
+                pass
+
+        splitter_map: dict[str, QSplitter | None] = {
+            "main_splitter": self.main_splitter,
+            "center_splitter": self.center_splitter,
+            "modeling_right_splitter": self.modeling_right_splitter,
+            "analytics_plots_splitter": getattr(self.analytics_drawer, "plots_splitter", None),
+        }
+        for sp_name, sp_widget in splitter_map.items():
+            sizes = state.splitters.get(sp_name)
+            if (
+                sp_widget is not None
+                and isinstance(sizes, list)
+                and len(sizes) == sp_widget.count()
+                and all(s > 0 for s in sizes)
+            ):
+                sp_widget.setSizes([int(s) for s in sizes])
+
+    def save_workspace_state(self, path: Path | str | None = None) -> Path:
+        """Persist current workspace layout, T/N geometry, shading, shortcuts, and MRU to JSON."""
+        target = Path(path) if path is not None else self._state_path
+        state = self.capture_workspace_state()
+        return persist_workspace_state(state, target)
+
+    def restore_workspace_state(
+        self,
+        path: Path | str | None = None,
+    ) -> tuple[WorkspaceState, bool]:
+        """Restore workspace state from JSON, falling back cleanly to factory defaults if invalid."""
+        target = Path(path) if path is not None else self._state_path
+        state, used_fallback = load_workspace_state(target)
+        self._used_state_fallback = used_fallback
+        self.apply_workspace_state(state)
+        return (state, used_fallback)
+
     def close_resources(self) -> None:
-        """Stop timers, close any detached floating windows, and release VTK plotter."""
+        """Persist workspace state, stop timers, reattach floating windows, and release VTK plotter."""
+        if self._resources_closed:
+            return
+        if self._auto_persist_state:
+            try:
+                self.save_workspace_state()
+            except OSError:
+                pass
+        self._resources_closed = True
+        self.timeline_editor.stop()
         if self._telemetry_timer.isActive():
             self._telemetry_timer.stop()
         for host in self._hosts_by_name.values():

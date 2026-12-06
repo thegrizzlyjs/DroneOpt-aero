@@ -1,31 +1,36 @@
 """Point d'entrée exécutable multi-plateforme de l'application desktop native DroneOpt."""
 from __future__ import annotations
 
-import os
 import sys
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from droneopt.desktop.main_window import DroneOptMainWindow
+from droneopt.desktop.platform_graphics import configure_qt_platform_graphics
 from droneopt.desktop.theme import apply_theme
+from droneopt.desktop.theme_blender import apply_blender_theme
+from droneopt.desktop.workspaces import StudioWorkspaceManager
 
 
-def main() -> int:
-    """Configure platform graphics, apply dark industrial theme, and run Qt event loop."""
-    if sys.platform == "darwin":
-        os.environ["QT_MAC_WANTS_LAYER"] = "1"
+def main(argv: list[str] | None = None) -> int:
+    """Configure platform graphics, apply Blender 4.x studio theme, and launch DroneOpt."""
+    args = list(sys.argv if argv is None else argv)
+    use_classic = "--classic" in args
+    qt_args = [a for a in args if a != "--classic"]
 
-    QApplication.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-    )
+    configure_qt_platform_graphics()
 
-    app = QApplication(sys.argv)
+    app = QApplication(qt_args)
     app.setApplicationName("droneopt - Autonomous Wing Studio")
     app.setOrganizationName("DroneOpt Engineering")
 
-    apply_theme(app, dark_mode=True)
-    window = DroneOptMainWindow()
+    if use_classic:
+        apply_theme(app, dark_mode=True)
+        window = DroneOptMainWindow()
+    else:
+        apply_blender_theme(app, dark_mode=True)
+        window = StudioWorkspaceManager(dark_mode=True, auto_persist_state=True)
+
     window.show()
     return int(app.exec())
 

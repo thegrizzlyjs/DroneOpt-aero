@@ -1077,6 +1077,35 @@ class AerodynamicViewportStudio(QWidget):
         self.toolChanged.emit(key)
         return key
 
+    def step_cfd_particles(
+        self,
+        *,
+        phase: float | None = None,
+        delta_phase: float | None = None,
+    ) -> Any:
+        """Advance CFD tracer particles along active (or auto-seeded) SU2/wake streamlines."""
+        if (
+            self.viewport_3d.current_streamlines_raw is None
+            or self.viewport_3d.current_streamlines_raw.n_cells == 0
+        ) and self.viewport_3d.mesh_volume is not None:
+            b = self.viewport_3d.mesh_volume.bounds
+            x_rake = float(b[0] + 0.10 * (b[1] - b[0]))
+            z_mid = 0.5 * float(b[4] + b[5])
+            if getattr(self._job, "propeller", None) is not None and self._job.propeller.enabled:
+                x_rake = float(b[0] + 0.75 * (b[1] - b[0]))
+                z_mid = float(self._job.propeller.z_offset_m)
+            self.viewport_3d.generate_streamlines(
+                seed_point=(x_rake, float(b[2]) * 0.7, z_mid),
+                line_end=(x_rake, float(b[3]) * 0.7, z_mid),
+                source_mode="line",
+                n_points=24,
+            )
+
+        if phase is not None:
+            self.viewport_3d._particle_phase = float(phase) % 1.0
+            return self.viewport_3d.step_particles(delta_phase=0.0)
+        return self.viewport_3d.step_particles(delta_phase=delta_phase)
+
     def measure_distance(
         self,
         p1: tuple[float, float, float],
