@@ -920,9 +920,9 @@ class AerodynamicViewportStudio(QWidget):
             "mass": float(mb.total_mass),
             "sm": sm_est,
         }
-        if metrics:
-            telemetry.update(dict(metrics))
         self.update_hud_metrics(telemetry)
+        if metrics:
+            self.update_hud_metrics(metrics)
         self._update_camera_telemetry()
 
     def load_cfd_results(self, vtu_path: str | Path) -> dict[str, Any]:

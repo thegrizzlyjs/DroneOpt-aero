@@ -444,7 +444,7 @@ def test_load_candidate_geometry_vector_and_flat_params(qtbot) -> None:
     qtbot.waitExposed(studio)
 
     try:
-        # 1. Payload style AnalyticsDrawer (avec 'x' + métriques aéro)
+        # 1. Payload style AnalyticsDrawer (avec 'x' + métriques aéro et alias mass_kg / static_margin_pct)
         vec = [float(v) for v in default_vector("smooth")]
         vec[0] = 2.20  # span
         studio.load_candidate_geometry(
@@ -453,7 +453,9 @@ def test_load_candidate_geometry_vector_and_flat_params(qtbot) -> None:
                 "CL": 0.480,
                 "CD": 0.0240,
                 "L/D": 20.00,
-                "SM": 6.10,
+                "mass_kg": 2.40,
+                "static_margin_pct": 6.20,
+                "area_m2": 0.78,
             }
         )
         QApplication.processEvents()
@@ -462,6 +464,9 @@ def test_load_candidate_geometry_vector_and_flat_params(qtbot) -> None:
         assert mesh_span == pytest.approx(2.20, abs=0.15)
         txt = studio.hud_overlay.to_text()
         assert "Span: 2.20 m" in txt
+        assert "Area: 0.78 m²" in txt
+        assert "Mass: 2.40 kg" in txt
+        assert "SM: 6.20 %" in txt
         assert "CL: 0.480" in txt
         assert "L/D: 20.00" in txt
 
