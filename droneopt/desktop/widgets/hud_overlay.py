@@ -20,6 +20,16 @@ def _to_finite(value: Any) -> float | None:
     return val if math.isfinite(val) else None
 
 
+def _first_finite(data: Mapping[str, Any], keys: tuple[str, ...]) -> float | None:
+    """Return the first finite float found among candidate dictionary keys."""
+    for key in keys:
+        if key in data:
+            val = _to_finite(data[key])
+            if val is not None:
+                return val
+    return None
+
+
 class HudOverlayWidget(QFrame):
     """Semi-transparent Blender-style top-left HUD displaying aerodynamic & mass KPIs."""
 
@@ -83,13 +93,13 @@ class HudOverlayWidget(QFrame):
         """Refresh HUD metric labels from an aircraft or CFD evaluation dictionary."""
         self._telemetry.update(dict(data))
 
-        span = _to_finite(data.get("span", data.get("span_m")))
-        area = _to_finite(data.get("area", data.get("area_m2", data.get("S"))))
-        mass = _to_finite(data.get("mass", data.get("mass_kg", data.get("total_mass_kg"))))
-        sm = _to_finite(data.get("sm", data.get("static_margin_pct")))
-        cl = _to_finite(data.get("cl", data.get("CL_cruise", data.get("CL"))))
-        cd = _to_finite(data.get("cd", data.get("CD")))
-        ld = _to_finite(data.get("ld", data.get("finesse", data.get("L/D"))))
+        span = _first_finite(data, ("b", "span", "span_m"))
+        area = _first_finite(data, ("S", "area", "area_m2", "s_ref"))
+        mass = _first_finite(data, ("m_tot", "m_total", "mass", "mass_kg", "total_mass_kg"))
+        sm = _first_finite(data, ("SM", "sm", "static_margin_pct"))
+        cl = _first_finite(data, ("CL", "cl", "CL_cruise", "cl_cruise"))
+        cd = _first_finite(data, ("CD", "cd", "CD_cruise", "CD_total", "cd_total"))
+        ld = _first_finite(data, ("L/D", "ld", "LD", "L_D", "finesse", "best_ld"))
         if ld is None and cl is not None and cd is not None and abs(cd) > 1e-9:
             ld = cl / cd
 
@@ -121,6 +131,10 @@ class HudOverlayWidget(QFrame):
             self.lbl_ld.setText(f"L/D: {ld:.2f}")
 
         self.adjustSize()
+
+    def update_metrics(self, data: Mapping[str, Any]) -> None:
+        """Alias for update_telemetry conforming to the HUD metrics contract."""
+        self.update_telemetry(data)
 
     def set_probe_text(self, message: str) -> None:
         """Display or clear live point probe / 3D metric ruler info line."""
