@@ -15,6 +15,7 @@ import pytest
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QApplication, QFrame, QWidget
 
+from droneopt.config import Algo, JobConfig
 from droneopt.desktop.platform_graphics import (
     configure_qt_platform_graphics,
     detect_platform_graphics_profile,
@@ -54,6 +55,9 @@ class _PersistenceViewportStub(QWidget):
 
     def set_shading_mode(self, mode: str) -> None:
         self.shading_mode = mode
+
+    def update_hud_metrics(self, metrics: dict[str, Any]) -> None:
+        self.last_hud_metrics = dict(metrics)
 
     def set_cfd_scalar_field(self, field_name: str) -> str:
         self.active_cfd_field = field_name
@@ -358,4 +362,81 @@ def test_real_viewport_studio_state_persistence_and_entrypoint(qtbot, tmp_path: 
     import run_desktop
 
     assert callable(run_desktop.main)
+
+
+def test_studio_solver_launch_buttons_and_vlm_nsga2_cfd_wiring(qtbot, tmp_path: Path) -> None:
+    """Vérifie la présence et le câblage réel des boutons VLM, NSGA-II et CFD dans le Studio."""
+    job = JobConfig(algo=Algo(pop_size=4, n_gen=2, n_workers=1, seed=42))
+    vp = _PersistenceViewportStub()
+    vp.last_hud_metrics = {}
+    studio = StudioWorkspaceManager(job=job, viewport=vp)
+    qtbot.addWidget(studio)
+    studio.resize(1360, 860)
+    studio.show()
+    qtbot.waitExposed(studio)
+
+    try:
+        # 1. Bouton permanent dans la TopBar + onglet Solveurs de PropertiesEditor
+        assert studio.top_bar.height() == 32
+        assert studio.top_bar.btn_run_solver.isVisible() is True
+        assert "Lancer" in studio.top_bar.btn_run_solver.text()
+
+        studio.properties_editor.set_active_tab("solvers")
+        QApplication.processEvents()
+        assert studio.properties_editor.btn_eval_vlm.isVisible() is True
+        assert studio.properties_editor.btn_run_nsga2.isVisible() is True
+        assert studio.properties_editor.btn_run_cfd.isVisible() is True
+
+        # 2. Évaluation VLM instantanée via bouton PropertiesEditor
+        vlm_events: list[dict[str, Any]] = []
+        studio.vlmEvaluated.connect(vlm_events.append)
+        studio.properties_editor.btn_eval_vlm.click()
+        QApplication.processEvents()
+        assert len(vlm_events) == 1
+        assert vlm_events[0]["valid"] is True
+        assert vlm_events[0]["finesse"] > 0.0
+        assert vp.last_hud_metrics.get("CL_cruise") == pytest.approx(vlm_events[0]["CL_cruise"])
+
+        # 3. Bascule vers Optimization => barre solveur dans AnalyticsDrawer + exécution NSGA-II réelle
+        studio.set_workspace("Optimization")
+        QApplication.processEvents()
+        assert studio.analytics_drawer.btn_run_nsga2.isVisible() is True
+        assert studio.analytics_drawer.btn_stop_nsga2.isVisible() is True
+        assert studio.analytics_drawer.btn_stop_nsga2.isEnabled() is False
+
+        states: list[str] = []
+        studio.solverStateChanged.connect(states.append)
+        run_dir = tmp_path / "studio_nsga_run"
+        worker = studio.start_nsga2_optimization(output_dir=run_dir)
+        assert worker is not None
+        assert studio.analytics_drawer.btn_run_nsga2.isEnabled() is False
+        assert studio.analytics_drawer.btn_stop_nsga2.isEnabled() is True
+        assert "Arrêter" in studio.top_bar.btn_run_solver.text()
+
+        qtbot.waitUntil(lambda: studio._solver_state != "RUNNING", timeout=30000)
+        QApplication.processEvents()
+        assert studio._solver_state == "CONVERGED"
+        assert "Lancer" in studio.top_bar.btn_run_solver.text()
+        assert (run_dir / "history.csv").is_file()
+        assert studio.timeline_editor.history_count >= 1
+        assert len(studio.analytics_drawer.pareto_scatter.points()) >= 1
+        assert str(run_dir / "job.json") in studio.recent_projects
+
+        # 4. Vérification du déclenchement arrêt propre (sans lancer de pool supplémentaire)
+        stop_dir = tmp_path / "studio_stop_test"
+        studio.start_nsga2_optimization(output_dir=stop_dir, launch_worker=False)
+        studio.analytics_drawer.btn_stop_nsga2.click()
+        QApplication.processEvents()
+        assert (stop_dir / "STOP").is_file()
+        assert studio._solver_state == "STOPPED"
+
+        # 5. Workspace CFD Tunnel => bouton d'audit Top N visible et actif
+        studio.launch_cfd_audit(launch_worker=False)
+        QApplication.processEvents()
+        assert studio.active_workspace == "CFD Tunnel"
+        assert studio.cfd_drawer.btn_launch_batch.isVisible() is True
+        assert studio.cfd_drawer.table.rowCount() >= 1
+        assert states[0] == "RUNNING"
+    finally:
+        studio.close_resources()
 

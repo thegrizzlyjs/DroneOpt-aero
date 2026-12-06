@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -76,6 +77,9 @@ class AnalyticsDrawer(QFrame):
     paretoCandidateTriggered = Signal(object)
     candidateRecordActivated = Signal(dict)
     detachRequested = Signal()
+    runOptimizationRequested = Signal()
+    stopOptimizationRequested = Signal()
+    evaluateVlmRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Build the header bar, coordinated vertical splitter, and 60 FPS PyQtGraph canvases."""
@@ -137,6 +141,76 @@ class AnalyticsDrawer(QFrame):
         self.header_frame.installEventFilter(self._header_filter)
         root.addWidget(self.header_frame)
 
+        # -- Bandeau de pilotage solveur (NSGA-II / VLM) ---------------- #
+        self.solver_bar = QFrame(self)
+        self.solver_bar.setObjectName("AnalyticsSolverBar")
+        self.solver_bar.setFixedHeight(30)
+        self.solver_bar.setStyleSheet(
+            "QFrame#AnalyticsSolverBar { background-color: #2A2A2A; border-bottom: 1px solid #222222; }"
+        )
+        solver_layout = QHBoxLayout(self.solver_bar)
+        solver_layout.setContentsMargins(8, 3, 8, 3)
+        solver_layout.setSpacing(6)
+
+        self.btn_run_nsga2 = QPushButton("Lancer NSGA-II", self.solver_bar)
+        self.btn_run_nsga2.setObjectName("AnalyticsRunNsga2Btn")
+        self.btn_run_nsga2.setFixedHeight(22)
+        run_ico = blender_icon("fa5s.play", "#1A1A1A")
+        if not run_ico.isNull():
+            self.btn_run_nsga2.setIcon(run_ico)
+        self.btn_run_nsga2.setStyleSheet(
+            "QPushButton { background-color: #E87D0D; color: #1A1A1A; border: 1px solid #E87D0D;"
+            " border-radius: 4px; padding: 1px 10px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { background-color: #F59E0B; }"
+            "QPushButton:disabled { background-color: #3D3D3D; border-color: #222222; color: #7A7A7A; }"
+        )
+        self.btn_run_nsga2.clicked.connect(self.runOptimizationRequested.emit)
+        solver_layout.addWidget(self.btn_run_nsga2)
+
+        self.btn_stop_nsga2 = QPushButton("Arrêter", self.solver_bar)
+        self.btn_stop_nsga2.setObjectName("AnalyticsStopNsga2Btn")
+        self.btn_stop_nsga2.setFixedHeight(22)
+        self.btn_stop_nsga2.setEnabled(False)
+        self.btn_stop_nsga2.setStyleSheet(
+            "QPushButton { background-color: #2B2B2B; color: #E6E6E6; border: 1px solid #222222;"
+            " border-radius: 4px; padding: 1px 8px; font-size: 11px; }"
+            "QPushButton:hover { background-color: #E05252; border-color: #E05252; color: #FFFFFF; }"
+            "QPushButton:disabled { color: #6E6E6E; }"
+        )
+        self.btn_stop_nsga2.clicked.connect(self.stopOptimizationRequested.emit)
+        solver_layout.addWidget(self.btn_stop_nsga2)
+
+        self.btn_eval_vlm = QPushButton("VLM", self.solver_bar)
+        self.btn_eval_vlm.setObjectName("AnalyticsEvalVlmBtn")
+        self.btn_eval_vlm.setFixedHeight(22)
+        self.btn_eval_vlm.setToolTip("Évaluer instantanément le design courant avec le solveur VLM")
+        self.btn_eval_vlm.setStyleSheet(
+            "QPushButton { background-color: #2B2B2B; color: #E6E6E6; border: 1px solid #222222;"
+            " border-radius: 4px; padding: 1px 8px; font-size: 11px; }"
+            "QPushButton:hover { background-color: #3D3D3D; }"
+        )
+        self.btn_eval_vlm.clicked.connect(self.evaluateVlmRequested.emit)
+        solver_layout.addWidget(self.btn_eval_vlm)
+
+        self.progress_bar = QProgressBar(self.solver_bar)
+        self.progress_bar.setObjectName("AnalyticsSolverProgress")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(14)
+        self.progress_bar.setStyleSheet(
+            "QProgressBar { background-color: #1D1D1D; border: 1px solid #222222; border-radius: 3px; }"
+            "QProgressBar::chunk { background-color: #4772B3; border-radius: 2px; }"
+        )
+        solver_layout.addWidget(self.progress_bar, stretch=1)
+
+        self.lbl_solver_status = QLabel("Prêt", self.solver_bar)
+        self.lbl_solver_status.setObjectName("AnalyticsSolverStatus")
+        self.lbl_solver_status.setStyleSheet("color: #9E9E9E; font-size: 11px; font-weight: 600;")
+        solver_layout.addWidget(self.lbl_solver_status)
+
+        root.addWidget(self.solver_bar)
+
         # -- Double Graphique Coordonné ---------------------------------- #
         self.plots_splitter = QSplitter(Qt.Orientation.Vertical, self)
         self.plots_splitter.setObjectName("AnalyticsPlotsSplitter")
@@ -195,6 +269,34 @@ class AnalyticsDrawer(QFrame):
             " padding: 3px 8px; font-size: 11px;"
         )
         root.addWidget(self.lbl_active_candidate)
+
+    def set_solver_state(
+        self,
+        state: str,
+        *,
+        progress: int | None = None,
+        message: str | None = None,
+    ) -> None:
+        """Update solver button availability, progress bar, and status indicator."""
+        norm = str(state).strip().upper()
+        running = norm == "RUNNING"
+        self.btn_run_nsga2.setEnabled(not running)
+        self.btn_stop_nsga2.setEnabled(running)
+        if progress is not None:
+            self.progress_bar.setValue(max(0, min(100, int(progress))))
+        if message is not None:
+            self.lbl_solver_status.setText(str(message))
+        else:
+            self.lbl_solver_status.setText(norm)
+
+        color_map = {
+            "RUNNING": "#E87D0D",
+            "CONVERGED": "#6BBF4E",
+            "ERROR": "#E05252",
+            "STOPPED": "#9E9E9E",
+        }
+        col = color_map.get(norm, "#9E9E9E")
+        self.lbl_solver_status.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;")
 
     # ------------------------------------------------------------------ #
     # Courbes de convergence

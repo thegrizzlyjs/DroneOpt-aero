@@ -59,6 +59,9 @@ class PropertiesEditor(QFrame):
     sig_geometry_changed = jobChanged
     parameterChanged = Signal(str, float)
     tabChanged = Signal(int, str)
+    evaluateVlmRequested = Signal()
+    runOptimizationRequested = Signal()
+    runCfdAuditRequested = Signal()
 
     def __init__(
         self,
@@ -309,7 +312,24 @@ class PropertiesEditor(QFrame):
 
         sec_cfd = CollapsibleSection("Convergence SU2 & Garde-Fous", expanded=True)
         sec_cfd.add_widget(self._make_slider("max_cl_drop_pct", "Chute CL max", 25.0, 5.0, 80.0, 1.0, "%"))
-        self.stacked_layout.addWidget(self._wrap_scroll_page([sec_vlm, sec_nsga, sec_cfd], self.stack_host))
+
+        sec_exec = CollapsibleSection("Exécution des Solveurs", expanded=True)
+        self.btn_eval_vlm = QPushButton("Évaluer Aérodynamique (VLM)", sec_exec.content_widget)
+        self.btn_eval_vlm.setObjectName("PropsEvalVlmBtn")
+        self.btn_eval_vlm.clicked.connect(self.evaluateVlmRequested.emit)
+        self.btn_run_nsga2 = QPushButton("Lancer Optimisation NSGA-II", sec_exec.content_widget)
+        self.btn_run_nsga2.setObjectName("PropsRunNsga2Btn")
+        self.btn_run_nsga2.setProperty("accentActive", True)
+        self.btn_run_nsga2.clicked.connect(self.runOptimizationRequested.emit)
+        self.btn_run_cfd = QPushButton("Lancer Audit CFD (SU2)", sec_exec.content_widget)
+        self.btn_run_cfd.setObjectName("PropsRunCfdBtn")
+        self.btn_run_cfd.clicked.connect(self.runCfdAuditRequested.emit)
+        sec_exec.add_widget(self.btn_eval_vlm)
+        sec_exec.add_widget(self.btn_run_nsga2)
+        sec_exec.add_widget(self.btn_run_cfd)
+        self.stacked_layout.addWidget(
+            self._wrap_scroll_page([sec_vlm, sec_nsga, sec_cfd, sec_exec], self.stack_host)
+        )
 
     @property
     def active_tab_index(self) -> int:

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import math
 import os
+import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+import pandas as pd
+from PySide6.QtCore import QEvent, QObject, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QMouseEvent, QPageSize, QPdfWriter, QTextDocument
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -30,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from droneopt.config import JobConfig, decode, planform
+from droneopt.config import JobConfig, decode, keys_for, planform
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
 from droneopt.desktop.editors.properties_editor import PropertiesEditor
@@ -41,6 +44,7 @@ from droneopt.desktop.editors.timeline_editor import (
 )
 from droneopt.desktop.theme_blender import apply_blender_theme, blender_icon
 from droneopt.desktop.viewport_3d import is_headless_qt
+from droneopt.desktop.workers import WorkerRunnable
 from droneopt.desktop.workspace_state import (
     DEFAULT_SHORTCUTS,
     MAX_RECENT_PROJECTS,
@@ -53,8 +57,14 @@ from droneopt.service import (
     DEFAULT_MIN_TE_THICKNESS,
     build_certification_report_markdown,
     build_fast_aircraft_preview_mesh,
+    evaluate_start_design,
     export_assembly_step,
     export_assembly_stl,
+    load_run_analysis,
+    parse_progress_metrics,
+    read_progress,
+    read_run_log_tail,
+    run_pareto_cfd_batch,
     validate_mesh,
 )
 
@@ -133,10 +143,11 @@ class _HostHeaderClickFilter(QObject):
 
 
 class WorkspaceTopBar(QFrame):
-    """Unified 32 px Blender 4.x TopBar with workspace switcher, shading pills, and CPU/RAM monitor."""
+    """Unified 32 px Blender 4.x TopBar with workspace switcher, solver trigger, shading pills, and CPU/RAM monitor."""
 
     workspaceSelected = Signal(str)
     shadingSelected = Signal(str)
+    runSolverToggled = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Build the 32 px TopBar ribbon."""
@@ -182,6 +193,15 @@ class WorkspaceTopBar(QFrame):
             self.workspace_buttons[ws_name] = btn
         self.workspace_buttons["Modeling"].setChecked(True)
 
+        layout.addSpacing(8)
+        self.btn_run_solver = QPushButton("▶ Lancer Solveur", self)
+        self.btn_run_solver.setObjectName("TopBarRunSolverBtn")
+        self.btn_run_solver.setFixedHeight(24)
+        self.btn_run_solver.setToolTip("Démarrer ou arrêter le solveur d'optimisation NSGA-II")
+        self._apply_run_solver_style(running=False)
+        self.btn_run_solver.clicked.connect(self.runSolverToggled.emit)
+        layout.addWidget(self.btn_run_solver)
+
         layout.addStretch(1)
 
         # Sélecteur rapide de modes d'ombrage
@@ -226,6 +246,26 @@ class WorkspaceTopBar(QFrame):
     def refresh_telemetry(self) -> None:
         """Update CPU/RAM resource string."""
         self.lbl_system_status.setText(_read_system_telemetry())
+
+    def _apply_run_solver_style(self, *, running: bool) -> None:
+        if running:
+            self.btn_run_solver.setText("■ Arrêter")
+            self.btn_run_solver.setStyleSheet(
+                "QPushButton { background-color: #E05252; border: 1px solid #E05252;"
+                " border-radius: 4px; padding: 2px 10px; font-size: 11px; font-weight: 700; color: #FFFFFF; }"
+                "QPushButton:hover { background-color: #EF4444; }"
+            )
+        else:
+            self.btn_run_solver.setText("▶ Lancer Solveur")
+            self.btn_run_solver.setStyleSheet(
+                "QPushButton { background-color: #E87D0D; border: 1px solid #E87D0D;"
+                " border-radius: 4px; padding: 2px 10px; font-size: 11px; font-weight: 700; color: #1A1A1A; }"
+                "QPushButton:hover { background-color: #F59E0B; }"
+            )
+
+    def set_solver_running(self, running: bool) -> None:
+        """Update TopBar run button state between idle (launch) and running (stop)."""
+        self._apply_run_solver_style(running=bool(running))
 
 
 class DetachablePanelHost(QFrame):
@@ -550,6 +590,8 @@ class StudioWorkspaceManager(QWidget):
     pareto3dUpdated = Signal(object)
     timelineMorphUpdated = Signal(dict)
     probePointReceived = Signal(dict)
+    solverStateChanged = Signal(str)
+    vlmEvaluated = Signal(dict)
 
     def __init__(
         self,
@@ -702,6 +744,17 @@ class StudioWorkspaceManager(QWidget):
         self._telemetry_timer.setInterval(2000)
         self._telemetry_timer.timeout.connect(self.top_bar.refresh_telemetry)
 
+        self.thread_pool = QThreadPool(self)
+        self._active_workers: set[WorkerRunnable] = set()
+        self._solver_state: str = "IDLE"
+        self._active_run_dir: Path | None = None
+        self._active_nsga2_proc: subprocess.Popen[Any] | None = None
+        self._active_nsga2_log: Any = None
+        self._last_pareto_candidates: list[dict[str, Any]] = []
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(250)
+        self._poll_timer.timeout.connect(self._poll_nsga2_progress)
+
         self._wire_cross_editors()
         if self._auto_persist_state:
             self.restore_workspace_state()
@@ -788,6 +841,15 @@ class StudioWorkspaceManager(QWidget):
 
         self.timeline_editor.geometryMorphRequested.connect(self._on_timeline_geometry_morph)
         self.timeline_editor.cfdParticlePayloadRequested.connect(self._on_timeline_cfd_particles)
+
+        self.top_bar.runSolverToggled.connect(self._on_topbar_run_solver_clicked)
+        self.properties_editor.evaluateVlmRequested.connect(self.evaluate_vlm)
+        self.properties_editor.runOptimizationRequested.connect(lambda: self.start_nsga2_optimization())
+        self.properties_editor.runCfdAuditRequested.connect(lambda: self.launch_cfd_audit())
+        self.analytics_drawer.evaluateVlmRequested.connect(self.evaluate_vlm)
+        self.analytics_drawer.runOptimizationRequested.connect(lambda: self.start_nsga2_optimization())
+        self.analytics_drawer.stopOptimizationRequested.connect(self.stop_nsga2_optimization)
+        self.cfd_drawer.btn_launch_batch.clicked.connect(lambda: self.launch_cfd_audit())
 
         for host in self._hosts_by_name.values():
             host.detachedChanged.connect(lambda _detached: self._apply_splitter_ratios(self._active_workspace))
@@ -1121,10 +1183,340 @@ class StudioWorkspaceManager(QWidget):
         self.apply_workspace_state(state)
         return (state, used_fallback)
 
+    def _set_solver_state(
+        self,
+        state: str,
+        *,
+        progress: int | None = None,
+        message: str | None = None,
+    ) -> None:
+        norm = str(state).strip().upper()
+        self._solver_state = norm
+        self.top_bar.set_solver_running(norm == "RUNNING")
+        self.analytics_drawer.set_solver_state(norm, progress=progress, message=message)
+        self.solverStateChanged.emit(norm)
+
+    def _on_topbar_run_solver_clicked(self) -> None:
+        if self._solver_state == "RUNNING":
+            self.stop_nsga2_optimization()
+        else:
+            self.start_nsga2_optimization()
+
+    def evaluate_vlm(self) -> dict[str, Any]:
+        """Run immediate VLM + structural evaluation on the current JobConfig design."""
+        metrics = evaluate_start_design(self._job)
+        payload = dict(metrics)
+        hud_updater = getattr(self.viewport_studio, "update_hud_metrics", None)
+        if callable(hud_updater):
+            hud_updater(payload)
+
+        if bool(payload.get("valid", False)):
+            ld = float(payload.get("finesse", 0.0) or 0.0)
+            sm = float(payload.get("static_margin_pct", 0.0) or 0.0)
+            msg = f"VLM OK | L/D={ld:.2f} | SM={sm:.1f}%"
+        else:
+            msg = f"VLM invalide : {payload.get('error', 'géométrie')}"
+        target_state = "RUNNING" if self._solver_state == "RUNNING" else "IDLE"
+        self.analytics_drawer.set_solver_state(target_state, message=msg)
+        self.vlmEvaluated.emit(payload)
+        return payload
+
+    def _history_df_to_candidates(self, df: pd.DataFrame) -> list[dict[str, Any]]:
+        if df.empty:
+            return []
+        var_keys = keys_for(self._job.param_mode)
+        records: list[dict[str, Any]] = []
+        for idx, (_, row) in enumerate(df.iterrows()):
+            rec: dict[str, Any] = {
+                k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
+                for k, v in row.items()
+            }
+            if all(k in rec and rec[k] is not None for k in var_keys):
+                rec["x"] = [float(rec[k]) for k in var_keys]
+            rec.setdefault("id", f"#{idx + 1:03d}")
+            rec.setdefault("status", "VLM OK")
+            records.append(rec)
+        return records
+
+    def _sync_analytics_from_history(self, hist_df: pd.DataFrame) -> None:
+        if hist_df.empty or "gen" not in hist_df.columns:
+            return
+        conv_rows: list[dict[str, Any]] = []
+        for gen_val, grp in hist_df.groupby("gen", sort=True):
+            valid_grp = grp[grp["valid"]] if "valid" in grp.columns else grp
+            if valid_grp.empty or "finesse" not in valid_grp.columns:
+                mean_ld = 0.0
+                best_ld = 0.0
+            else:
+                f_series = pd.to_numeric(valid_grp["finesse"], errors="coerce").dropna()
+                mean_ld = float(f_series.mean()) if not f_series.empty else 0.0
+                best_ld = float(f_series.max()) if not f_series.empty else 0.0
+            conv_rows.append({"gen": int(gen_val), "mean_fitness": mean_ld, "best_ld": best_ld})
+        if conv_rows:
+            self.analytics_drawer.update_convergence(conv_rows)
+
+    def _close_nsga2_log(self) -> None:
+        if self._active_nsga2_log is not None:
+            try:
+                self._active_nsga2_log.close()
+            except OSError:
+                pass
+            self._active_nsga2_log = None
+
+    def start_nsga2_optimization(
+        self,
+        *,
+        output_dir: Path | str | None = None,
+        launch_worker: bool = True,
+    ) -> subprocess.Popen[Any] | None:
+        """Switch to Optimization workspace and launch NSGA-II in a background subprocess."""
+        if self._solver_state == "RUNNING":
+            return None
+        self.set_workspace("Optimization")
+        run_dir = (
+            Path(output_dir)
+            if output_dir is not None
+            else Path("runs") / f"studio-{time.strftime('%Y%m%d-%H%M%S')}"
+        )
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stop_file = run_dir / "STOP"
+        if stop_file.exists():
+            stop_file.unlink()
+        job_json = run_dir / "job.json"
+        self._job.to_json(str(job_json))
+
+        self._active_run_dir = run_dir
+        self._set_solver_state("RUNNING", progress=0, message="NSGA-II en cours...")
+
+        if not launch_worker:
+            return None
+
+        log_path = run_dir / "log.txt"
+        log_file = log_path.open("w", encoding="utf-8")
+        try:
+            project_root = Path(__file__).resolve().parents[2]
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "droneopt.run", str(job_json), str(run_dir)],
+                cwd=str(project_root),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log_file.close()
+            self._set_solver_state("ERROR", message=f"Erreur lancement : {str(exc)[:36]}")
+            return None
+
+        self._active_nsga2_proc = proc
+        self._active_nsga2_log = log_file
+        self._poll_timer.start()
+        return proc
+
+    def _on_worker_finished(self) -> None:
+        sender = self.sender()
+        for w in list(self._active_workers):
+            if w.signals is sender:
+                self._active_workers.discard(w)
+
+    def _poll_nsga2_progress(self) -> None:
+        if self._active_run_dir is None:
+            return
+        run_dir = self._active_run_dir
+        prog = read_progress(run_dir)
+        if prog is not None:
+            pm = parse_progress_metrics(prog)
+            pct = int(round(float(pm["fraction"]) * 100.0))
+            self.analytics_drawer.set_solver_state(
+                "RUNNING",
+                progress=pct,
+                message=f"Gén {pm['gen']}/{pm['n_gen']} | Valides: {pm['n_valid']}",
+            )
+            hist_csv = run_dir / "history.csv"
+            if hist_csv.is_file():
+                try:
+                    self._sync_analytics_from_history(pd.read_csv(hist_csv))
+                except Exception:  # noqa: BLE001 - avoid crashing on concurrent CSV write
+                    pass
+
+        if self._active_nsga2_proc is not None:
+            rc = self._active_nsga2_proc.poll()
+            if rc is not None:
+                self._active_nsga2_proc = None
+                self._close_nsga2_log()
+                err_msg = ""
+                if rc != 0:
+                    tail = read_run_log_tail(run_dir, max_chars=200)
+                    err_msg = tail.splitlines()[-1] if tail.strip() else f"code {rc}"
+                self._on_nsga2_finished(rc == 0, run_dir, err_msg)
+
+    def _on_nsga2_finished(self, ok: bool, run_dir: Path, err: str = "") -> None:
+        if self._poll_timer.isActive():
+            self._poll_timer.stop()
+        if not ok:
+            self._set_solver_state("ERROR", message=f"Erreur : {err[:48]}")
+            return
+
+        hist_csv = run_dir / "history.csv"
+        if hist_csv.is_file():
+            try:
+                hist_df = pd.read_csv(hist_csv)
+                analysis = load_run_analysis(run_dir, hist_df)
+                self._sync_analytics_from_history(hist_df)
+
+                front_df = analysis["front"]
+                if front_df.empty and not hist_df.empty:
+                    valid_df = hist_df[hist_df["valid"]] if "valid" in hist_df.columns else hist_df
+                    if "gmax" in valid_df.columns:
+                        front_df = valid_df.sort_values("gmax").head(30)
+                    else:
+                        front_df = valid_df.head(30)
+
+                candidates = self._history_df_to_candidates(front_df)
+                self._last_pareto_candidates = candidates
+                self.analytics_drawer.update_pareto_front(candidates)
+                self.cfd_drawer.populate_rows(candidates[:10])
+                self.timeline_editor.load_history_csv(hist_csv)
+            except Exception as exc:  # noqa: BLE001
+                self._set_solver_state("ERROR", message=f"Erreur analyse : {str(exc)[:40]}")
+                return
+
+        job_json = run_dir / "job.json"
+        if job_json.is_file():
+            self.add_recent_project(job_json)
+
+        was_stopped = (run_dir / "STOP").exists()
+        if was_stopped:
+            self._set_solver_state("STOPPED", message="Optimisation arrêtée")
+        else:
+            n_pareto = len(self._last_pareto_candidates)
+            self._set_solver_state("CONVERGED", progress=100, message=f"Convergé ({n_pareto} Pareto)")
+
+    def stop_nsga2_optimization(self) -> None:
+        """Request clean termination of the running NSGA-II worker via STOP sentinel."""
+        if self._poll_timer.isActive():
+            self._poll_timer.stop()
+        if self._active_run_dir is not None and self._active_run_dir.exists():
+            try:
+                (self._active_run_dir / "STOP").write_text("stop", encoding="utf-8")
+            except OSError:
+                pass
+        self._set_solver_state("STOPPED", message="Arrêt demandé")
+
+    def launch_cfd_audit(
+        self,
+        *,
+        output_dir: Path | str | None = None,
+        launch_worker: bool = True,
+    ) -> WorkerRunnable | None:
+        """Switch to CFD Tunnel workspace and run Top-N SU2/fallback CFD audit asynchronously."""
+        if self._solver_state == "RUNNING":
+            return None
+        self.set_workspace("CFD Tunnel")
+
+        top_n = max(1, int(self.cfd_drawer.spin_top_n.value()))
+        if self._last_pareto_candidates:
+            source = [dict(c) for c in self._last_pareto_candidates[:top_n]]
+        else:
+            start_vec = [float(v) for v in self._job.start()]
+            var_keys = keys_for(self._job.param_mode)
+            metrics = evaluate_start_design(self._job)
+            cand: dict[str, Any] = {k: val for k, val in zip(var_keys, start_vec)}
+            cand["x"] = start_vec
+            cand["id"] = "#001"
+            cand["CL_cruise"] = float(metrics.get("CL_cruise", 0.35) or 0.35)
+            cand["CD"] = float(metrics.get("CD", 0.022) or 0.022)
+            source = [cand]
+
+        self.cfd_drawer.populate_rows([{**c, "status": "En cours"} for c in source])
+        self._set_solver_state("RUNNING", progress=10, message="Audit CFD Top N...")
+        if not launch_worker:
+            return None
+
+        out_dir = (
+            Path(output_dir)
+            if output_dir is not None
+            else Path("runs") / f"studio-cfd-{time.strftime('%Y%m%d-%H%M%S')}"
+        )
+
+        job_copy = JobConfig.from_dict(self._job.to_dict())
+
+        def _cfd_task() -> dict[str, Any]:
+            payload = run_pareto_cfd_batch(
+                job_copy,
+                source,
+                output_dir=out_dir,
+                top_n=len(source),
+            )
+            return {"source": source, "payload": payload}
+
+        worker = WorkerRunnable(_cfd_task)
+        self._active_workers.add(worker)
+        worker.signals.sig_result.connect(
+            self._on_cfd_worker_result, Qt.ConnectionType.QueuedConnection
+        )
+        worker.signals.sig_error.connect(
+            self._on_cfd_worker_error, Qt.ConnectionType.QueuedConnection
+        )
+        worker.signals.sig_finished.connect(
+            self._on_worker_finished, Qt.ConnectionType.QueuedConnection
+        )
+        self.thread_pool.start(worker)
+        return worker
+
+    def _on_cfd_worker_result(self, result: object) -> None:
+        if isinstance(result, Mapping):
+            source = list(result.get("source", []))
+            payload = result.get("payload")
+            self._on_cfd_audit_finished(True, source, payload)
+        else:
+            self._on_cfd_audit_finished(False, [], None, "Réponse CFD invalide")
+
+    def _on_cfd_worker_error(self, message: str, _tb: str) -> None:
+        self._on_cfd_audit_finished(False, [], None, message)
+
+    def _on_cfd_audit_finished(
+        self,
+        ok: bool,
+        source: list[dict[str, Any]],
+        payload: Any,
+        err: str = "",
+    ) -> None:
+        if not ok or not isinstance(payload, Mapping):
+            self._set_solver_state("ERROR", message=f"Erreur CFD : {err[:42]}")
+            return
+        results = list(payload.get("results", []))
+        by_id = {str(getattr(r, "design_id", "")): r for r in results}
+        merged_rows: list[dict[str, Any]] = []
+        for idx, rec in enumerate(source):
+            cid = str(rec.get("id") or f"#{idx + 1:03d}")
+            row = dict(rec)
+            res = by_id.get(cid)
+            if res is not None:
+                row["cl_cfd"] = float(res.cl_cfd)
+                row["cd_cfd"] = float(res.cd_cfd)
+                row["status"] = "CONVERGÉ" if res.status == "SUCCESS" else str(res.status)
+            merged_rows.append(row)
+        self.cfd_drawer.populate_rows(merged_rows)
+        self._set_solver_state("CONVERGED", progress=100, message="Audit CFD terminé")
+
     def close_resources(self) -> None:
         """Persist workspace state, stop timers, reattach floating windows, and release VTK plotter."""
         if self._resources_closed:
             return
+        if self._poll_timer.isActive():
+            self._poll_timer.stop()
+        if self._active_run_dir is not None and self._solver_state == "RUNNING":
+            try:
+                (self._active_run_dir / "STOP").write_text("stop", encoding="utf-8")
+            except OSError:
+                pass
+        if self._active_nsga2_proc is not None and self._active_nsga2_proc.poll() is None:
+            self._active_nsga2_proc.terminate()
+            try:
+                self._active_nsga2_proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                self._active_nsga2_proc.kill()
+            self._active_nsga2_proc = None
+        self._close_nsga2_log()
         if self._auto_persist_state:
             try:
                 self.save_workspace_state()
@@ -1140,6 +1532,7 @@ class StudioWorkspaceManager(QWidget):
         close_fn = getattr(self.viewport_studio, "close_resources", None)
         if callable(close_fn):
             close_fn()
+        self.thread_pool.waitForDone(500)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Release studio resources cleanly on window close."""
