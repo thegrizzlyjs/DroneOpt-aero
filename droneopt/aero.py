@@ -2,6 +2,9 @@
 et polaire VLM (AeroSandbox) avec équilibrage par la position du CG."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+from typing import Any
+
 import numpy as np
 
 from .config import FinConfig, Mission, Resolution, trapz
@@ -263,3 +266,119 @@ def vlm_trim(airplane, mission: Mission, res: Resolution, CL_req: float,
     return dict(s_ref=s_ref, c_ref=c_ref, x_ref=x_ref, CLa=CLa, Cma=Cma, alpha_trim=alpha_trim,
                 Cm_ref=Cm_ref, cm_trim=float(cm_trim), x_np=x_np, x_cg=x_cg, static_margin=sm, CDi=float(CDi),
                 cnb=float(cnb), clb=float(clb), CL0=r0["CL"])
+
+
+def compute_vlm_polar(
+    x_vec: Any,
+    job: Any,
+    alphas_deg: Sequence[float] | None = None,
+    *,
+    alpha_ref_deg: float | None = None,
+    cl_cruise: float | None = None,
+    res_override: Resolution | None = None,
+) -> dict[str, Any]:
+    """Compute a VLM angle-of-attack polar, spanwise loading, and panel Cp/circulation data."""
+    import aerosandbox as asb
+
+    from .geometry import build_airplane
+
+    alpha_target = float(
+        alpha_ref_deg
+        if alpha_ref_deg is not None
+        else getattr(job.mission, "alpha_deg", 3.0)
+    )
+    base_alphas = list(alphas_deg) if alphas_deg is not None else [-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
+    alpha_list = sorted({round(float(a), 6) for a in [*base_alphas, alpha_target]})
+
+    airplane, plan, _design = build_airplane(
+        x_vec,
+        job.mission,
+        job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+    )
+    atm = asb.Atmosphere(altitude=float(job.mission.altitude_m))
+    v_inf = float(job.mission.v_cruise)
+    res = res_override or job.resolution
+    cd0 = float(profile_cd0(plan, job.mission, v_inf, fins=job.fins)[0])
+    rho, _ = isa(float(job.mission.altitude_m))
+    q_dyn = max(0.5 * rho * (v_inf**2), 1e-6)
+
+    cl_list: list[float] = []
+    cdi_list: list[float] = []
+    cd0_list: list[float] = []
+    cd_list: list[float] = []
+    cm_list: list[float] = []
+    ld_list: list[float] = []
+    flight_point: dict[str, float] = {}
+    vlm_panels: dict[str, Any] = {}
+
+    target_rounded = round(alpha_target, 6)
+    for alpha in alpha_list:
+        op = asb.OperatingPoint(atmosphere=atm, velocity=v_inf, alpha=float(alpha), beta=0.0)
+        vlm = asb.VortexLatticeMethod(
+            airplane=airplane,
+            op_point=op,
+            spanwise_resolution=res.spanwise,
+            chordwise_resolution=res.chordwise,
+        )
+        raw = vlm.run()
+        cl_val = float(np.asarray(raw["CL"]).reshape(-1)[0])
+        cdi_val = float(np.asarray(raw.get("CD", raw.get("CDi", 0.0))).reshape(-1)[0])
+        cm_val = float(np.asarray(raw["Cm"]).reshape(-1)[0])
+        cd_tot = max(cdi_val + cd0, 1e-6)
+        ld_val = cl_val / cd_tot
+
+        cl_list.append(cl_val)
+        cdi_list.append(cdi_val)
+        cd0_list.append(cd0)
+        cd_list.append(cd_tot)
+        cm_list.append(cm_val)
+        ld_list.append(ld_val)
+
+        if abs(alpha - target_rounded) <= 1e-6:
+            fl = np.asarray(vlm.front_left_vertices, dtype=float)
+            fr = np.asarray(vlm.front_right_vertices, dtype=float)
+            br = np.asarray(vlm.back_right_vertices, dtype=float)
+            bl = np.asarray(vlm.back_left_vertices, dtype=float)
+            fg = np.asarray(vlm.forces_geometry, dtype=float)
+            areas = np.maximum(np.asarray(vlm.areas, dtype=float).reshape(-1), 1e-9)
+            delta_cp = fg[:, 2] / (q_dyn * areas)
+            flight_point = {
+                "alpha_deg": float(alpha_target),
+                "CL": cl_val,
+                "CDi": cdi_val,
+                "CD0": cd0,
+                "CD": cd_tot,
+                "Cm": cm_val,
+                "LD": ld_val,
+            }
+            vlm_panels = {
+                "front_left": fl,
+                "front_right": fr,
+                "back_right": br,
+                "back_left": bl,
+                "vortex_strengths": np.asarray(vlm.vortex_strengths, dtype=float).reshape(-1),
+                "forces_geometry": fg,
+                "areas": areas,
+                "delta_cp": np.asarray(delta_cp, dtype=float).reshape(-1),
+            }
+
+    cl_for_span = float(cl_cruise if (cl_cruise is not None and np.isfinite(cl_cruise)) else flight_point.get("CL", 0.2))
+    y_span, cl_span, clmax_loc = spanwise_lift_distribution(x_vec, job, cl_for_span)
+    return {
+        "alphas_deg": [float(a) for a in alpha_list],
+        "CL": cl_list,
+        "CDi": cdi_list,
+        "CD0": cd0_list,
+        "CD": cd_list,
+        "Cm": cm_list,
+        "LD": ld_list,
+        "flight_point": flight_point,
+        "spanwise": {
+            "y": np.asarray(y_span, dtype=float).tolist(),
+            "cl": np.asarray(cl_span, dtype=float).tolist(),
+            "cl_max": np.asarray(clmax_loc, dtype=float).tolist(),
+        },
+        "vlm_panels": vlm_panels,
+    }

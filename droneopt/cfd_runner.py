@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import json
 import logging
 import math
@@ -2873,12 +2874,71 @@ def write_su2_cfg(
     return target
 
 
+def _populate_fallback_vtu(
+    cdir: Path,
+    meta: Mapping[str, Any],
+    summary: Mapping[str, Any],
+) -> Path | None:
+    """Write calibrated fallback VTU fields (Pressure_Coefficient, Mach, Velocity_Magnitude)."""
+    design_dict = meta.get("design") or {}
+    cfg_dict = meta.get("config") or {}
+    ref = meta.get("reference") or {}
+    wl_dict = meta.get("winglets")
+    if not design_dict:
+        return None
+    wing_design = WingDesign(
+        span=float(design_dict["span"]),
+        chords=np.asarray(design_dict["chords"], dtype=float),
+        sweeps=np.asarray(design_dict["sweeps"], dtype=float),
+        twists=np.asarray(design_dict["twists"], dtype=float),
+        camber=float(design_dict["camber"]),
+        reflex=float(design_dict["reflex"]),
+    )
+    alt_m = float(cfg_dict.get("altitude_m", 100.0))
+    v_inf = float(cfg_dict.get("v_inf_ms", 16.0))
+    mission = Mission(
+        thickness_ratio=float(design_dict.get("thickness_ratio", 0.10)),
+        altitude_m=alt_m,
+        v_cruise=v_inf,
+    )
+    winglets = WingletConfig(**wl_dict) if isinstance(wl_dict, dict) else None
+    vtu_path = cdir / "results" / "flow_solution.vtu"
+    grid = generate_synthetic_cfd_vtu(
+        wing_design,
+        output_path=None,
+        mission=mission,
+        winglets=winglets,
+        dihedral_deg=float(design_dict.get("dihedral_deg", 0.0)),
+        alpha_deg=float(cfg_dict.get("alpha_deg", 3.0)),
+        v_inf_ms=v_inf,
+        altitude_m=alt_m,
+        x_cg_m=float(ref.get("x_cg_m")) if ref.get("x_cg_m") is not None else None,
+        override_summary=summary,
+    )
+    # Add canonical SU2 field aliases expected by CFD Physics UI
+    if "Cp" in grid.point_data and "Pressure_Coefficient" not in grid.point_data:
+        grid.point_data["Pressure_Coefficient"] = np.asarray(grid.point_data["Cp"], dtype=float)
+    if "U_mag" in grid.point_data and "Velocity_Magnitude" not in grid.point_data:
+        grid.point_data["Velocity_Magnitude"] = np.asarray(grid.point_data["U_mag"], dtype=float)
+    if "U" in grid.point_data and "Velocity" not in grid.point_data:
+        grid.point_data["Velocity"] = np.asarray(grid.point_data["U"], dtype=float)
+    if "Mach" not in grid.point_data and "U_mag" in grid.point_data:
+        temp_k = max(200.0, 288.15 - 0.0065 * alt_m)
+        a_sound = math.sqrt(1.4 * 287.053 * temp_k)
+        grid.point_data["Mach"] = np.asarray(grid.point_data["U_mag"], dtype=float) / a_sound
+    vtu_path.parent.mkdir(parents=True, exist_ok=True)
+    grid.save(str(vtu_path), binary=True)
+    return vtu_path
+
+
 def run_su2_simulation(
     case_dir: Path | str,
     cfg_path: Path | str | None = None,
     *,
     cfd_options: CfdOptions | None = None,
     timeout_sec: float | None = None,
+    log_callback: Callable[[str], Any] | None = None,
+    status_callback: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute SU2_CFD synchronously on a prepared case directory and write solver.log."""
     cdir = Path(case_dir)
@@ -2913,9 +2973,10 @@ def run_su2_simulation(
         cfg_rel = to_posix_path(cfg_file)
 
     solvers = detect_cfd_solvers(search_path=opts.solver_search_path)
-    exe = opts.solver_executable or solvers.su2_cfd
+    use_fallback = opts.preferred_solver == "fallback" and not opts.solver_executable
+    exe = None if use_fallback else (opts.solver_executable or solvers.su2_cfd)
     if not exe:
-        if opts.preferred_solver == "fallback":
+        if opts.preferred_solver in {"fallback", "auto"}:
             meta_path = cdir / "case_metadata.json"
             if not meta_path.exists():
                 raise FileNotFoundError(f"case_metadata.json introuvable pour le mode fallback : {meta_path}")
@@ -2936,11 +2997,20 @@ def run_su2_simulation(
                 ]
             )
             hist_df.to_csv(cdir / "results" / "history.csv", index=False)
-            log_path = cdir / "solver.log"
-            log_path.write_text(
-                "[CFD] Fallback mode: calibrated VLM/RANS estimate.\nAll convergence criteria satisfied.\n",
-                encoding="utf-8",
+            if opts.output_paraview:
+                _populate_fallback_vtu(cdir, meta, summary)
+            log_text = (
+                f"[CFD] Fallback mode (VLM/RANS calibré): CL={summary['CL']:.4f}, "
+                f"CD={summary['CD']:.5f}, Cm={summary['Cm']:.4f}\n"
+                "All convergence criteria satisfied.\n"
             )
+            log_path = cdir / "solver.log"
+            log_path.write_text(log_text, encoding="utf-8")
+            if log_callback is not None:
+                for ln in log_text.strip().splitlines():
+                    log_callback(ln)
+            if status_callback is not None:
+                status_callback("Convergé")
             return {
                 "returncode": 0,
                 "log_path": log_path,
@@ -2984,32 +3054,80 @@ def run_su2_simulation(
 
     log_path = cdir / "solver.log"
     t0 = time.time()
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cdir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=effective_timeout,
-            env=env,
-        )
-    except subprocess.TimeoutExpired as exc:
-        partial_out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-        partial_err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
-        log_path.write_text(partial_out + ("\n" + partial_err if partial_err else ""), encoding="utf-8")
-        raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
+    if log_callback is None and status_callback is None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cdir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=effective_timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial_out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+            partial_err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+            log_path.write_text(partial_out + ("\n" + partial_err if partial_err else ""), encoding="utf-8")
+            raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
 
-    elapsed = float(time.time() - t0)
-    combined_log = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    log_path.write_text(combined_log, encoding="utf-8")
+        elapsed = float(time.time() - t0)
+        combined_log = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+        log_path.write_text(combined_log, encoding="utf-8")
 
-    if proc.returncode != 0:
-        raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {proc.returncode}.")
+        if proc.returncode != 0:
+            tail_lines = [ln.strip() for ln in combined_log.splitlines() if ln.strip()][-5:]
+            tail_hint = f" ({' | '.join(tail_lines)})" if tail_lines else ""
+            raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {proc.returncode}.{tail_hint}")
+        rc = int(proc.returncode)
+    else:
+        collected_lines: list[str] = []
+        state: dict[str, Any] = {"iteration": 0, "cl": None, "cd": None, "cm": None, "residuals": {}}
+        last_reported_iter = -1
+        with open(log_path, "w", encoding="utf-8", errors="replace") as log_file:
+            popen = subprocess.Popen(
+                cmd,
+                cwd=str(cdir),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+            )
+            try:
+                assert popen.stdout is not None
+                for raw_line in popen.stdout:
+                    if time.time() - t0 > effective_timeout:
+                        popen.kill()
+                        raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.")
+                    log_file.write(raw_line)
+                    log_file.flush()
+                    stripped = raw_line.rstrip("\r\n")
+                    if stripped:
+                        collected_lines.append(stripped)
+                        if log_callback is not None:
+                            log_callback(stripped)
+                        _parse_solver_line(stripped, state)
+                        cur_iter = int(state.get("iteration", 0))
+                        if status_callback is not None and cur_iter > last_reported_iter:
+                            last_reported_iter = cur_iter
+                            status_callback(f"SU2 Iter {cur_iter}/{opts.max_iterations}")
+                remaining = max(0.1, effective_timeout - (time.time() - t0))
+                rc = int(popen.wait(timeout=remaining))
+            except subprocess.TimeoutExpired as exc:
+                popen.kill()
+                raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
+        elapsed = float(time.time() - t0)
+        if rc != 0:
+            tail_lines = collected_lines[-5:]
+            tail_hint = f" ({' | '.join(tail_lines)})" if tail_lines else ""
+            raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {rc}.{tail_hint}")
 
     return {
-        "returncode": int(proc.returncode),
+        "returncode": rc,
         "log_path": log_path,
         "execution_time_sec": elapsed,
         "command": cmd,
@@ -3178,12 +3296,23 @@ def _execute_single_cfd_case(
     mission: Any,
     cfd_options: Any,
     case_dir: Path,
+    *,
+    status_callback: Callable[[str], Any] | None = None,
+    log_callback: Callable[[str], Any] | None = None,
 ) -> BatchCfdCandidateResult:
     """Run geometry -> Gmsh SU2 volume mesh -> SU2 cfg -> SU2_CFD -> postprocessing for one candidate."""
     design_id, cl_vlm, cd_vlm, ld_vlm = _extract_candidate_vlm_info(cand, idx)
     case_dir = Path(case_dir)
     case_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+
+    def _emit_status(st: str) -> None:
+        if status_callback is not None:
+            status_callback(st)
+
+    def _emit_log(msg: str) -> None:
+        if log_callback is not None:
+            log_callback(msg)
 
     try:
         mission_obj, param_mode, winglets = _coerce_mission_and_context(mission)
@@ -3317,6 +3446,8 @@ def _execute_single_cfd_case(
         if resolved_prop is not None and resolved_prop.enabled:
             mesh_kw["propeller"] = resolved_prop
             mesh_kw["x_te_root"] = x_te_root
+        _emit_status("Maillage Gmsh")
+        _emit_log(f"[CFD:{design_id}] Construction maillage volumique Gmsh -> volume_mesh.su2...")
         build_su2_mesh(
             airplane,
             geom_dir / "volume_mesh.su2",
@@ -3343,11 +3474,20 @@ def _execute_single_cfd_case(
             bc,
             **cfg_kw,
         )
+        _emit_status(f"SU2 Iter 0/{opts.max_iterations}")
+        _emit_log(f"[CFD:{design_id}] Exécution solveur ({opts.preferred_solver}, max_iter={opts.max_iterations})...")
+        sim_kw: dict[str, Any] = {
+            "cfd_options": opts,
+            "timeout_sec": opts.timeout_sec,
+        }
+        if log_callback is not None:
+            sim_kw["log_callback"] = log_callback
+        if status_callback is not None:
+            sim_kw["status_callback"] = status_callback
         sim_info = run_su2_simulation(
             case_dir,
             cfg_file,
-            cfd_options=opts,
-            timeout_sec=opts.timeout_sec,
+            **sim_kw,
         )
         extracted = extract_su2_results(
             case_dir,
@@ -3356,6 +3496,7 @@ def _execute_single_cfd_case(
         )
         elapsed = float(time.time() - t0)
         exec_time = float(sim_info.get("execution_time_sec", elapsed) or elapsed)
+        is_fallback = sim_info.get("command") == ["fallback"]
 
         res = BatchCfdCandidateResult(
             candidate_index=idx,
@@ -3393,16 +3534,22 @@ def _execute_single_cfd_case(
             "alpha_deg": alpha_eff,
             "beta_deg": beta_eff,
             "v_inf_ms": v_inf,
-            "mode": "su2",
-            "is_fallback": False,
+            "mode": "fallback" if is_fallback else "su2",
+            "is_fallback": is_fallback,
         }
         _atomic_write_json(case_dir / "cfd_summary.json", summary_payload)
         _atomic_write_json(results_dir / "cfd_summary.json", summary_payload)
+        _emit_status("Convergé")
+        _emit_log(
+            f"[CFD:{design_id}] Terminé: CL={res.cl_cfd:.4f}, CD={res.cd_cfd:.5f}, L/D={res.ld_cfd:.2f}"
+        )
         return res
     except Exception as exc:  # noqa: BLE001
         elapsed = float(time.time() - t0)
         err_msg = f"{type(exc).__name__}: {exc}"
         logger.warning("Échec CFD pour %s (%s) : %s", design_id, case_dir.name, err_msg)
+        _emit_status("Erreur")
+        _emit_log(f"[CFD:{design_id}] ERREUR: {err_msg}")
         _atomic_write_json(
             case_dir / "cfd_summary.json",
             {
@@ -3427,6 +3574,30 @@ def _execute_single_cfd_case(
         )
 
 
+def run_single_cfd(
+    candidate: Any,
+    mission_config: Any,
+    cfd_options: Any,
+    output_dir: Path | str,
+    *,
+    design_name: str = "design_cfd_01",
+    status_callback: Callable[[str], Any] | None = None,
+    log_callback: Callable[[str], Any] | None = None,
+) -> BatchCfdCandidateResult:
+    """Execute Gmsh meshing and SU2_CFD (or calibrated fallback) on a single candidate."""
+    case_dir = Path(output_dir) / design_name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    return _execute_single_cfd_case(
+        0,
+        candidate,
+        mission_config,
+        cfd_options,
+        case_dir,
+        status_callback=status_callback,
+        log_callback=log_callback,
+    )
+
+
 def run_cfd_batch(
     candidates: list[Any],
     mission_config: Any,
@@ -3434,6 +3605,9 @@ def run_cfd_batch(
     output_dir: Path | str,
     top_n: int = 3,
     progress_callback: Callable[[int, int, str], Any] | None = None,
+    *,
+    status_callback: Callable[[int, str, str], Any] | None = None,
+    log_callback: Callable[[str], Any] | None = None,
 ) -> list[BatchCfdCandidateResult]:
     """Exécute de manière séquentielle les simulations CFD RANS pour les top_n candidats."""
     if int(top_n) < 1:
@@ -3445,6 +3619,8 @@ def run_cfd_batch(
     selected_candidates = list(candidates)[: int(top_n)]
     n_total = len(selected_candidates)
     results: list[BatchCfdCandidateResult] = []
+    single_sig = inspect.signature(_execute_single_cfd_case)
+    supports_callbacks = "status_callback" in single_sig.parameters and "log_callback" in single_sig.parameters
 
     for idx, cand in enumerate(selected_candidates):
         design_name = f"design_cfd_{idx + 1:02d}"
@@ -3504,16 +3680,36 @@ def run_cfd_batch(
                         execution_time_sec=float(cached_data.get("execution_time_sec", 0.0)),
                     )
                     res.compute_deltas()
+                    if status_callback is not None:
+                        status_callback(idx, design_id, "Convergé (Cache)")
                     results.append(res)
                     continue
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Impossible de lire la cache pour %s: %s", design_name, exc)
 
         try:
-            batch_res = _execute_single_cfd_case(idx, cand, mission_config, cfd_options, case_dir)
+            if supports_callbacks and (status_callback is not None or log_callback is not None):
+                per_status = (
+                    (lambda st, _i=idx, _id=design_id: status_callback(_i, _id, st))
+                    if status_callback is not None
+                    else None
+                )
+                batch_res = _execute_single_cfd_case(
+                    idx,
+                    cand,
+                    mission_config,
+                    cfd_options,
+                    case_dir,
+                    status_callback=per_status,
+                    log_callback=log_callback,
+                )
+            else:
+                batch_res = _execute_single_cfd_case(idx, cand, mission_config, cfd_options, case_dir)
         except Exception as exc:  # noqa: BLE001
             err_msg = f"{type(exc).__name__}: {exc}"
             logger.warning("Erreur non gérée lors du calcul CFD de %s: %s", design_name, err_msg)
+            if status_callback is not None:
+                status_callback(idx, design_id, "Erreur")
             batch_res = BatchCfdCandidateResult(
                 candidate_index=idx,
                 design_id=design_id,

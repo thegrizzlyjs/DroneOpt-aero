@@ -549,6 +549,7 @@ class Mission:
     battery_wh: float = 60.0
     battery_usable: float = 0.85
     v_cruise: float = 16.0             # m/s
+    alpha_deg: float = 3.0             # angle d'attaque de référence (°)
     endurance_speed_mode: str = "fixed"
     altitude_m: float = 100.0
     g: float = 9.81
@@ -576,12 +577,12 @@ class Mission:
     def __post_init__(self) -> None:
         numeric_fields = (
             self.fixed_mass_kg, self.battery_wh, self.battery_usable, self.v_cruise,
-            self.altitude_m, self.g, self.eta_total, self.p_avionics_w, self.p_max_elec_w,
-            self.thickness_ratio, self.laminar_fraction, self.excess_drag, self.extra_cda_m2,
-            self.cl_max_section, self.oswald_efficiency, self.ultimate_load_factor,
-            self.relief_factor, self.skin_density_kg_m2, self.cap_density, self.cap_sigma_pa,
-            self.cap_E_pa, self.cap_min_area_m2, self.max_tip_deflection, self.spar_knockdown,
-            self.web_fraction, self.misc_fraction,
+            self.alpha_deg, self.altitude_m, self.g, self.eta_total, self.p_avionics_w,
+            self.p_max_elec_w, self.thickness_ratio, self.laminar_fraction, self.excess_drag,
+            self.extra_cda_m2, self.cl_max_section, self.oswald_efficiency,
+            self.ultimate_load_factor, self.relief_factor, self.skin_density_kg_m2,
+            self.cap_density, self.cap_sigma_pa, self.cap_E_pa, self.cap_min_area_m2,
+            self.max_tip_deflection, self.spar_knockdown, self.web_fraction, self.misc_fraction,
         )
         if not all(np.isfinite(v) for v in numeric_fields):
             raise ValueError("Tous les paramètres numériques de Mission doivent être finis.")
@@ -589,6 +590,8 @@ class Mission:
             raise ValueError("Masse fixe, capacité et fraction utile de batterie doivent être valides.")
         if self.v_cruise <= 0.0 or self.endurance_speed_mode not in {"fixed", "optimal"}:
             raise ValueError("Vitesse de croisière ou mode d'endurance invalide.")
+        if not -30.0 <= float(self.alpha_deg) <= 30.0:
+            raise ValueError("Angle d'attaque de référence (alpha_deg) doit être dans [-30, 30]°.")
         if not 0.0 <= self.altitude_m < 44000.0 or self.g <= 0.0:
             raise ValueError("Altitude ou gravité invalide.")
         if not 0.0 < self.eta_total <= 1.0 or self.p_avionics_w < 0.0 or self.p_max_elec_w <= 0.0:
@@ -618,6 +621,15 @@ class Mission:
     def areal_structural_density(self) -> float:
         """Surface structural density (kg/m^2) used for wing skin and vertical fins."""
         return float(self.skin_density_kg_m2)
+
+    @property
+    def payload_mass_kg(self) -> float:
+        """Alias for fixed payload/avionics mass (kg)."""
+        return float(self.fixed_mass_kg)
+
+    @payload_mass_kg.setter
+    def payload_mass_kg(self, value: float) -> None:
+        self.fixed_mass_kg = _require_positive(value, "payload_mass_kg")
 
     def to_profile(self, camber: float = 0.0, reflex: float = 0.0) -> AirfoilProfile:
         """Build a validated AirfoilProfile from mission aerodynamic properties."""
@@ -1794,6 +1806,8 @@ class JobConfig:
     bounds: dict[str, list] = field(default_factory=dict)
     name: str = "projet"
     param_mode: str = "smooth"
+    root_profile: str = "MH 60 (Réf. Reflex)"
+    tip_profile: str = "Identique emplanture"
 
     def __post_init__(self) -> None:
         """Validate configuration fields and enforce mode-specific guardrails."""
@@ -1991,6 +2005,8 @@ class JobConfig:
             bounds={k: list(v) for k, v in (d.get("bounds") or {}).items()},
             name=d.get("name", "projet"),
             param_mode=param_mode,
+            root_profile=str(d.get("root_profile", "MH 60 (Réf. Reflex)")),
+            tip_profile=str(d.get("tip_profile", "Identique emplanture")),
         )
 
     @staticmethod

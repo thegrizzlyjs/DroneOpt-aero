@@ -387,10 +387,11 @@ def test_studio_solver_launch_buttons_and_vlm_nsga2_cfd_wiring(qtbot, tmp_path: 
         assert studio.properties_editor.btn_run_nsga2.isVisible() is True
         assert studio.properties_editor.btn_run_cfd.isVisible() is True
 
-        # 2. Évaluation VLM instantanée via bouton PropertiesEditor
+        # 2. Évaluation VLM asynchrone via bouton PropertiesEditor
         vlm_events: list[dict[str, Any]] = []
         studio.vlmEvaluated.connect(vlm_events.append)
         studio.properties_editor.btn_eval_vlm.click()
+        qtbot.waitUntil(lambda: len(vlm_events) >= 1, timeout=15000)
         QApplication.processEvents()
         assert len(vlm_events) == 1
         assert vlm_events[0]["valid"] is True

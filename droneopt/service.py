@@ -5,6 +5,7 @@ and file-system run orchestration out of the Streamlit UI layer (`app.py`).
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
@@ -32,7 +33,7 @@ from .config import (
     variables_for,
     variables_near_bounds,
 )
-from .aero import profile_cd0
+from .aero import compute_vlm_polar, profile_cd0
 from .cfd_runner import (
     BatchCfdCandidateResult,
     CFDConfig,
@@ -49,6 +50,7 @@ from .cfd_runner import (
     read_solver_log_tail,
     resolve_resource_path,
     run_cfd_batch,
+    run_single_cfd,
     stop_cfd_case,
 )
 from .evaluate import active_constraints, evaluate_design, violated_constraints
@@ -194,6 +196,43 @@ def evaluate_start_design(job: JobConfig) -> dict[str, Any]:
     result["violated_constraints"] = (
         violated_constraints(result["g"]) if result.get("valid") else []
     )
+    return result
+
+
+def evaluate_design_with_polar(
+    job: JobConfig,
+    x: np.ndarray | Sequence[float] | None = None,
+    *,
+    alphas_deg: Sequence[float] | None = None,
+    alpha_ref_deg: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate flight metrics via VLM and compute angle-of-attack polar + panel loading."""
+    x_vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    result = evaluate_design(x_vec, job)
+    result["violated_constraints"] = (
+        violated_constraints(result["g"]) if result.get("valid") else []
+    )
+    cl_raw = result.get("CL_cruise")
+    cl_cruise = float(cl_raw) if cl_raw is not None and np.isfinite(float(cl_raw)) else None
+    try:
+        polar_data = compute_vlm_polar(
+            x_vec,
+            job,
+            alphas_deg=alphas_deg,
+            alpha_ref_deg=alpha_ref_deg,
+            cl_cruise=cl_cruise,
+        )
+        result["polar"] = polar_data
+        result["flight_point"] = polar_data.get("flight_point", {})
+        result["spanwise"] = polar_data.get("spanwise", {})
+        result["vlm_panels"] = polar_data.get("vlm_panels", {})
+        result["polar_error"] = ""
+    except Exception as exc:  # noqa: BLE001
+        result["polar"] = {}
+        result["flight_point"] = {}
+        result["spanwise"] = {}
+        result["vlm_panels"] = {}
+        result["polar_error"] = f"{type(exc).__name__}: {exc}"
     return result
 
 
@@ -1394,18 +1433,26 @@ def run_pareto_cfd_batch(
     top_n: int = 3,
     cfd_options: CfdOptions | None = None,
     progress_callback: Any | None = None,
+    status_callback: Any | None = None,
+    log_callback: Any | None = None,
 ) -> dict[str, Any]:
     """Run sequential RANS CFD validation for the top-N selected Pareto candidates."""
     out_path = Path(output_dir)
     candidates = build_cfd_batch_candidates(candidates_source, job, top_n=top_n)
-    results = run_cfd_batch(
-        candidates=candidates,
-        mission_config=job,
-        cfd_options=cfd_options or CfdOptions(),
-        output_dir=out_path,
-        top_n=top_n,
-        progress_callback=progress_callback,
-    )
+    batch_kw: dict[str, Any] = {
+        "candidates": candidates,
+        "mission_config": job,
+        "cfd_options": cfd_options or CfdOptions(),
+        "output_dir": out_path,
+        "top_n": top_n,
+        "progress_callback": progress_callback,
+    }
+    batch_params = inspect.signature(run_cfd_batch).parameters
+    if status_callback is not None and "status_callback" in batch_params:
+        batch_kw["status_callback"] = status_callback
+    if log_callback is not None and "log_callback" in batch_params:
+        batch_kw["log_callback"] = log_callback
+    results = run_cfd_batch(**batch_kw)
     results_df = pd.DataFrame([r.to_dict() for r in results])
     return {
         "output_dir": out_path,
@@ -1415,6 +1462,86 @@ def run_pareto_cfd_batch(
         "n_success": sum(1 for r in results if r.status == "SUCCESS"),
         "n_skipped": sum(1 for r in results if r.status == "SKIPPED"),
         "n_failed": sum(1 for r in results if r.status == "FAILED"),
+    }
+
+
+def run_single_design_cfd(
+    job: JobConfig,
+    x: np.ndarray | Sequence[float] | None = None,
+    *,
+    design_id: str = "design_actuel",
+    metrics: Mapping[str, Any] | None = None,
+    output_dir: Path | str,
+    cfd_options: CfdOptions | None = None,
+    status_callback: Any | None = None,
+    log_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Execute Gmsh meshing and CFD validation on the active viewport geometry."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    x_vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    eval_metrics = dict(metrics) if metrics is not None else evaluate_design(x_vec, job)
+    opts = cfd_options or CfdOptions()
+
+    cl_val = float(eval_metrics.get("CL_cruise", 0.25) or 0.25)
+    cd_val = float(eval_metrics.get("CD", 0.015) or 0.015)
+    eff_val = float(
+        eval_metrics.get("finesse", cl_val / cd_val if abs(cd_val) > 1e-12 else 0.0) or 0.0
+    )
+    alpha_val = float(
+        opts.alpha_deg
+        if opts.alpha_deg is not None
+        else getattr(job.mission, "alpha_deg", eval_metrics.get("alpha_trim_deg", 3.0))
+    )
+    raw_cg = eval_metrics.get("x_cg_m")
+    cg_val = float(raw_cg) if raw_cg is not None and np.isfinite(float(raw_cg)) else None
+    cmy_val = float(eval_metrics.get("cm_trim", 0.0) or 0.0)
+
+    cand = CandidateResult(
+        id=design_id,
+        design=decode(x_vec, job.param_mode),
+        cl=cl_val if np.isfinite(cl_val) else 0.25,
+        cd=cd_val if np.isfinite(cd_val) else 0.015,
+        efficiency=eff_val if np.isfinite(eff_val) else 0.0,
+        alpha_deg=alpha_val,
+        beta_deg=float(opts.beta_deg or 0.0),
+        x_cg_m=cg_val,
+        cmy_vlm=cmy_val if np.isfinite(cmy_val) else 0.0,
+        param_mode=job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+        propeller=job.propeller,
+        metrics=eval_metrics,
+    )
+    res = run_single_cfd(
+        cand,
+        job,
+        opts,
+        out_path,
+        design_name="design_cfd_01",
+        status_callback=status_callback,
+        log_callback=log_callback,
+    )
+    summary_path = out_path / "cfd_batch_summary.json"
+    tmp_summary = summary_path.with_suffix(".tmp")
+    tmp_summary.write_text(
+        json.dumps([res.to_dict()], indent=2, ensure_ascii=False, allow_nan=False),
+        encoding="utf-8",
+    )
+    tmp_summary.replace(summary_path)
+    case_dir = out_path / "design_cfd_01"
+    vtu_info = select_cfd_result_file(case_dir)
+    results_df = pd.DataFrame([res.to_dict()])
+    return {
+        "output_dir": out_path,
+        "summary_path": summary_path,
+        "results": [res],
+        "result": res,
+        "results_df": results_df,
+        "vtu_info": vtu_info,
+        "n_success": 1 if res.status == "SUCCESS" else 0,
+        "n_skipped": 1 if res.status == "SKIPPED" else 0,
+        "n_failed": 1 if res.status == "FAILED" else 0,
     }
 
 

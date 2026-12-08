@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -97,6 +98,7 @@ class AnalyticsDrawer(QFrame):
         self._candidate_vectors: list[list[float]] = []
         self._last_hovered_idx: int | None = None
         self.active_candidate_index: int | None = None
+        self._last_vlm_polar: dict[str, Any] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -259,7 +261,70 @@ class AnalyticsDrawer(QFrame):
 
         self.plots_splitter.setStretchFactor(0, 4)
         self.plots_splitter.setStretchFactor(1, 6)
-        root.addWidget(self.plots_splitter, stretch=1)
+
+        # -- Onglet 2 : Polaires VLM 2D/3D (CL(α), CD/L/D, Répartition cl(y)) -- #
+        self.polar_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.polar_splitter.setObjectName("AnalyticsPolarSplitter")
+
+        self.polar_cl_plot = pg.PlotWidget(title="Polaire VLM : CL(α) & Cm(α)")
+        self.polar_cl_plot.setObjectName("AnalyticsPolarClPlot")
+        self.polar_cl_plot.setBackground("#242424")
+        self.polar_cl_plot.showGrid(x=True, y=True, alpha=0.22)
+        self.polar_cl_plot.addLegend(offset=(8, 8))
+        self.polar_cl_plot.setLabel("bottom", "Incidence α (°)")
+        self.polar_cl_plot.setLabel("left", "CL / Cm")
+        self.curve_polar_cl = self.polar_cl_plot.plot(
+            [], [], pen=pg.mkPen("#4A90E2", width=2), symbol="o", symbolSize=5, name="CL(α)"
+        )
+        self.curve_polar_cm = self.polar_cl_plot.plot(
+            [], [], pen=pg.mkPen("#E87D0D", width=2, style=Qt.PenStyle.DashLine), name="Cm(α)"
+        )
+        self.polar_splitter.addWidget(self.polar_cl_plot)
+
+        self.polar_drag_plot = pg.PlotWidget(title="Finesse L/D(α) & Traînée CD(α)")
+        self.polar_drag_plot.setObjectName("AnalyticsPolarDragPlot")
+        self.polar_drag_plot.setBackground("#242424")
+        self.polar_drag_plot.showGrid(x=True, y=True, alpha=0.22)
+        self.polar_drag_plot.addLegend(offset=(8, 8))
+        self.polar_drag_plot.setLabel("bottom", "Incidence α (°)")
+        self.polar_drag_plot.setLabel("left", "L/D / 100·CD")
+        self.curve_polar_ld = self.polar_drag_plot.plot(
+            [], [], pen=pg.mkPen("#6BBF4E", width=2), symbol="t", symbolSize=5, name="L/D(α)"
+        )
+        self.curve_polar_cd = self.polar_drag_plot.plot(
+            [], [], pen=pg.mkPen("#F59E0B", width=2, style=Qt.PenStyle.DotLine), name="100·CD(α)"
+        )
+        self.polar_splitter.addWidget(self.polar_drag_plot)
+
+        self.spanwise_plot = pg.PlotWidget(title="Distribution de Portance en Envergure cl(y)")
+        self.spanwise_plot.setObjectName("AnalyticsSpanwisePlot")
+        self.spanwise_plot.setBackground("#242424")
+        self.spanwise_plot.showGrid(x=True, y=True, alpha=0.22)
+        self.spanwise_plot.addLegend(offset=(8, 8))
+        self.spanwise_plot.setLabel("bottom", "Demi-envergure y (m)")
+        self.spanwise_plot.setLabel("left", "cl local")
+        self.curve_spanwise_cl = self.spanwise_plot.plot(
+            [], [], pen=pg.mkPen("#38BDF8", width=2), name="cl(y) croisière"
+        )
+        self.curve_spanwise_clmax = self.spanwise_plot.plot(
+            [], [], pen=pg.mkPen("#E05252", width=1.8, style=Qt.PenStyle.DashLine), name="clmax(y)"
+        )
+        self.polar_splitter.addWidget(self.spanwise_plot)
+        self.polar_splitter.setStretchFactor(0, 1)
+        self.polar_splitter.setStretchFactor(1, 1)
+        self.polar_splitter.setStretchFactor(2, 1)
+
+        self.view_tabs = QTabWidget(self)
+        self.view_tabs.setObjectName("AnalyticsViewTabs")
+        self.view_tabs.setDocumentMode(True)
+        self.view_tabs.setStyleSheet(
+            "QTabWidget::pane { border: 0px; background-color: #242424; }"
+            "QTabBar::tab { background: #2B2B2B; color: #CCCCCC; padding: 4px 10px; font-size: 11px; border-bottom: 1px solid #222222; }"
+            "QTabBar::tab:selected { background: #4772B3; color: #FFFFFF; font-weight: 700; }"
+        )
+        self.view_tabs.addTab(self.plots_splitter, "Optimisation & Pareto")
+        self.view_tabs.addTab(self.polar_splitter, "Polaires VLM 2D/3D")
+        root.addWidget(self.view_tabs, stretch=1)
 
         # Barre d'état compacte du candidat survolé / sélectionné
         self.lbl_active_candidate = QLabel("Aucun candidat Pareto actif.", self)
@@ -297,6 +362,42 @@ class AnalyticsDrawer(QFrame):
         }
         col = color_map.get(norm, "#9E9E9E")
         self.lbl_solver_status.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600;")
+
+    # ------------------------------------------------------------------ #
+    # Polaires VLM 2D/3D
+    # ------------------------------------------------------------------ #
+    def update_vlm_polar(self, payload: Mapping[str, Any] | None) -> None:
+        """Populate CL(α), Cm(α), CD/L/D(α), and spanwise cl(y) plots from VLM polar output."""
+        if not payload:
+            return
+        polar = payload.get("polar") if isinstance(payload.get("polar"), Mapping) else payload
+        if not isinstance(polar, Mapping):
+            return
+        alphas = np.asarray(polar.get("alphas_deg") or [], dtype=float)
+        cl = np.asarray(polar.get("CL") or [], dtype=float)
+        cm = np.asarray(polar.get("Cm") or [], dtype=float)
+        cd = np.asarray(polar.get("CD") or [], dtype=float)
+        ld = np.asarray(polar.get("LD") or [], dtype=float)
+        if alphas.size > 0 and cl.size == alphas.size:
+            self.curve_polar_cl.setData(alphas, cl)
+            if cm.size == alphas.size:
+                self.curve_polar_cm.setData(alphas, cm)
+            if ld.size == alphas.size:
+                self.curve_polar_ld.setData(alphas, ld)
+            if cd.size == alphas.size:
+                self.curve_polar_cd.setData(alphas, cd * 100.0)
+
+        spanwise = payload.get("spanwise") if isinstance(payload.get("spanwise"), Mapping) else polar.get("spanwise")
+        if isinstance(spanwise, Mapping):
+            y_arr = np.asarray(spanwise.get("y") or [], dtype=float)
+            cl_arr = np.asarray(spanwise.get("cl") or [], dtype=float)
+            clmax_arr = np.asarray(spanwise.get("cl_max") or [], dtype=float)
+            if y_arr.size > 0 and cl_arr.size == y_arr.size:
+                self.curve_spanwise_cl.setData(y_arr, cl_arr)
+                if clmax_arr.size == y_arr.size:
+                    self.curve_spanwise_clmax.setData(y_arr, clmax_arr)
+
+        self._last_vlm_polar = dict(polar)
 
     # ------------------------------------------------------------------ #
     # Courbes de convergence

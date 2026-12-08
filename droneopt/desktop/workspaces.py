@@ -15,15 +15,21 @@ from PySide6.QtCore import QEvent, QObject, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QMouseEvent, QPageSize, QPdfWriter, QTextDocument
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -33,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from droneopt.cfd_runner import BatchCfdCandidateResult, CfdOptions
 from droneopt.config import JobConfig, decode, keys_for, planform
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
@@ -53,18 +60,24 @@ from droneopt.desktop.workspace_state import (
     load_workspace_state,
     save_workspace_state as persist_workspace_state,
 )
+from droneopt.selection import rank_pareto_with_cfd
 from droneopt.service import (
     DEFAULT_MIN_TE_THICKNESS,
     build_certification_report_markdown,
     build_fast_aircraft_preview_mesh,
+    evaluate_design_with_polar,
     evaluate_start_design,
     export_assembly_step,
     export_assembly_stl,
+    export_standalone_cfd_package,
+    list_completed_runs,
     load_run_analysis,
     parse_progress_metrics,
     read_progress,
     read_run_log_tail,
     run_pareto_cfd_batch,
+    run_single_design_cfd,
+    select_cfd_result_file,
     validate_mesh,
 )
 
@@ -148,6 +161,9 @@ class WorkspaceTopBar(QFrame):
     workspaceSelected = Signal(str)
     shadingSelected = Signal(str)
     runSolverToggled = Signal()
+    openProjectRequested = Signal()
+    saveProjectRequested = Signal()
+    toggleLogsRequested = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Build the 32 px TopBar ribbon."""
@@ -171,7 +187,38 @@ class WorkspaceTopBar(QFrame):
         self.lbl_project_title.setStyleSheet("color: #E6E6E6; font-weight: 700; font-size: 12px;")
         layout.addWidget(self.lbl_project_title)
 
-        layout.addSpacing(8)
+        io_btn_style = (
+            "QPushButton { background-color: #2B2B2B; border: 1px solid #222222;"
+            " border-radius: 4px; padding: 1px 7px; font-size: 11px; color: #CCCCCC; }"
+            "QPushButton:hover { background-color: #3D3D3D; }"
+            "QPushButton:checked { background-color: #4772B3; border-color: #4772B3; color: #FFFFFF; }"
+        )
+        self.btn_open_project = QPushButton("Ouvrir", self)
+        self.btn_open_project.setObjectName("TopBarOpenProjectBtn")
+        self.btn_open_project.setFixedHeight(22)
+        self.btn_open_project.setToolTip("Charger un projet (.json)")
+        self.btn_open_project.setStyleSheet(io_btn_style)
+        self.btn_open_project.clicked.connect(self.openProjectRequested.emit)
+        layout.addWidget(self.btn_open_project)
+
+        self.btn_save_project = QPushButton("Sauver", self)
+        self.btn_save_project.setObjectName("TopBarSaveProjectBtn")
+        self.btn_save_project.setFixedHeight(22)
+        self.btn_save_project.setToolTip("Sauvegarder la configuration projet (.json)")
+        self.btn_save_project.setStyleSheet(io_btn_style)
+        self.btn_save_project.clicked.connect(self.saveProjectRequested.emit)
+        layout.addWidget(self.btn_save_project)
+
+        self.btn_toggle_logs = QPushButton("Logs", self)
+        self.btn_toggle_logs.setObjectName("TopBarToggleLogsBtn")
+        self.btn_toggle_logs.setCheckable(True)
+        self.btn_toggle_logs.setFixedHeight(22)
+        self.btn_toggle_logs.setToolTip("Afficher / masquer la console temps réel des solveurs")
+        self.btn_toggle_logs.setStyleSheet(io_btn_style)
+        self.btn_toggle_logs.toggled.connect(self.toggleLogsRequested.emit)
+        layout.addWidget(self.btn_toggle_logs)
+
+        layout.addSpacing(4)
 
         # Sélecteur de Workspaces (Modeling | Optimization | CFD Tunnel | Export & Fab)
         self.workspace_group = QButtonGroup(self)
@@ -385,22 +432,26 @@ class DetachablePanelHost(QFrame):
 
 
 class ExportFabPanel(QFrame):
-    """Watertight geometry audit (TE thickness, volume, manifold) and CAD/PDF exporter."""
+    """Watertight geometry audit (TE thickness, volume, manifold) and CAD/SU2/PDF/MD exporter."""
 
     exportCompleted = Signal(str)
+    exportError = Signal(str)
 
     def __init__(
         self,
         job: JobConfig | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        """Build the Export & Fab audit card and STL/STEP/PDF triggers."""
+        """Build the Export & Fab audit card and STL/STEP/SU2/PDF/MD triggers."""
         super().__init__(parent)
         self.setObjectName("ExportFabPanel")
         self.setProperty("blenderEditor", True)
         self._job: JobConfig = job if job is not None else JobConfig()
         self.last_audit: dict[str, Any] = {}
         self.last_exported_path: Path | None = None
+        self._last_metrics: dict[str, Any] | None = None
+        self._last_cfd_rows: list[dict[str, Any]] | None = None
+        self._last_cfd_case_dir: Path | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -425,16 +476,32 @@ class ExportFabPanel(QFrame):
         dir_row.addWidget(self.edit_output_dir, stretch=1)
         root.addLayout(dir_row)
 
-        btns_box = QGroupBox("Livrables CAO & Homologation", self)
+        opts_box = QGroupBox("Options d'assemblage", self)
+        opts_layout = QVBoxLayout(opts_box)
+        self.chk_include_propeller = QCheckBox("Inclure cône et pales d'hélice arrière", opts_box)
+        self.chk_include_propeller.setChecked(True)
+        self.chk_include_volume_mesh = QCheckBox("Inclure maillage volumique .su2 dans l'archive", opts_box)
+        self.chk_include_volume_mesh.setChecked(True)
+        opts_layout.addWidget(self.chk_include_propeller)
+        opts_layout.addWidget(self.chk_include_volume_mesh)
+        root.addWidget(opts_box)
+
+        btns_box = QGroupBox("Livrables CAO, CFD & Homologation", self)
         btns_layout = QVBoxLayout(btns_box)
         self.btn_export_stl = QPushButton("Exporter STL Binaire Étanche (.stl)", btns_box)
         self.btn_export_step = QPushButton("Exporter Solide B-Rep STEP (.step)", btns_box)
+        self.btn_export_su2_pkg = QPushButton("Exporter Package SU2 Autonome (.zip)", btns_box)
+        self.btn_export_md = QPushButton("Exporter Rapport Technique (.md)", btns_box)
         self.btn_export_pdf = QPushButton("Générer Dossier Technique PDF (.pdf)", btns_box)
-        self.btn_export_stl.clicked.connect(lambda: self.export_stl())
-        self.btn_export_step.clicked.connect(lambda: self.export_step())
-        self.btn_export_pdf.clicked.connect(lambda: self.export_pdf_report())
+        self.btn_export_stl.clicked.connect(lambda: self._run_export(self.export_stl))
+        self.btn_export_step.clicked.connect(lambda: self._run_export(self.export_step))
+        self.btn_export_su2_pkg.clicked.connect(lambda: self._run_export(self.export_su2_package))
+        self.btn_export_md.clicked.connect(lambda: self._run_export(self.export_markdown_report))
+        self.btn_export_pdf.clicked.connect(lambda: self._run_export(self.export_pdf_report))
         btns_layout.addWidget(self.btn_export_stl)
         btns_layout.addWidget(self.btn_export_step)
+        btns_layout.addWidget(self.btn_export_su2_pkg)
+        btns_layout.addWidget(self.btn_export_md)
         btns_layout.addWidget(self.btn_export_pdf)
         root.addWidget(btns_box)
 
@@ -445,6 +512,30 @@ class ExportFabPanel(QFrame):
         root.addStretch(1)
 
         self.refresh_audit(self._job)
+
+    def _run_export(self, fn: Any) -> None:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - UI button click must surface error visibly
+            msg = f"Échec export : {exc}"
+            self.lbl_status.setText(msg)
+            self.lbl_status.setStyleSheet("color: #E05252; font-weight: 600;")
+            self.exportError.emit(msg)
+
+    def set_telemetry_context(
+        self,
+        *,
+        metrics: Mapping[str, Any] | None = None,
+        cfd_rows: Sequence[Mapping[str, Any]] | None = None,
+        cfd_case_dir: Path | str | None = None,
+    ) -> None:
+        """Store latest VLM/CFD telemetry to enrich exported packages and reports."""
+        if metrics is not None:
+            self._last_metrics = dict(metrics)
+        if cfd_rows is not None:
+            self._last_cfd_rows = [dict(r) for r in cfd_rows]
+        if cfd_case_dir is not None:
+            self._last_cfd_case_dir = Path(cfd_case_dir)
 
     def set_job_config(self, job: JobConfig) -> None:
         """Update active JobConfig and recompute watertight CAD audit."""
@@ -496,8 +587,13 @@ class ExportFabPanel(QFrame):
         """Export watertight binary STL for the active design."""
         out_dir = Path(self.edit_output_dir.text().strip() or (Path("runs") / "exports"))
         target = Path(filepath) if filepath is not None else out_dir / f"{self._job.name or 'drone'}.stl"
-        res = export_assembly_stl(self._job, target)
+        res = export_assembly_stl(
+            self._job,
+            target,
+            include_propeller=bool(self.chk_include_propeller.isChecked()),
+        )
         self.last_exported_path = res
+        self.lbl_status.setStyleSheet("")
         self.lbl_status.setText(f"STL exporté : {res}")
         self.exportCompleted.emit(str(res))
         return res
@@ -506,11 +602,50 @@ class ExportFabPanel(QFrame):
         """Export ISO-10303-21 STEP solid assembly."""
         out_dir = Path(self.edit_output_dir.text().strip() or (Path("runs") / "exports"))
         target = Path(filepath) if filepath is not None else out_dir / f"{self._job.name or 'drone'}.step"
-        res = export_assembly_step(self._job, target)
+        res = export_assembly_step(
+            self._job,
+            target,
+            include_propeller_blades=bool(self.chk_include_propeller.isChecked()),
+        )
         self.last_exported_path = res
+        self.lbl_status.setStyleSheet("")
         self.lbl_status.setText(f"STEP exporté : {res}")
         self.exportCompleted.emit(str(res))
         return res
+
+    def export_su2_package(self, filepath: Path | str | None = None) -> Path:
+        """Export standalone SU2 archive (.zip with .cfg, .su2 volume mesh, run script)."""
+        out_dir = Path(self.edit_output_dir.text().strip() or (Path("runs") / "exports"))
+        target = Path(filepath) if filepath is not None else out_dir / f"{self._job.name or 'drone'}_su2_pkg.zip"
+        res = export_standalone_cfd_package(
+            self._job,
+            target,
+            source_case_dir=self._last_cfd_case_dir,
+            include_volume_mesh=bool(self.chk_include_volume_mesh.isChecked()),
+            alpha_deg=float(getattr(self._job.mission, "alpha_deg", 3.0)),
+        )
+        self.last_exported_path = res
+        self.lbl_status.setStyleSheet("")
+        self.lbl_status.setText(f"Package SU2 exporté : {res}")
+        self.exportCompleted.emit(str(res))
+        return res
+
+    def export_markdown_report(self, filepath: Path | str | None = None) -> Path:
+        """Generate a technical certification Markdown report."""
+        out_dir = Path(self.edit_output_dir.text().strip() or (Path("runs") / "exports"))
+        target = Path(filepath) if filepath is not None else out_dir / f"{self._job.name or 'drone'}_homologation.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        md_text = build_certification_report_markdown(
+            self._job,
+            metrics=self._last_metrics,
+            cfd_rows=self._last_cfd_rows,
+        )
+        target.write_text(md_text, encoding="utf-8")
+        self.last_exported_path = target
+        self.lbl_status.setStyleSheet("")
+        self.lbl_status.setText(f"Rapport Markdown exporté : {target}")
+        self.exportCompleted.emit(str(target))
+        return target
 
     def export_pdf_report(self, filepath: Path | str | None = None) -> Path:
         """Generate a technical PDF certification report via QPdfWriter."""
@@ -518,20 +653,30 @@ class ExportFabPanel(QFrame):
         out_dir.mkdir(parents=True, exist_ok=True)
         target = Path(filepath) if filepath is not None else out_dir / f"{self._job.name or 'drone'}_homologation.pdf"
         target.parent.mkdir(parents=True, exist_ok=True)
-        md_text = build_certification_report_markdown(self._job)
+        md_text = build_certification_report_markdown(
+            self._job,
+            metrics=self._last_metrics,
+            cfd_rows=self._last_cfd_rows,
+        )
         writer = QPdfWriter(str(target))
         writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
         doc = QTextDocument()
         doc.setMarkdown(md_text)
         doc.print_(writer)
         self.last_exported_path = target
+        self.lbl_status.setStyleSheet("")
         self.lbl_status.setText(f"PDF exporté : {target}")
         self.exportCompleted.emit(str(target))
         return target
 
 
 class CfdBatchDrawer(QFrame):
-    """Compact bottom drawer inside CFD Tunnel workspace for Top-N SU2 audit inspection."""
+    """Bottom drawer inside CFD Tunnel workspace for Top-N SU2 audit, current audit, and reranking."""
+
+    auditCurrentRequested = Signal()
+    loadLatestParetoRequested = Signal()
+    rerankParetoRequested = Signal()
+    candidateRowSelected = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -539,47 +684,130 @@ class CfdBatchDrawer(QFrame):
         self.setStyleSheet(
             "QFrame#CfdBatchDrawer { background-color: #2A2A2A; border-top: 1px solid #222222; }"
         )
+        self._rows_data: list[dict[str, Any]] = []
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 4, 8, 6)
         root.setSpacing(4)
 
         bar = QHBoxLayout()
-        lbl = QLabel("Audit CFD Batch Top N (SU2 Navier-Stokes)", self)
+        bar.setSpacing(6)
+        lbl = QLabel("Audit CFD RANS (Gmsh + SU2)", self)
         lbl.setStyleSheet("color: #E6E6E6; font-size: 11px; font-weight: 700;")
         bar.addWidget(lbl)
+
+        self.btn_load_latest_pareto = QPushButton("Charger Dernier Pareto", self)
+        self.btn_load_latest_pareto.setObjectName("CfdLoadLatestParetoBtn")
+        self.btn_load_latest_pareto.clicked.connect(self.loadLatestParetoRequested.emit)
+        bar.addWidget(self.btn_load_latest_pareto)
+
+        self.btn_audit_current = QPushButton("Auditer Géométrie Courante", self)
+        self.btn_audit_current.setObjectName("CfdAuditCurrentBtn")
+        self.btn_audit_current.clicked.connect(self.auditCurrentRequested.emit)
+        bar.addWidget(self.btn_audit_current)
+
         bar.addStretch(1)
         bar.addWidget(QLabel("Top N :", self))
         self.spin_top_n = QSpinBox(self)
-        self.spin_top_n.setRange(1, 10)
+        self.spin_top_n.setRange(1, 20)
         self.spin_top_n.setValue(3)
         bar.addWidget(self.spin_top_n)
+
         self.btn_launch_batch = QPushButton("Auditer Top N", self)
+        self.btn_launch_batch.setObjectName("CfdLaunchBatchBtn")
+        self.btn_launch_batch.setProperty("accentActive", True)
         bar.addWidget(self.btn_launch_batch)
+
+        self.btn_rerank_cfd = QPushButton("Reclasser Pareto (CFD)", self)
+        self.btn_rerank_cfd.setObjectName("CfdRerankParetoBtn")
+        self.btn_rerank_cfd.setEnabled(False)
+        self.btn_rerank_cfd.clicked.connect(self.rerankParetoRequested.emit)
+        bar.addWidget(self.btn_rerank_cfd)
         root.addLayout(bar)
 
-        self.table = QTableWidget(0, 5, self)
-        self.table.setHorizontalHeaderLabels(["Candidat", "CL (CFD)", "CD (CFD)", "L/D", "Statut"])
+        self.table = QTableWidget(0, 7, self)
+        self.table.setObjectName("CfdComparisonTable")
+        self.table.setHorizontalHeaderLabels(
+            ["Candidat", "Statut", "CL (VLM)", "CD (VLM)", "CL (CFD)", "CD (CFD)", "Δ(L/D) %"]
+        )
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.cellClicked.connect(lambda r, _c: self.candidateRowSelected.emit(int(r)))
         root.addWidget(self.table, stretch=1)
 
+    @staticmethod
+    def _fmt_num(val: Any, fmt: str) -> str:
+        if val is None or isinstance(val, bool):
+            return "—"
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return "—"
+        return format(fval, fmt) if math.isfinite(fval) else "—"
+
+    def set_candidate_status(self, idx: int, design_id: str, status_text: str) -> None:
+        """Update live candidate status string in the CFD table."""
+        if 0 <= idx < self.table.rowCount():
+            it_id = self.table.item(idx, 0)
+            if it_id is not None and not it_id.text():
+                it_id.setText(design_id)
+            it_st = self.table.item(idx, 1)
+            if it_st is None:
+                it_st = QTableWidgetItem(status_text)
+                it_st.setFlags(it_st.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(idx, 1, it_st)
+            else:
+                it_st.setText(status_text)
+        if 0 <= idx < len(self._rows_data):
+            self._rows_data[idx]["status"] = status_text
+
     def populate_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        """Populate compact Top-N CFD audit summary table."""
-        self.table.setRowCount(len(rows))
-        for r_idx, row in enumerate(rows):
-            cl = float(row.get("cl_cfd", row.get("CL_cruise", 0.0)) or 0.0)
-            cd = float(row.get("cd_cfd", row.get("CD", 0.02)) or 0.02)
-            ld = cl / max(cd, 1e-6)
+        """Populate 7-column VLM vs CFD comparison table without failing on None/NaN values."""
+        self._rows_data = [dict(r) for r in rows]
+        self.table.setRowCount(len(self._rows_data))
+        for r_idx, row in enumerate(self._rows_data):
+            cl_vlm = row.get("cl_vlm", row.get("CL_cruise", row.get("cl")))
+            cd_vlm = row.get("cd_vlm", row.get("CD", row.get("cd")))
+            cl_cfd = row.get("cl_cfd")
+            cd_cfd = row.get("cd_cfd")
+
+            ld_vlm = row.get("ld_vlm", row.get("finesse", row.get("efficiency")))
+            if ld_vlm is None and cl_vlm is not None and cd_vlm not in (None, 0):
+                try:
+                    ld_vlm = float(cl_vlm) / float(cd_vlm)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    ld_vlm = None
+            ld_cfd = row.get("ld_cfd")
+            if ld_cfd is None and cl_cfd is not None and cd_cfd not in (None, 0):
+                try:
+                    ld_cfd = float(cl_cfd) / float(cd_cfd)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    ld_cfd = None
+
+            delta_ld_pct = row.get("delta_ld_pct")
+            if delta_ld_pct is None and ld_vlm not in (None, 0) and ld_cfd is not None:
+                try:
+                    lv, lc = float(ld_vlm), float(ld_cfd)
+                    if math.isfinite(lv) and math.isfinite(lc) and abs(lv) > 1e-12:
+                        delta_ld_pct = ((lc / lv) - 1.0) * 100.0
+                except (TypeError, ValueError):
+                    delta_ld_pct = None
+
+            status_str = str(row.get("status", "En attente"))
+            err_msg = str(row.get("error_message") or "")
             vals = (
-                str(row.get("id", f"#{r_idx + 1:03d}")),
-                f"{cl:.3f}",
-                f"{cd:.4f}",
-                f"{ld:.2f}",
-                str(row.get("status", "Prêt")),
+                str(row.get("id") or row.get("design_id") or f"#{r_idx + 1:03d}"),
+                status_str,
+                self._fmt_num(cl_vlm, ".3f"),
+                self._fmt_num(cd_vlm, ".4f"),
+                self._fmt_num(cl_cfd, ".3f"),
+                self._fmt_num(cd_cfd, ".4f"),
+                (f"{float(delta_ld_pct):+.1f} %" if delta_ld_pct is not None and math.isfinite(float(delta_ld_pct)) else "—"),
             )
             for c_idx, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if err_msg and c_idx == 1:
+                    it.setToolTip(err_msg)
                 self.table.setItem(r_idx, c_idx, it)
 
 
@@ -591,7 +819,13 @@ class StudioWorkspaceManager(QWidget):
     timelineMorphUpdated = Signal(dict)
     probePointReceived = Signal(dict)
     solverStateChanged = Signal(str)
+    solverError = Signal(str)
     vlmEvaluated = Signal(dict)
+    cfdAuditFinished = Signal(dict)
+    paretoReranked = Signal(object)
+    projectLoaded = Signal(str)
+    projectSaved = Signal(str)
+    _cfdStatusEvent = Signal(int, str, str)
 
     def __init__(
         self,
@@ -602,6 +836,7 @@ class StudioWorkspaceManager(QWidget):
         viewport: QWidget | None = None,
         state_path: Path | str | None = None,
         auto_persist_state: bool | None = None,
+        auto_eval_vlm_on_start: bool | None = None,
     ) -> None:
         """Construct the multi-workspace Blender studio shell and wire all cross-editor signals."""
         super().__init__(parent)
@@ -623,8 +858,20 @@ class StudioWorkspaceManager(QWidget):
             )
         else:
             self._auto_persist_state = bool(auto_persist_state)
+        if auto_eval_vlm_on_start is None:
+            self._auto_eval_vlm_on_start = (
+                not is_headless_qt() and "PYTEST_CURRENT_TEST" not in os.environ
+            )
+        else:
+            self._auto_eval_vlm_on_start = bool(auto_eval_vlm_on_start)
         self._used_state_fallback: bool = False
         self._resources_closed: bool = False
+        self._vlm_request_seq: int = 0
+        self._active_design_vector: list[float] | None = None
+        self._last_vlm_payload: dict[str, Any] | None = None
+        self._last_cfd_results: list[BatchCfdCandidateResult] = []
+        self._last_cfd_vtu_paths: list[Path | None] = []
+        self._nsga2_log_offset: int = 0
         self._custom_shortcuts: dict[str, str] = dict(DEFAULT_SHORTCUTS)
         self._recent_projects: list[str] = []
         self._t_panel_width: int = 42
@@ -710,12 +957,53 @@ class StudioWorkspaceManager(QWidget):
         cfd_side_layout.setContentsMargins(6, 8, 6, 8)
         cfd_side_layout.setSpacing(6)
         lbl_cfd_side = QLabel("Champs CFD", self.cfd_side_panel)
+        lbl_cfd_side.setMinimumWidth(36)
         lbl_cfd_side.setStyleSheet("color: #E6E6E6; font-weight: 700; font-size: 11px;")
         cfd_side_layout.addWidget(lbl_cfd_side)
         self.combo_tunnel_scalar = QComboBox(self.cfd_side_panel)
-        self.combo_tunnel_scalar.addItems(["Cp", "Mach", "|V|", "Pressure"])
-        self.combo_tunnel_scalar.setMinimumWidth(40)
+        self.combo_tunnel_scalar.addItems(["Cp", "Pressure_Coefficient", "Mach", "Velocity_Magnitude", "Pressure", "y+"])
+        self.combo_tunnel_scalar.setMinimumWidth(36)
         cfd_side_layout.addWidget(self.combo_tunnel_scalar)
+
+        self.btn_load_vtu = QPushButton("Ouvrir .vtu", self.cfd_side_panel)
+        self.btn_load_vtu.setObjectName("TunnelLoadVtuBtn")
+        self.btn_load_vtu.setMinimumWidth(36)
+        self.btn_load_vtu.clicked.connect(lambda: self._on_browse_vtu_clicked())
+        cfd_side_layout.addWidget(self.btn_load_vtu)
+
+        self.chk_slice = QCheckBox("Plan coupe", self.cfd_side_panel)
+        self.chk_slice.setMinimumWidth(36)
+        self.chk_slice.toggled.connect(lambda _c: self._on_tunnel_slice_changed())
+        cfd_side_layout.addWidget(self.chk_slice)
+        self.combo_slice_axis = QComboBox(self.cfd_side_panel)
+        self.combo_slice_axis.addItems(["X", "Y", "Z"])
+        self.combo_slice_axis.setMinimumWidth(36)
+        self.combo_slice_axis.currentIndexChanged.connect(lambda _i: self._on_tunnel_slice_changed())
+        cfd_side_layout.addWidget(self.combo_slice_axis)
+        self.slider_slice_pos = QSlider(Qt.Orientation.Horizontal, self.cfd_side_panel)
+        self.slider_slice_pos.setRange(0, 100)
+        self.slider_slice_pos.setValue(50)
+        self.slider_slice_pos.setMinimumWidth(36)
+        self.slider_slice_pos.valueChanged.connect(lambda _v: self._on_tunnel_slice_changed())
+        cfd_side_layout.addWidget(self.slider_slice_pos)
+
+        self.chk_streamlines = QCheckBox("Streamlines", self.cfd_side_panel)
+        self.chk_streamlines.setMinimumWidth(36)
+        self.chk_streamlines.toggled.connect(self._on_tunnel_streamlines_toggled)
+        cfd_side_layout.addWidget(self.chk_streamlines)
+
+        self.chk_isosurface = QCheckBox("Iso-surface", self.cfd_side_panel)
+        self.chk_isosurface.setMinimumWidth(36)
+        self.chk_isosurface.toggled.connect(lambda _c: self._on_tunnel_isosurface_changed())
+        cfd_side_layout.addWidget(self.chk_isosurface)
+        self.spin_iso_val = QDoubleSpinBox(self.cfd_side_panel)
+        self.spin_iso_val.setRange(-5.0, 5.0)
+        self.spin_iso_val.setSingleStep(0.1)
+        self.spin_iso_val.setValue(-0.5)
+        self.spin_iso_val.setMinimumWidth(36)
+        self.spin_iso_val.valueChanged.connect(lambda _v: self._on_tunnel_isosurface_changed())
+        cfd_side_layout.addWidget(self.spin_iso_val)
+
         cfd_side_layout.addStretch(1)
         self.right_stack.addWidget(self.cfd_side_panel)
 
@@ -732,6 +1020,54 @@ class StudioWorkspaceManager(QWidget):
         self.timeline_editor = TimelineEditor(self)
         root.addWidget(self.timeline_editor)
 
+        # -- Console Solveurs Repliable --------------------------------- #
+        self.solver_console_frame = QFrame(self)
+        self.solver_console_frame.setObjectName("SolverConsoleFrame")
+        self.solver_console_frame.setStyleSheet(
+            "QFrame#SolverConsoleFrame { background-color: #1D1D1D; border-top: 1px solid #222222; }"
+        )
+        console_vbox = QVBoxLayout(self.solver_console_frame)
+        console_vbox.setContentsMargins(8, 4, 8, 4)
+        console_vbox.setSpacing(4)
+        console_hdr = QHBoxLayout()
+        lbl_con = QLabel("Console Solveurs (VLM / NSGA-II / Gmsh / SU2_CFD)", self.solver_console_frame)
+        lbl_con.setStyleSheet("color: #CCCCCC; font-size: 11px; font-weight: 700;")
+        console_hdr.addWidget(lbl_con)
+        console_hdr.addStretch(1)
+        self.btn_clear_console = QPushButton("Effacer", self.solver_console_frame)
+        self.btn_clear_console.setFixedHeight(20)
+        console_hdr.addWidget(self.btn_clear_console)
+        console_vbox.addLayout(console_hdr)
+        self.solver_console = QPlainTextEdit(self.solver_console_frame)
+        self.solver_console.setObjectName("SolverConsoleOutput")
+        self.solver_console.setReadOnly(True)
+        self.solver_console.setMaximumBlockCount(1500)
+        self.solver_console.setFixedHeight(130)
+        self.solver_console.setStyleSheet(
+            "QPlainTextEdit { background-color: #141414; color: #D4D4D4; border: 1px solid #2B2B2B;"
+            " font-family: monospace; font-size: 11px; }"
+        )
+        self.btn_clear_console.clicked.connect(self.solver_console.clear)
+        console_vbox.addWidget(self.solver_console)
+        self.solver_console_frame.hide()
+        root.addWidget(self.solver_console_frame)
+
+        # -- Barre d'état compacte 22 px (Erreurs visibles) ------------- #
+        self.status_bar_frame = QFrame(self)
+        self.status_bar_frame.setObjectName("StudioStatusBar")
+        self.status_bar_frame.setFixedHeight(22)
+        self.status_bar_frame.setStyleSheet(
+            "QFrame#StudioStatusBar { background-color: #202020; border-top: 1px solid #181818; }"
+        )
+        sb_layout = QHBoxLayout(self.status_bar_frame)
+        sb_layout.setContentsMargins(10, 1, 10, 1)
+        sb_layout.setSpacing(8)
+        self.lbl_status_message = QLabel("Prêt", self.status_bar_frame)
+        self.lbl_status_message.setObjectName("StudioStatusMessageLabel")
+        self.lbl_status_message.setStyleSheet("color: #9E9E9E; font-size: 11px;")
+        sb_layout.addWidget(self.lbl_status_message, stretch=1)
+        root.addWidget(self.status_bar_frame)
+
         self._hosts_by_name = {
             "outliner": self.outliner_host,
             "properties": self.properties_host,
@@ -743,6 +1079,11 @@ class StudioWorkspaceManager(QWidget):
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.setInterval(2000)
         self._telemetry_timer.timeout.connect(self.top_bar.refresh_telemetry)
+
+        self._vlm_debounce_timer = QTimer(self)
+        self._vlm_debounce_timer.setSingleShot(True)
+        self._vlm_debounce_timer.setInterval(300)
+        self._vlm_debounce_timer.timeout.connect(lambda: self.evaluate_vlm())
 
         self.thread_pool = QThreadPool(self)
         self._active_workers: set[WorkerRunnable] = set()
@@ -760,6 +1101,8 @@ class StudioWorkspaceManager(QWidget):
             self.restore_workspace_state()
         else:
             self.set_workspace("Modeling")
+        if self._auto_eval_vlm_on_start:
+            QTimer.singleShot(150, lambda: self.evaluate_vlm())
 
     @property
     def active_workspace(self) -> str:
@@ -842,32 +1185,122 @@ class StudioWorkspaceManager(QWidget):
         self.timeline_editor.geometryMorphRequested.connect(self._on_timeline_geometry_morph)
         self.timeline_editor.cfdParticlePayloadRequested.connect(self._on_timeline_cfd_particles)
 
+        self.top_bar.openProjectRequested.connect(lambda: self.load_project())
+        self.top_bar.saveProjectRequested.connect(lambda: self.save_project())
+        self.top_bar.toggleLogsRequested.connect(self.toggle_solver_console)
         self.top_bar.runSolverToggled.connect(self._on_topbar_run_solver_clicked)
-        self.properties_editor.evaluateVlmRequested.connect(self.evaluate_vlm)
+        self.properties_editor.evaluateVlmRequested.connect(lambda: self.evaluate_vlm())
         self.properties_editor.runOptimizationRequested.connect(lambda: self.start_nsga2_optimization())
-        self.properties_editor.runCfdAuditRequested.connect(lambda: self.launch_cfd_audit())
-        self.analytics_drawer.evaluateVlmRequested.connect(self.evaluate_vlm)
+        self.properties_editor.runCfdAuditRequested.connect(lambda: self.launch_cfd_audit(mode="current"))
+        self.analytics_drawer.evaluateVlmRequested.connect(lambda: self.evaluate_vlm())
         self.analytics_drawer.runOptimizationRequested.connect(lambda: self.start_nsga2_optimization())
         self.analytics_drawer.stopOptimizationRequested.connect(self.stop_nsga2_optimization)
-        self.cfd_drawer.btn_launch_batch.clicked.connect(lambda: self.launch_cfd_audit())
+        self.cfd_drawer.btn_launch_batch.clicked.connect(lambda: self._on_launch_cfd_batch_clicked())
+        self.cfd_drawer.auditCurrentRequested.connect(lambda: self.launch_cfd_audit(mode="current"))
+        self.cfd_drawer.loadLatestParetoRequested.connect(lambda: self.load_latest_pareto_run())
+        self.cfd_drawer.rerankParetoRequested.connect(self.apply_cfd_reranking)
+        self.cfd_drawer.candidateRowSelected.connect(self._on_cfd_table_row_selected)
+        self.export_panel.exportError.connect(lambda msg: self._report_error("Export", msg))
+        self._cfdStatusEvent.connect(self.cfd_drawer.set_candidate_status, Qt.ConnectionType.QueuedConnection)
 
         for host in self._hosts_by_name.values():
             host.detachedChanged.connect(lambda _detached: self._apply_splitter_ratios(self._active_workspace))
+
+    def toggle_solver_console(self, visible: bool | None = None) -> bool:
+        """Show or hide the bottom real-time solver console."""
+        target = (not self.solver_console_frame.isVisible()) if visible is None else bool(visible)
+        self.solver_console_frame.setVisible(target)
+        if self.top_bar.btn_toggle_logs.isChecked() != target:
+            self.top_bar.btn_toggle_logs.blockSignals(True)
+            self.top_bar.btn_toggle_logs.setChecked(target)
+            self.top_bar.btn_toggle_logs.blockSignals(False)
+        return target
+
+    def append_log(self, line: str) -> None:
+        """Append one timestamped or solver line to the Studio log console."""
+        txt = str(line).rstrip("\r\n")
+        if txt:
+            self.solver_console.appendPlainText(txt)
+
+    def _set_status_message(self, message: str, *, is_error: bool = False) -> None:
+        self.lbl_status_message.setText(message)
+        color = "#E05252" if is_error else "#9E9E9E"
+        weight = "700" if is_error else "400"
+        self.lbl_status_message.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: {weight};")
+
+    def _report_error(self, source: str, message: str, traceback_text: str = "") -> None:
+        """Ensure errors never stay silent: log to console, update status bar, emit solverError."""
+        summary = f"[{source}] {message}".strip()
+        self.append_log(f"[ERREUR] {summary}")
+        if traceback_text:
+            self.append_log(traceback_text)
+        self._set_status_message(summary, is_error=True)
+        self.solverError.emit(summary)
 
     def _on_viewport_probe_selected(self, payload: Mapping[str, Any]) -> None:
         self.last_probe_point = dict(payload)
         self.probePointReceived.emit(dict(payload))
 
     def _on_tunnel_scalar_changed(self, scalar_name: str) -> None:
-        combo = getattr(self.viewport_studio, "combo_scalar", None)
-        if combo is not None and hasattr(combo, "setCurrentText"):
-            combo.setCurrentText(scalar_name)
+        set_scalar = getattr(self.viewport_studio, "set_cfd_scalar_field", None)
+        if callable(set_scalar):
+            set_scalar(scalar_name)
+        combo = getattr(self.viewport_studio, "combo_scalar_field", None)
+        if combo is not None and hasattr(combo, "findText"):
+            idx = combo.findText(scalar_name)
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
         set_shading = getattr(self.viewport_studio, "set_shading_mode", None)
         if callable(set_shading) and self._active_workspace == "CFD Tunnel":
             set_shading("CFD Physics")
 
+    def _on_browse_vtu_clicked(self) -> None:
+        picked, _ = QFileDialog.getOpenFileName(
+            self,
+            "Charger un résultat CFD (.vtu / .vtk)",
+            "runs",
+            "Fichiers VTU/VTK (*.vtu *.vtk);;Tous les fichiers (*)",
+        )
+        if picked:
+            self._load_vtu_into_viewport(picked)
+
+    def _on_tunnel_slice_changed(self) -> None:
+        fn = getattr(self.viewport_studio, "apply_slice", None)
+        if callable(fn):
+            try:
+                fn(
+                    self.combo_slice_axis.currentText() or "X",
+                    float(self.slider_slice_pos.value()) / 100.0,
+                    visible=bool(self.chk_slice.isChecked()),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._report_error("Slice", str(exc))
+
+    def _on_tunnel_streamlines_toggled(self, checked: bool) -> None:
+        fn = getattr(self.viewport_studio, "trigger_streamlines", None)
+        if callable(fn):
+            try:
+                fn(n_seeds=24, visible=bool(checked))
+            except Exception as exc:  # noqa: BLE001
+                self._report_error("Streamlines", str(exc))
+
+    def _on_tunnel_isosurface_changed(self) -> None:
+        fn = getattr(self.viewport_studio, "apply_isosurface", None)
+        if callable(fn):
+            try:
+                fn(
+                    self.combo_tunnel_scalar.currentText() or "Cp",
+                    float(self.spin_iso_val.value()),
+                    visible=bool(self.chk_isosurface.isChecked()),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._report_error("Isosurface", str(exc))
+
     def _on_job_edited(self, updated_job: JobConfig) -> None:
         self._job = updated_job
+        self._active_design_vector = None
         set_job = getattr(self.viewport_studio, "set_job_config", None)
         if callable(set_job):
             set_job(updated_job, reset_camera=False)
@@ -877,8 +1310,13 @@ class StudioWorkspaceManager(QWidget):
                 loader({"x": [float(v) for v in updated_job.start()], "name": updated_job.name})
         self.outliner_editor.populate_from_job(updated_job)
         self.export_panel.set_job_config(updated_job)
+        self._vlm_debounce_timer.start()
 
     def _on_outliner_visibility_changed(self, item_key: str, visible: bool) -> None:
+        vis_fn = getattr(self.viewport_studio, "set_actor_visibility", None)
+        if callable(vis_fn):
+            vis_fn(item_key, bool(visible))
+            return
         actor_map = {
             "wing_surfaces": getattr(self.viewport_studio, "main_surface_actor", None),
             "internal_structure": getattr(self.viewport_studio, "internal_spars_actor", None),
@@ -928,6 +1366,9 @@ class StudioWorkspaceManager(QWidget):
 
     def _on_pareto_candidate_activated(self, candidate: Mapping[str, Any]) -> None:
         payload = self._dispatch_candidate_to_viewport(candidate)
+        raw_x = payload.get("x", payload.get("vector"))
+        if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes)):
+            self._active_design_vector = [float(v) for v in raw_x]
         self.pareto3dUpdated.emit(payload)
 
     def _on_timeline_geometry_morph(self, payload: Mapping[str, Any]) -> None:
@@ -1202,24 +1643,154 @@ class StudioWorkspaceManager(QWidget):
         else:
             self.start_nsga2_optimization()
 
-    def evaluate_vlm(self) -> dict[str, Any]:
-        """Run immediate VLM + structural evaluation on the current JobConfig design."""
-        metrics = evaluate_start_design(self._job)
-        payload = dict(metrics)
-        hud_updater = getattr(self.viewport_studio, "update_hud_metrics", None)
-        if callable(hud_updater):
-            hud_updater(payload)
-
-        if bool(payload.get("valid", False)):
-            ld = float(payload.get("finesse", 0.0) or 0.0)
-            sm = float(payload.get("static_margin_pct", 0.0) or 0.0)
-            msg = f"VLM OK | L/D={ld:.2f} | SM={sm:.1f}%"
+    def save_project(self, filepath: Path | str | None = None) -> Path | None:
+        """Persist current JobConfig to a JSON project file and register as recent."""
+        if filepath is None:
+            picked, _ = QFileDialog.getSaveFileName(
+                self,
+                "Sauvegarder projet DroneOpt",
+                f"{self._job.name or 'projet'}.json",
+                "Projets DroneOpt (*.json);;Tous les fichiers (*)",
+            )
+            if not picked:
+                return None
+            target = Path(picked)
         else:
-            msg = f"VLM invalide : {payload.get('error', 'géométrie')}"
-        target_state = "RUNNING" if self._solver_state == "RUNNING" else "IDLE"
-        self.analytics_drawer.set_solver_state(target_state, message=msg)
+            target = Path(filepath)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._job.to_json(str(target))
+            self.add_recent_project(target)
+            self.top_bar.lbl_project_title.setText(f"droneopt  |  {self._job.name or target.stem}")
+            self._set_status_message(f"Projet sauvegardé : {target}")
+            self.append_log(f"[Projet] Sauvegardé -> {target}")
+            self.projectSaved.emit(str(target))
+            return target
+        except Exception as exc:  # noqa: BLE001
+            self._report_error("Projet", f"Échec sauvegarde {target}: {exc}")
+            return None
+
+    def load_project(self, filepath: Path | str | None = None) -> JobConfig | None:
+        """Load a JSON project configuration and synchronize all Studio editors."""
+        if filepath is None:
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                "Charger un projet DroneOpt",
+                ".",
+                "Projets DroneOpt (*.json);;Tous les fichiers (*)",
+            )
+            if not picked:
+                return None
+            target = Path(picked)
+        else:
+            target = Path(filepath)
+        try:
+            loaded = JobConfig.from_json(str(target))
+            self._job = loaded
+            self._active_design_vector = None
+            self.properties_editor.set_job_config(loaded)
+            self._on_job_edited(loaded)
+            self.add_recent_project(target)
+            self.top_bar.lbl_project_title.setText(f"droneopt  |  {loaded.name or target.stem}")
+            self._set_status_message(f"Projet chargé : {target}")
+            self.append_log(f"[Projet] Chargé <- {target}")
+            self.projectLoaded.emit(str(target))
+            return loaded
+        except Exception as exc:  # noqa: BLE001
+            self._report_error("Projet", f"Échec chargement {target}: {exc}")
+            return None
+
+    def evaluate_vlm(self, *, synchronous: bool = False) -> dict[str, Any] | WorkerRunnable:
+        """Evaluate VLM flight point, structural CG/SM, and 2D/3D polars off the UI thread."""
+        self._vlm_request_seq += 1
+        req_seq = self._vlm_request_seq
+        job_copy = JobConfig.from_dict(self._job.to_dict())
+        x_vec = list(self._active_design_vector) if self._active_design_vector else None
+        alpha_ref = float(getattr(job_copy.mission, "alpha_deg", 3.0))
+
+        self._set_status_message("Calcul VLM + polaires en cours...")
+        if synchronous:
+            try:
+                res = evaluate_design_with_polar(job_copy, x=x_vec, alpha_ref_deg=alpha_ref)
+                return self._apply_vlm_payload(req_seq, res)
+            except Exception as exc:  # noqa: BLE001
+                self._on_vlm_worker_error(req_seq, str(exc), "")
+                return {"valid": False, "error": str(exc)}
+
+        def _vlm_task() -> dict[str, Any]:
+            return evaluate_design_with_polar(job_copy, x=x_vec, alpha_ref_deg=alpha_ref)
+
+        worker = WorkerRunnable(_vlm_task)
+        self._active_workers.add(worker)
+        worker.signals.sig_result.connect(
+            lambda res, s=req_seq: self._on_vlm_worker_result(s, res),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.signals.sig_error.connect(
+            lambda msg, tb, s=req_seq: self._on_vlm_worker_error(s, msg, tb),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.signals.sig_finished.connect(
+            self._on_worker_finished,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.thread_pool.start(worker)
+        return worker
+
+    def _apply_vlm_payload(self, req_seq: int, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if req_seq != self._vlm_request_seq:
+            return dict(payload)
+        data = dict(payload)
+        self._last_vlm_payload = data
+
+        vlm_panels = data.get("vlm_panels") if isinstance(data.get("vlm_panels"), Mapping) else None
+        update_vlm = getattr(self.viewport_studio, "update_vlm_solution", None)
+        if callable(update_vlm):
+            update_vlm(data, vlm_panels=vlm_panels)
+        else:
+            hud_updater = getattr(self.viewport_studio, "update_hud_metrics", None)
+            if callable(hud_updater):
+                hud_updater(data)
+
+        self.properties_editor.update_vlm_readouts(data)
+        self.analytics_drawer.update_vlm_polar(data)
+        self.export_panel.set_telemetry_context(metrics=data)
+
+        if bool(data.get("valid", False)):
+            cl = float(data.get("CL_cruise", 0.0) or 0.0)
+            cd = float(data.get("CD", 0.0) or 0.0)
+            ld = float(data.get("finesse", 0.0) or 0.0)
+            sm = float(data.get("static_margin_pct", 0.0) or 0.0)
+            msg = f"VLM OK | CL={cl:.3f} | CD={cd:.4f} | L/D={ld:.2f} | SM={sm:.1f}%"
+            self.append_log(f"[VLM] {msg}")
+            self._set_status_message(msg, is_error=False)
+            if data.get("polar_error"):
+                self.append_log(f"[VLM Polaire avertissement] {data['polar_error']}")
+        else:
+            err_txt = str(data.get("error", "géométrie invalide"))
+            msg = f"VLM invalide : {err_txt}"
+            self._report_error("VLM", err_txt)
+
+        if self._solver_state != "RUNNING":
+            self.analytics_drawer.set_solver_state("IDLE", message=msg)
+        self.vlmEvaluated.emit(data)
+        return data
+
+    def _on_vlm_worker_result(self, req_seq: int, result: object) -> None:
+        if isinstance(result, Mapping):
+            self._apply_vlm_payload(req_seq, result)
+        elif req_seq == self._vlm_request_seq:
+            self._report_error("VLM", "Réponse VLM invalide")
+
+    def _on_vlm_worker_error(self, req_seq: int, message: str, tb: str) -> None:
+        if req_seq != self._vlm_request_seq:
+            return
+        self._report_error("VLM", message, tb)
+        if self._solver_state != "RUNNING":
+            self.analytics_drawer.set_solver_state("ERROR", message=f"Erreur VLM : {message[:36]}")
+        payload = {"valid": False, "error": message}
+        self.properties_editor.update_vlm_readouts(payload)
         self.vlmEvaluated.emit(payload)
-        return payload
 
     def _history_df_to_candidates(self, df: pd.DataFrame) -> list[dict[str, Any]]:
         if df.empty:
@@ -1286,6 +1857,9 @@ class StudioWorkspaceManager(QWidget):
         self._job.to_json(str(job_json))
 
         self._active_run_dir = run_dir
+        self._nsga2_log_offset = 0
+        self.append_log(f"[NSGA-II] Démarrage run -> {run_dir}")
+        self._set_status_message(f"NSGA-II lancé ({run_dir.name})")
         self._set_solver_state("RUNNING", progress=0, message="NSGA-II en cours...")
 
         if not launch_worker:
@@ -1337,6 +1911,19 @@ class StudioWorkspaceManager(QWidget):
                 except Exception:  # noqa: BLE001 - avoid crashing on concurrent CSV write
                     pass
 
+        log_file = run_dir / "log.txt"
+        if log_file.is_file():
+            try:
+                with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                    lf.seek(self._nsga2_log_offset)
+                    chunk = lf.read()
+                    self._nsga2_log_offset = lf.tell()
+                for ln in chunk.splitlines():
+                    if ln.strip():
+                        self.append_log(f"[NSGA-II] {ln}")
+            except OSError:
+                pass
+
         if self._active_nsga2_proc is not None:
             rc = self._active_nsga2_proc.poll()
             if rc is not None:
@@ -1353,6 +1940,7 @@ class StudioWorkspaceManager(QWidget):
             self._poll_timer.stop()
         if not ok:
             self._set_solver_state("ERROR", message=f"Erreur : {err[:48]}")
+            self._report_error("NSGA-II", err or "Échec du processus d'optimisation")
             return
 
         hist_csv = run_dir / "history.csv"
@@ -1377,6 +1965,7 @@ class StudioWorkspaceManager(QWidget):
                 self.timeline_editor.load_history_csv(hist_csv)
             except Exception as exc:  # noqa: BLE001
                 self._set_solver_state("ERROR", message=f"Erreur analyse : {str(exc)[:40]}")
+                self._report_error("NSGA-II", f"Erreur analyse post-run : {exc}")
                 return
 
         job_json = run_dir / "job.json"
@@ -1401,33 +1990,106 @@ class StudioWorkspaceManager(QWidget):
                 pass
         self._set_solver_state("STOPPED", message="Arrêt demandé")
 
+    def load_latest_pareto_run(self, runs_root: Path | str = Path("runs")) -> list[dict[str, Any]]:
+        """Reload the most recent completed NSGA-II Pareto front from runs_root."""
+        root = Path(runs_root)
+        completed = list_completed_runs(root)
+        if not completed:
+            self._set_status_message("Aucun run NSGA-II sauvegardé trouvé dans runs/", is_error=True)
+            self.append_log(f"[Pareto] Aucun run complet trouvé dans {root}")
+            return []
+        run_dir = completed[0]
+        try:
+            hist_df = pd.read_csv(run_dir / "history.csv")
+            analysis = load_run_analysis(run_dir, hist_df)
+            self._sync_analytics_from_history(hist_df)
+            front_df = analysis["front"]
+            if front_df.empty and not hist_df.empty:
+                valid_df = hist_df[hist_df["valid"]] if "valid" in hist_df.columns else hist_df
+                front_df = valid_df.sort_values("gmax").head(30) if "gmax" in valid_df.columns else valid_df.head(30)
+            candidates = self._history_df_to_candidates(front_df)
+            self._last_pareto_candidates = candidates
+            self.analytics_drawer.update_pareto_front(candidates)
+            self.cfd_drawer.populate_rows([{**c, "status": "En attente"} for c in candidates[:10]])
+            msg = f"Front Pareto chargé : {len(candidates)} candidats ({run_dir.name})"
+            self._set_status_message(msg)
+            self.append_log(f"[Pareto] {msg}")
+            return candidates
+        except Exception as exc:  # noqa: BLE001
+            self._report_error("Pareto", f"Échec chargement {run_dir.name}: {exc}")
+            return []
+
+    def _on_launch_cfd_batch_clicked(self) -> None:
+        if (
+            not self._last_pareto_candidates
+            and not is_headless_qt()
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            box = QMessageBox(self)
+            box.setWindowTitle("Aucun front de Pareto en mémoire")
+            box.setText(
+                "Aucun front de Pareto n'est actuellement chargé en mémoire.\n"
+                "Souhaitez-vous auditer la géométrie courante du viewport ou charger le dernier Pareto sauvegardé ?"
+            )
+            btn_current = box.addButton("Auditer géométrie courante", QMessageBox.ButtonRole.AcceptRole)
+            btn_latest = box.addButton("Charger dernier Pareto", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Annuler", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_current:
+                self.launch_cfd_audit(mode="current")
+            elif clicked is btn_latest:
+                loaded = self.load_latest_pareto_run()
+                if loaded:
+                    self.launch_cfd_audit(mode="pareto")
+            return
+        self.launch_cfd_audit(mode="auto")
+
     def launch_cfd_audit(
         self,
         *,
+        mode: str = "auto",
         output_dir: Path | str | None = None,
+        cfd_options: CfdOptions | None = None,
         launch_worker: bool = True,
     ) -> WorkerRunnable | None:
-        """Switch to CFD Tunnel workspace and run Top-N SU2/fallback CFD audit asynchronously."""
+        """Switch to CFD Tunnel workspace and run Gmsh + SU2_CFD (or fallback) asynchronously."""
         if self._solver_state == "RUNNING":
             return None
         self.set_workspace("CFD Tunnel")
 
         top_n = max(1, int(self.cfd_drawer.spin_top_n.value()))
-        if self._last_pareto_candidates:
-            source = [dict(c) for c in self._last_pareto_candidates[:top_n]]
+        opts = cfd_options if cfd_options is not None else self.properties_editor.get_cfd_options()
+        use_pareto = (mode == "pareto" or (mode == "auto" and bool(self._last_pareto_candidates)))
+        if use_pareto and not self._last_pareto_candidates:
+            loaded = self.load_latest_pareto_run()
+            if not loaded:
+                self._report_error("CFD", "Aucun front de Pareto disponible pour l'audit Top N.")
+                return None
+
+        if use_pareto:
+            source = [{**dict(c), "status": "En attente"} for c in self._last_pareto_candidates[:top_n]]
         else:
-            start_vec = [float(v) for v in self._job.start()]
+            start_vec = (
+                list(self._active_design_vector)
+                if self._active_design_vector
+                else [float(v) for v in self._job.start()]
+            )
             var_keys = keys_for(self._job.param_mode)
-            metrics = evaluate_start_design(self._job)
             cand: dict[str, Any] = {k: val for k, val in zip(var_keys, start_vec)}
             cand["x"] = start_vec
-            cand["id"] = "#001"
-            cand["CL_cruise"] = float(metrics.get("CL_cruise", 0.35) or 0.35)
-            cand["CD"] = float(metrics.get("CD", 0.022) or 0.022)
+            cand["id"] = "design_actuel"
+            cand["status"] = "En attente"
+            if self._last_vlm_payload and self._last_vlm_payload.get("valid"):
+                cand["CL_cruise"] = self._last_vlm_payload.get("CL_cruise")
+                cand["CD"] = self._last_vlm_payload.get("CD")
             source = [cand]
+            self.append_log("[CFD] Audit sur la géométrie courante du viewport (aucun Pareto sélectionné).")
 
-        self.cfd_drawer.populate_rows([{**c, "status": "En cours"} for c in source])
-        self._set_solver_state("RUNNING", progress=10, message="Audit CFD Top N...")
+        self.cfd_drawer.btn_rerank_cfd.setEnabled(False)
+        self.cfd_drawer.populate_rows(source)
+        self._set_status_message(f"Audit CFD lancé ({len(source)} candidat(s), solveur={opts.preferred_solver})...")
+        self._set_solver_state("RUNNING", progress=5, message="Audit CFD (Gmsh + SU2)...")
         if not launch_worker:
             return None
 
@@ -1436,29 +2098,43 @@ class StudioWorkspaceManager(QWidget):
             if output_dir is not None
             else Path("runs") / f"studio-cfd-{time.strftime('%Y%m%d-%H%M%S')}"
         )
-
         job_copy = JobConfig.from_dict(self._job.to_dict())
+        x_single = list(source[0].get("x", job_copy.start())) if not use_pareto else None
 
-        def _cfd_task() -> dict[str, Any]:
-            payload = run_pareto_cfd_batch(
-                job_copy,
-                source,
-                output_dir=out_dir,
-                top_n=len(source),
-            )
-            return {"source": source, "payload": payload}
+        def _cfd_task(log_callback: Any | None = None) -> dict[str, Any]:
+            def _emit_log(line: str) -> None:
+                if callable(log_callback):
+                    log_callback(str(line))
+
+            if use_pareto:
+                payload = run_pareto_cfd_batch(
+                    job_copy,
+                    source,
+                    output_dir=out_dir,
+                    top_n=len(source),
+                    cfd_options=opts,
+                    status_callback=lambda idx, did, st: self._cfdStatusEvent.emit(idx, did, st),
+                    log_callback=_emit_log,
+                )
+            else:
+                payload = run_single_design_cfd(
+                    job_copy,
+                    x=x_single,
+                    design_id=str(source[0].get("id") or "design_actuel"),
+                    metrics=self._last_vlm_payload if (self._last_vlm_payload and self._last_vlm_payload.get("valid")) else None,
+                    output_dir=out_dir,
+                    cfd_options=opts,
+                    status_callback=lambda st: self._cfdStatusEvent.emit(0, str(source[0].get("id") or "design_actuel"), st),
+                    log_callback=_emit_log,
+                )
+            return {"source": source, "payload": payload, "used_pareto": use_pareto}
 
         worker = WorkerRunnable(_cfd_task)
         self._active_workers.add(worker)
-        worker.signals.sig_result.connect(
-            self._on_cfd_worker_result, Qt.ConnectionType.QueuedConnection
-        )
-        worker.signals.sig_error.connect(
-            self._on_cfd_worker_error, Qt.ConnectionType.QueuedConnection
-        )
-        worker.signals.sig_finished.connect(
-            self._on_worker_finished, Qt.ConnectionType.QueuedConnection
-        )
+        worker.signals.sig_log.connect(self.append_log, Qt.ConnectionType.QueuedConnection)
+        worker.signals.sig_result.connect(self._on_cfd_worker_result, Qt.ConnectionType.QueuedConnection)
+        worker.signals.sig_error.connect(self._on_cfd_worker_error, Qt.ConnectionType.QueuedConnection)
+        worker.signals.sig_finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
         self.thread_pool.start(worker)
         return worker
 
@@ -1470,8 +2146,27 @@ class StudioWorkspaceManager(QWidget):
         else:
             self._on_cfd_audit_finished(False, [], None, "Réponse CFD invalide")
 
-    def _on_cfd_worker_error(self, message: str, _tb: str) -> None:
+    def _on_cfd_worker_error(self, message: str, tb: str) -> None:
+        self._report_error("CFD Worker", message, tb)
         self._on_cfd_audit_finished(False, [], None, message)
+
+    def _load_vtu_into_viewport(self, vtu_path: Path | str) -> dict[str, Any] | None:
+        loader = getattr(self.viewport_studio, "load_cfd_results", None)
+        if not callable(loader):
+            return None
+        try:
+            info = loader(str(vtu_path))
+            self.append_log(f"[CFD VTK] Chargé -> {vtu_path}")
+            return info if isinstance(info, dict) else {}
+        except Exception as exc:  # noqa: BLE001
+            self._report_error("VTK", f"Impossible de charger {vtu_path}: {exc}")
+            return None
+
+    def _on_cfd_table_row_selected(self, row_idx: int) -> None:
+        if 0 <= row_idx < len(self._last_cfd_vtu_paths):
+            vtu = self._last_cfd_vtu_paths[row_idx]
+            if vtu is not None and vtu.is_file():
+                self._load_vtu_into_viewport(vtu)
 
     def _on_cfd_audit_finished(
         self,
@@ -1481,27 +2176,138 @@ class StudioWorkspaceManager(QWidget):
         err: str = "",
     ) -> None:
         if not ok or not isinstance(payload, Mapping):
-            self._set_solver_state("ERROR", message=f"Erreur CFD : {err[:42]}")
+            msg = err or "Échec exécution CFD"
+            self._set_solver_state("ERROR", message=f"Erreur CFD : {msg[:42]}")
+            self._report_error("CFD", msg)
             return
-        results = list(payload.get("results", []))
+
+        results: list[BatchCfdCandidateResult] = list(payload.get("results", []))
+        self._last_cfd_results = results
         by_id = {str(getattr(r, "design_id", "")): r for r in results}
         merged_rows: list[dict[str, Any]] = []
+        vtu_paths: list[Path | None] = []
+        best_vtu: Path | None = None
+        first_case_dir: Path | None = None
+
         for idx, rec in enumerate(source):
             cid = str(rec.get("id") or f"#{idx + 1:03d}")
             row = dict(rec)
-            res = by_id.get(cid)
+            res = by_id.get(cid) or (results[idx] if idx < len(results) else None)
+            row_vtu: Path | None = None
             if res is not None:
-                row["cl_cfd"] = float(res.cl_cfd)
-                row["cd_cfd"] = float(res.cd_cfd)
-                row["status"] = "CONVERGÉ" if res.status == "SUCCESS" else str(res.status)
+                row["cl_vlm"] = float(res.cl_vlm) if math.isfinite(float(res.cl_vlm)) else row.get("CL_cruise")
+                row["cd_vlm"] = float(res.cd_vlm) if math.isfinite(float(res.cd_vlm)) else row.get("CD")
+                row["ld_vlm"] = float(res.ld_vlm) if math.isfinite(float(res.ld_vlm)) else row.get("finesse")
+                row["cl_cfd"] = (
+                    float(res.cl_cfd)
+                    if res.cl_cfd is not None and math.isfinite(float(res.cl_cfd))
+                    else None
+                )
+                row["cd_cfd"] = (
+                    float(res.cd_cfd)
+                    if res.cd_cfd is not None and math.isfinite(float(res.cd_cfd))
+                    else None
+                )
+                row["ld_cfd"] = (
+                    float(res.ld_cfd)
+                    if res.ld_cfd is not None and math.isfinite(float(res.ld_cfd))
+                    else None
+                )
+                row["delta_ld_pct"] = res.delta_ld_pct
+                row["error_message"] = res.error_message
+                if res.status == "SUCCESS":
+                    row["status"] = "Convergé"
+                elif res.status == "SKIPPED":
+                    row["status"] = "Convergé (Cache)"
+                else:
+                    row["status"] = "Erreur"
+
+                if res.folder_path:
+                    cpath = Path(res.folder_path)
+                    if first_case_dir is None and cpath.is_dir():
+                        first_case_dir = cpath
+                    picked = select_cfd_result_file(cpath) if cpath.is_dir() else None
+                    if picked is not None and picked.get("path"):
+                        row_vtu = Path(picked["path"])
+                        if best_vtu is None and res.status in {"SUCCESS", "SKIPPED"}:
+                            best_vtu = row_vtu
+            vtu_paths.append(row_vtu)
             merged_rows.append(row)
+
+        if best_vtu is None:
+            best_vtu = next((p for p in vtu_paths if p is not None), None)
+
+        self._last_cfd_vtu_paths = vtu_paths
         self.cfd_drawer.populate_rows(merged_rows)
-        self._set_solver_state("CONVERGED", progress=100, message="Audit CFD terminé")
+        has_valid_cfd = any(r.status in {"SUCCESS", "SKIPPED"} for r in results)
+        self.cfd_drawer.btn_rerank_cfd.setEnabled(bool(self._last_pareto_candidates) and has_valid_cfd)
+        self.export_panel.set_telemetry_context(cfd_rows=merged_rows, cfd_case_dir=first_case_dir)
+
+        if best_vtu is not None and best_vtu.is_file():
+            self._load_vtu_into_viewport(best_vtu)
+
+        n_ok = int(payload.get("n_success", 0)) + int(payload.get("n_skipped", 0))
+        n_fail = int(payload.get("n_failed", 0))
+        if n_ok == 0 and n_fail > 0:
+            first_err = next((r.error_message for r in results if r.error_message), "Solveur CFD en échec")
+            self._set_solver_state("ERROR", progress=0, message=f"Erreur CFD ({n_fail} échec(s))")
+            self._report_error("CFD", str(first_err))
+        else:
+            msg = f"Audit CFD terminé ({n_ok} réussi(s), {n_fail} échec(s))"
+            self._set_status_message(msg, is_error=(n_fail > 0))
+            self._set_solver_state("CONVERGED", progress=100, message=msg)
+
+        self.cfdAuditFinished.emit(dict(payload))
+
+    def apply_cfd_reranking(self) -> list[dict[str, Any]]:
+        """Re-rank in-memory Pareto candidates using RANS CFD calibration and guardrails."""
+        if not self._last_pareto_candidates or not self._last_cfd_results:
+            self._set_status_message("Reclassement impossible : Pareto ou résultats CFD manquants.", is_error=True)
+            return []
+        try:
+            ranked_objs, stats = rank_pareto_with_cfd(
+                self._last_pareto_candidates,
+                self._last_cfd_results,
+                criteria=self._job.cfd_criteria,
+            )
+            by_id = {str(c.get("id") or f"#{i + 1:03d}"): dict(c) for i, c in enumerate(self._last_pareto_candidates)}
+            reranked_dicts: list[dict[str, Any]] = []
+            for rank_idx, rc in enumerate(ranked_objs, start=1):
+                base = dict(by_id.get(rc.candidate_id, {}))
+                base["id"] = rc.candidate_id
+                base["cfd_rank"] = int(rc.final_rank or rank_idx)
+                base["aero_fidelity_score"] = rc.fidelity_score
+                base["is_rejected"] = rc.is_rejected
+                base["rejection_reason"] = rc.rejection_reason
+                base["cl_cfd_calibrated"] = rc.cl_final
+                base["cd_cfd_calibrated"] = rc.cd_final
+                base["ld_cfd_calibrated"] = rc.ld_final
+                if rc.sm_cfd is not None:
+                    base["sm_cfd"] = rc.sm_cfd
+                reranked_dicts.append(base)
+            self._last_pareto_candidates = reranked_dicts
+            self.analytics_drawer.update_pareto_front(reranked_dicts)
+            if reranked_dicts:
+                self._on_pareto_candidate_activated(reranked_dicts[0])
+            msg = (
+                f"Pareto reclassé selon CFD : {len(reranked_dicts)} candidats "
+                f"(ΔCD={stats.get('avg_delta_cd', 0.0):+.4f})"
+            )
+            self.append_log(f"[Pareto-CFD] {msg}")
+            self._set_status_message(msg)
+            self.paretoReranked.emit(reranked_dicts)
+            return reranked_dicts
+        except Exception as exc:  # noqa: BLE001
+            self._report_error("Reclassement CFD", str(exc))
+            return []
 
     def close_resources(self) -> None:
         """Persist workspace state, stop timers, reattach floating windows, and release VTK plotter."""
         if self._resources_closed:
             return
+        self._vlm_request_seq += 1
+        if self._vlm_debounce_timer.isActive():
+            self._vlm_debounce_timer.stop()
         if self._poll_timer.isActive():
             self._poll_timer.stop()
         if self._active_run_dir is not None and self._solver_state == "RUNNING":
@@ -1526,13 +2332,14 @@ class StudioWorkspaceManager(QWidget):
         self.timeline_editor.stop()
         if self._telemetry_timer.isActive():
             self._telemetry_timer.stop()
+        self.thread_pool.waitForDone(5000)
+        self._active_workers.clear()
         for host in self._hosts_by_name.values():
             if host.is_detached:
                 host.reattach()
         close_fn = getattr(self.viewport_studio, "close_resources", None)
         if callable(close_fn):
             close_fn()
-        self.thread_pool.waitForDone(500)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Release studio resources cleanly on window close."""

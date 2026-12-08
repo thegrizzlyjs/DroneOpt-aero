@@ -55,7 +55,7 @@ _SHADING_ALIASES: dict[str, str] = {
     "cfd physics": "CFD Physics",
 }
 
-CFD_SCALAR_FIELDS: tuple[str, ...] = ("Cp", "Mach", "Velocity_Magnitude", "y+")
+CFD_SCALAR_FIELDS: tuple[str, ...] = ("Cp", "Pressure_Coefficient", "Mach", "Velocity_Magnitude", "Pressure", "y+")
 _CFD_FIELD_SPECS: dict[str, tuple[str, str, tuple[float, float]]] = {
     "cp": ("Pressure_Coefficient", "Cp [-]", (-1.20, 0.60)),
     "pressure_coefficient": ("Pressure_Coefficient", "Cp [-]", (-1.20, 0.60)),
@@ -63,6 +63,8 @@ _CFD_FIELD_SPECS: dict[str, tuple[str, str, tuple[float, float]]] = {
     "velocity_magnitude": ("Velocity_Magnitude", "|V| [m/s]", (0.00, 30.00)),
     "|v|": ("Velocity_Magnitude", "|V| [m/s]", (0.00, 30.00)),
     "velocity": ("Velocity_Magnitude", "|V| [m/s]", (0.00, 30.00)),
+    "pressure": ("Pressure", "Pression [Pa]", (98000.0, 102000.0)),
+    "p": ("Pressure", "Pression [Pa]", (98000.0, 102000.0)),
     "y+": ("Y_Plus", "y+ [-]", (0.00, 2.00)),
     "y_plus": ("Y_Plus", "y+ [-]", (0.00, 2.00)),
 }
@@ -315,16 +317,28 @@ def _populate_preview_cfd_fields(mesh: pv.PolyData, v_cruise: float = 18.0) -> N
     if mesh.n_points == 0:
         return
     if "Pressure_Coefficient" not in mesh.point_data:
-        cp_arr = _synthesize_preview_cp(mesh)
-        mesh.point_data["Pressure_Coefficient"] = cp_arr
-        mesh.point_data["Cp"] = cp_arr
+        if "Cp" in mesh.point_data:
+            cp_arr = np.asarray(mesh.point_data["Cp"], dtype=float)
+            mesh.point_data["Pressure_Coefficient"] = cp_arr
+        else:
+            cp_arr = _synthesize_preview_cp(mesh)
+            mesh.point_data["Pressure_Coefficient"] = cp_arr
+            mesh.point_data["Cp"] = cp_arr
     else:
         cp_arr = np.asarray(mesh.point_data["Pressure_Coefficient"], dtype=float)
         if "Cp" not in mesh.point_data:
             mesh.point_data["Cp"] = cp_arr
 
     v_inf = max(5.0, float(v_cruise))
-    vel_mag = v_inf * np.sqrt(np.clip(1.0 - cp_arr, 0.08, 2.5))
+    vel_mag = (
+        np.asarray(mesh.point_data["Velocity_Magnitude"], dtype=float)
+        if "Velocity_Magnitude" in mesh.point_data
+        else (
+            np.asarray(mesh.point_data["U_mag"], dtype=float)
+            if "U_mag" in mesh.point_data
+            else v_inf * np.sqrt(np.clip(1.0 - cp_arr, 0.08, 2.5))
+        )
+    )
     if "Velocity_Magnitude" not in mesh.point_data:
         mesh.point_data["Velocity_Magnitude"] = vel_mag
         mesh.point_data["|V|"] = vel_mag
@@ -388,6 +402,9 @@ class AerodynamicViewportStudio(QWidget):
         self.cg_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.np_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.propeller_actor: Any = None
+        self.vlm_mesh_actor: Any = None
+        self.last_cfd_info: dict[str, Any] | None = None
+        self.last_cfd_path: str | None = None
         self.studio_lights: list[Any] = []
 
         root = QHBoxLayout(self)
@@ -825,6 +842,7 @@ class AerodynamicViewportStudio(QWidget):
         self.viewport_3d.active_cmap = self.combo_cmap.currentText() or "viridis"
 
         self.plotter.clear()
+        self.vlm_mesh_actor = None
         self._apply_studio_chrome()
 
         self.main_surface_actor = self.plotter.add_mesh(
@@ -925,13 +943,269 @@ class AerodynamicViewportStudio(QWidget):
             self.update_hud_metrics(metrics)
         self._update_camera_telemetry()
 
+    def update_vlm_solution(
+        self,
+        metrics: Mapping[str, Any],
+        *,
+        vlm_panels: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Apply evaluated VLM telemetry, CG/NP positions, and vortex-lattice mesh overlay."""
+        self.update_hud_metrics(metrics)
+
+        if self.plotter is None:
+            return
+
+        x_cg_raw = _to_finite(metrics.get("x_cg_m"))
+        x_np_raw = _to_finite(metrics.get("x_np_m"))
+        span_raw = _to_finite(metrics.get("span")) or 1.6
+        marker_r = max(0.010, 0.014 * span_raw)
+        changed_scene = False
+
+        if x_cg_raw is not None:
+            self.cg_position = (x_cg_raw, 0.0, self.cg_position[2])
+            self.cg_actor = self.plotter.add_mesh(
+                pv.Sphere(radius=marker_r, center=self.cg_position),
+                color="#FACC15",
+                show_scalar_bar=False,
+                name="studio_cg_marker",
+            )
+            self.cg_band_actor = self.plotter.add_mesh(
+                pv.Cylinder(
+                    center=self.cg_position,
+                    direction=(0.0, 0.0, 1.0),
+                    radius=marker_r * 1.04,
+                    height=marker_r * 0.36,
+                    resolution=20,
+                ),
+                color="#111111",
+                show_scalar_bar=False,
+                name="studio_cg_band",
+            )
+            changed_scene = True
+
+        if x_np_raw is not None:
+            self.np_position = (x_np_raw, 0.0, 0.0)
+            self.np_actor = self.plotter.add_mesh(
+                pv.Sphere(radius=marker_r, center=self.np_position),
+                color="#FF2E2E",
+                ambient=0.45,
+                diffuse=0.80,
+                specular=0.55,
+                show_scalar_bar=False,
+                name="studio_np_marker",
+            )
+            changed_scene = True
+
+        if vlm_panels and all(
+            k in vlm_panels for k in ("front_left", "front_right", "back_right", "back_left")
+        ):
+            fl = np.asarray(vlm_panels["front_left"], dtype=float)
+            fr = np.asarray(vlm_panels["front_right"], dtype=float)
+            br = np.asarray(vlm_panels["back_right"], dtype=float)
+            bl = np.asarray(vlm_panels["back_left"], dtype=float)
+            n_panels = min(len(fl), len(fr), len(br), len(bl))
+            if n_panels > 0:
+                pts = np.empty((n_panels * 4, 3), dtype=float)
+                pts[0::4] = fl[:n_panels]
+                pts[1::4] = fr[:n_panels]
+                pts[2::4] = br[:n_panels]
+                pts[3::4] = bl[:n_panels]
+                faces = np.column_stack(
+                    [
+                        np.full(n_panels, 4, dtype=np.int64),
+                        np.arange(0, n_panels * 4, 4, dtype=np.int64),
+                        np.arange(1, n_panels * 4, 4, dtype=np.int64),
+                        np.arange(2, n_panels * 4, 4, dtype=np.int64),
+                        np.arange(3, n_panels * 4, 4, dtype=np.int64),
+                    ]
+                ).ravel()
+                vlm_mesh = pv.PolyData(pts, faces)
+                dcp = np.asarray(
+                    vlm_panels.get("delta_cp", vlm_panels.get("vortex_strengths", np.zeros(n_panels))),
+                    dtype=float,
+                ).reshape(-1)[:n_panels]
+                vlm_mesh.cell_data["delta_cp"] = dcp
+                self.vlm_mesh_actor = self.plotter.add_mesh(
+                    vlm_mesh,
+                    scalars="delta_cp",
+                    cmap="coolwarm",
+                    opacity=0.42,
+                    show_edges=True,
+                    edge_color="#6699CC",
+                    line_width=1.0,
+                    show_scalar_bar=False,
+                    name="studio_vlm_mesh",
+                )
+                changed_scene = True
+
+        if changed_scene:
+            self.plotter.render()
+
     def load_cfd_results(self, vtu_path: str | Path) -> dict[str, Any]:
         """Load an external SU2 VTU dataset and switch viewport into CFD Physics mode."""
-        info = self.viewport_3d.load_flow_results(vtu_path, cmap=self.combo_cmap.currentText() or "viridis")
+        prop_cfg = self._job.propeller if self._job.propeller.enabled else None
+        info = self.viewport_3d.load_flow_results(
+            vtu_path,
+            propeller_cfg=prop_cfg,
+            cmap=self.combo_cmap.currentText() or "viridis",
+        )
+        if self.plotter is not None:
+            try:
+                self.plotter.remove_actor("flow_surface")
+            except Exception:  # noqa: BLE001
+                pass
+        self.last_cfd_info = dict(info)
+        self.last_cfd_path = str(vtu_path)
         self.main_surface_actor = self.viewport_3d.current_surface_actor
-        self._active_cfd_field = str(info.get("active_scalar") or "Pressure_Coefficient")
+        active_scalar = str(info.get("active_scalar") or "Pressure_Coefficient")
+        self._active_cfd_field = active_scalar
+
+        self.combo_scalar_field.blockSignals(True)
+        try:
+            idx = self.combo_scalar_field.findText(active_scalar)
+            if idx < 0 and active_scalar == "Pressure_Coefficient":
+                idx = self.combo_scalar_field.findText("Cp")
+            if idx >= 0:
+                self.combo_scalar_field.setCurrentIndex(idx)
+        finally:
+            self.combo_scalar_field.blockSignals(False)
+
+        s_range = info.get("scalar_range")
+        if (
+            isinstance(s_range, (tuple, list))
+            and len(s_range) == 2
+            and math.isfinite(float(s_range[0]))
+            and math.isfinite(float(s_range[1]))
+            and float(s_range[1]) > float(s_range[0])
+        ):
+            self.slider_clim_min.set_value(float(s_range[0]), emit=False)
+            self.slider_clim_max.set_value(float(s_range[1]), emit=False)
+
         self.set_shading_mode("CFD Physics")
         return info
+
+    def apply_slice(self, axis: str, fraction: float, visible: bool = True) -> Any:
+        """Slice the loaded CFD volume mesh along X/Y/Z at normalized fraction in [0, 1]."""
+        if self.viewport_3d.mesh_volume is None:
+            return None
+        if not visible:
+            if self.viewport_3d.current_slice_actor is not None:
+                self.viewport_3d.current_slice_actor.SetVisibility(False)
+                if self.plotter is not None:
+                    self.plotter.render()
+            return None
+        b = self.viewport_3d.mesh_volume.bounds
+        ax = str(axis).strip().upper()
+        ax_idx = {"X": 0, "Y": 2, "Z": 4}.get(ax, 0)
+        lo, hi = float(b[ax_idx]), float(b[ax_idx + 1])
+        pos = lo + float(np.clip(fraction, 0.0, 1.0)) * (hi - lo)
+        return self.viewport_3d.update_orthogonal_slice(
+            ax if ax in {"X", "Y", "Z"} else "X",
+            pos,
+            scalar=self._active_cfd_field,
+            cmap=self.combo_cmap.currentText() or "coolwarm",
+        )
+
+    def trigger_streamlines(self, n_seeds: int = 24, visible: bool = True) -> Any:
+        """Generate 3D wake streamlines over the loaded CFD volume mesh."""
+        if self.viewport_3d.mesh_volume is None:
+            return None
+        if not visible:
+            if self.viewport_3d.current_streamlines_actor is not None:
+                self.viewport_3d.current_streamlines_actor.SetVisibility(False)
+                if self.plotter is not None:
+                    self.plotter.render()
+            return None
+        b = self.viewport_3d.mesh_volume.bounds
+        x_rake = float(b[0] + 0.10 * (b[1] - b[0]))
+        z_mid = 0.5 * float(b[4] + b[5])
+        return self.viewport_3d.generate_streamlines(
+            seed_point=(x_rake, float(b[2]) * 0.7, z_mid),
+            line_end=(x_rake, float(b[3]) * 0.7, z_mid),
+            source_mode="line",
+            n_points=max(4, int(n_seeds)),
+            cmap=self.combo_cmap.currentText() or "coolwarm",
+        )
+
+    def apply_isosurface(self, field: str, iso_value: float, visible: bool = True) -> Any:
+        """Extract and show/hide an iso-surface contour in the CFD volume."""
+        if self.viewport_3d.mesh_volume is None:
+            return None
+        if not visible:
+            if self.viewport_3d.current_isosurface_actor is not None:
+                self.viewport_3d.current_isosurface_actor.SetVisibility(False)
+                if self.plotter is not None:
+                    self.plotter.render()
+            return None
+        spec = _CFD_FIELD_SPECS.get(str(field).strip().lower())
+        scalar_name = spec[0] if spec is not None else str(field).strip()
+        return self.viewport_3d.update_isosurface(
+            scalar=scalar_name,
+            iso_value=float(iso_value),
+            cmap=self.combo_cmap.currentText() or "coolwarm",
+        )
+
+    def set_actor_visibility(self, key: str, visible: bool) -> None:
+        """Toggle visibility of a scene object/overlay keyed by Outliner item key."""
+        k = str(key).strip().lower()
+        vis = bool(visible)
+        mapping = {
+            "wing": [self.main_surface_actor],
+            "wing_surfaces": [self.main_surface_actor, self.vlm_mesh_actor],
+            "collection_wing": [
+                self.main_surface_actor,
+                self.vlm_mesh_actor,
+                *self.internal_structure_actors,
+                self.cg_actor,
+                self.cg_band_actor,
+                self.np_actor,
+            ],
+            "propulsion": [self.propeller_actor],
+            "propeller": [self.propeller_actor],
+            "collection_propulsion": [self.propeller_actor],
+            "prop_hub": [self.propeller_actor],
+            "prop_blades": [self.propeller_actor],
+            "actuator_disk": [self.propeller_actor],
+            "structure": list(self.internal_structure_actors),
+            "internal_structure": list(self.internal_structure_actors),
+            "spars": [self.internal_spars_actor],
+            "servos": [self.internal_servos_actor],
+            "battery": [self.internal_battery_actor],
+            "motor": [self.internal_motor_actor],
+            "cg": [self.cg_actor, self.cg_band_actor],
+            "np": [self.np_actor],
+            "cg_np": [self.cg_actor, self.cg_band_actor, self.np_actor],
+            "cg_markers": [self.cg_actor, self.cg_band_actor, self.np_actor],
+            "vlm_mesh": [self.vlm_mesh_actor],
+            "collection_appendages": [self.main_surface_actor],
+            "winglets": [self.main_surface_actor],
+            "fins": [self.main_surface_actor],
+            "cfd": [
+                self.viewport_3d.current_slice_actor,
+                self.viewport_3d.current_streamlines_actor,
+                self.viewport_3d.current_isosurface_actor,
+            ],
+            "collection_cfd": [
+                self.viewport_3d.current_slice_actor,
+                self.viewport_3d.current_streamlines_actor,
+                self.viewport_3d.current_isosurface_actor,
+                self.vlm_mesh_actor,
+            ],
+            "slice": [self.viewport_3d.current_slice_actor],
+            "cfd_slices": [self.viewport_3d.current_slice_actor],
+            "streamlines": [self.viewport_3d.current_streamlines_actor],
+            "cfd_streamlines": [self.viewport_3d.current_streamlines_actor],
+            "isosurface": [self.viewport_3d.current_isosurface_actor],
+            "cfd_volume_mesh": [self.viewport_3d.current_isosurface_actor, self.vlm_mesh_actor],
+        }
+        actors = mapping.get(k, [])
+        changed = False
+        for actor in actors:
+            if actor is not None:
+                actor.SetVisibility(vis)
+                changed = True
+        if changed and self.plotter is not None:
+            self.plotter.render()
 
     def set_cfd_scalar_field(self, field_name: str) -> str:
         """Select active SU2 scalar field (Cp, Mach, Velocity_Magnitude, y+) for CFD Physics mode."""
