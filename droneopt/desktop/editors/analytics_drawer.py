@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import default_vector, keys_for
-from droneopt.desktop.theme_blender import blender_icon
+from droneopt.desktop.theme_studio import studio_icon
 
 
 class _HeaderDetachFilter(QObject):
@@ -86,7 +86,7 @@ class AnalyticsDrawer(QFrame):
         """Build the header bar, coordinated vertical splitter, and 60 FPS PyQtGraph canvases."""
         super().__init__(parent)
         self.setObjectName("AnalyticsDrawer")
-        self.setProperty("blenderEditor", True)
+        self.setProperty("studioEditor", True)
         self.setStyleSheet(
             "QFrame#AnalyticsDrawer { background-color: #303030; border: 1px solid #222222; border-radius: 4px; }"
         )
@@ -131,7 +131,7 @@ class AnalyticsDrawer(QFrame):
         self.btn_detach.setObjectName("AnalyticsDetachButton")
         self.btn_detach.setFixedSize(20, 20)
         self.btn_detach.setToolTip("Détacher en fenêtre indépendante (ou Ctrl + Clic)")
-        ico = blender_icon("fa5s.external-link-alt", "#CCCCCC")
+        ico = studio_icon("fa5s.external-link-alt", "#CCCCCC")
         if not ico.isNull():
             self.btn_detach.setIcon(ico)
         else:
@@ -157,7 +157,7 @@ class AnalyticsDrawer(QFrame):
         self.btn_run_nsga2 = QPushButton("Lancer NSGA-II", self.solver_bar)
         self.btn_run_nsga2.setObjectName("AnalyticsRunNsga2Btn")
         self.btn_run_nsga2.setFixedHeight(22)
-        run_ico = blender_icon("fa5s.play", "#1A1A1A")
+        run_ico = studio_icon("fa5s.play", "#1A1A1A")
         if not run_ico.isNull():
             self.btn_run_nsga2.setIcon(run_ico)
         self.btn_run_nsga2.setStyleSheet(
@@ -373,11 +373,11 @@ class AnalyticsDrawer(QFrame):
         polar = payload.get("polar") if isinstance(payload.get("polar"), Mapping) else payload
         if not isinstance(polar, Mapping):
             return
-        alphas = np.asarray(polar.get("alphas_deg") or [], dtype=float)
-        cl = np.asarray(polar.get("CL") or [], dtype=float)
-        cm = np.asarray(polar.get("Cm") or [], dtype=float)
-        cd = np.asarray(polar.get("CD") or [], dtype=float)
-        ld = np.asarray(polar.get("LD") or [], dtype=float)
+        alphas = np.asarray([] if polar.get("alphas_deg") is None else polar.get("alphas_deg"), dtype=float)
+        cl = np.asarray([] if polar.get("CL") is None else polar.get("CL"), dtype=float)
+        cm = np.asarray([] if polar.get("Cm") is None else polar.get("Cm"), dtype=float)
+        cd = np.asarray([] if polar.get("CD") is None else polar.get("CD"), dtype=float)
+        ld = np.asarray([] if polar.get("LD") is None else polar.get("LD"), dtype=float)
         if alphas.size > 0 and cl.size == alphas.size:
             self.curve_polar_cl.setData(alphas, cl)
             if cm.size == alphas.size:
@@ -389,9 +389,9 @@ class AnalyticsDrawer(QFrame):
 
         spanwise = payload.get("spanwise") if isinstance(payload.get("spanwise"), Mapping) else polar.get("spanwise")
         if isinstance(spanwise, Mapping):
-            y_arr = np.asarray(spanwise.get("y") or [], dtype=float)
-            cl_arr = np.asarray(spanwise.get("cl") or [], dtype=float)
-            clmax_arr = np.asarray(spanwise.get("cl_max") or [], dtype=float)
+            y_arr = np.asarray([] if spanwise.get("y") is None else spanwise.get("y"), dtype=float)
+            cl_arr = np.asarray([] if spanwise.get("cl") is None else spanwise.get("cl"), dtype=float)
+            clmax_arr = np.asarray([] if spanwise.get("cl_max") is None else spanwise.get("cl_max"), dtype=float)
             if y_arr.size > 0 and cl_arr.size == y_arr.size:
                 self.curve_spanwise_cl.setData(y_arr, cl_arr)
                 if clmax_arr.size == y_arr.size:
@@ -440,7 +440,7 @@ class AnalyticsDrawer(QFrame):
 
     def update_convergence(self, history: Sequence[Any]) -> None:
         """Update convergence curves from a list of history dicts or (gen, mean_fitness, best_ld) tuples."""
-        if not history:
+        if history is None or len(history) == 0:
             self.clear_convergence()
             return
 
@@ -619,23 +619,30 @@ class AnalyticsDrawer(QFrame):
         self.candidateRecordActivated.emit(payload)
         return payload
 
-    def _on_scatter_hovered(self, _scatter: Any, points: list[Any], *_args: Any) -> None:
-        if not points:
+    def _on_scatter_hovered(self, _scatter: Any, points: Any, *_args: Any) -> None:
+        """Handle PyQtGraph scatter hover events safely for both Python lists and NumPy arrays."""
+        if points is None or len(points) == 0:
+            self._last_hovered_idx = None
             return
         idx = points[0].data()
-        if isinstance(idx, int) and idx != self._last_hovered_idx:
-            self._last_hovered_idx = idx
-            self.activate_candidate(idx, hover=True)
+        if isinstance(idx, (int, np.integer)) and not isinstance(idx, bool):
+            idx_int = int(idx)
+            if idx_int != self._last_hovered_idx:
+                self._last_hovered_idx = idx_int
+                self.activate_candidate(idx_int, hover=True)
 
-    def _on_scatter_clicked(self, _scatter: Any, points: list[Any], *_args: Any) -> None:
-        if not points:
+    def _on_scatter_clicked(self, _scatter: Any, points: Any, *_args: Any) -> None:
+        """Handle PyQtGraph scatter click events safely for both Python lists and NumPy arrays."""
+        if points is None or len(points) == 0:
             return
         idx = points[0].data()
-        if isinstance(idx, int):
-            self._last_hovered_idx = idx
-            self.activate_candidate(idx, hover=False)
+        if isinstance(idx, (int, np.integer)) and not isinstance(idx, bool):
+            idx_int = int(idx)
+            self._last_hovered_idx = idx_int
+            self.activate_candidate(idx_int, hover=False)
 
     def _on_scene_mouse_moved(self, scene_pos: QPointF) -> None:
+        """Fallback scene hover detector mapping cursor position onto Pareto scatter points."""
         if not self._candidates:
             return
         vb = self.pareto_plot.getPlotItem().vb
@@ -643,8 +650,10 @@ class AnalyticsDrawer(QFrame):
             return
         view_pos = vb.mapSceneToView(scene_pos)
         hits = self.pareto_scatter.pointsAt(view_pos)
-        if len(hits) > 0:
+        if hits is not None and len(hits) > 0:
             idx = hits[0].data()
-            if isinstance(idx, int) and idx != self._last_hovered_idx:
-                self._last_hovered_idx = idx
-                self.activate_candidate(idx, hover=True)
+            if isinstance(idx, (int, np.integer)) and not isinstance(idx, bool):
+                idx_int = int(idx)
+                if idx_int != self._last_hovered_idx:
+                    self._last_hovered_idx = idx_int
+                    self.activate_candidate(idx_int, hover=True)

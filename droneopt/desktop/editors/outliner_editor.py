@@ -1,4 +1,4 @@
-"""Éditeur Outliner hiérarchique style Blender 4.x pour DroneOpt Studio."""
+"""Éditeur Outliner hiérarchique pour DroneOpt Studio."""
 from __future__ import annotations
 
 from typing import Any
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import JobConfig
-from droneopt.desktop.theme_blender import blender_icon
+from droneopt.desktop.theme_studio import studio_icon
 
 ROLE_KEY = int(Qt.ItemDataRole.UserRole)
 ROLE_CONTEXT = int(Qt.ItemDataRole.UserRole) + 1
@@ -86,7 +86,7 @@ class OutlinerEditor(QFrame):
         """Build the Outliner header and 3-column QTreeWidget."""
         super().__init__(parent)
         self.setObjectName("OutlinerEditor")
-        self.setProperty("blenderEditor", True)
+        self.setProperty("studioEditor", True)
 
         self._items_by_key: dict[str, QTreeWidgetItem] = {}
         self._bound_actors: dict[str, Any] = {}
@@ -99,7 +99,7 @@ class OutlinerEditor(QFrame):
         self.header_frame = QFrame(self)
         self.header_frame.setObjectName("OutlinerHeader")
         self.header_frame.setFixedHeight(24)
-        self.header_frame.setProperty("blenderHeader", True)
+        self.header_frame.setProperty("studioHeader", True)
         self.header_frame.setStyleSheet(
             "QFrame#OutlinerHeader { background-color: #242424; border-bottom: 1px solid #222222; }"
         )
@@ -226,7 +226,7 @@ class OutlinerEditor(QFrame):
         item = QTreeWidgetItem([label, "", ""])
         item.setData(0, ROLE_KEY, key)
         item.setData(0, ROLE_CONTEXT, context)
-        item.setIcon(0, blender_icon(icon_name, "#CCCCCC"))
+        item.setIcon(0, studio_icon(icon_name, "#CCCCCC"))
         item.setTextAlignment(1, Qt.AlignmentFlag.AlignCenter)
         item.setTextAlignment(2, Qt.AlignmentFlag.AlignCenter)
         self._refresh_item_action_columns(item, visible=visible, wireframe=wireframe)
@@ -242,7 +242,7 @@ class OutlinerEditor(QFrame):
         item.setData(0, ROLE_VISIBLE, bool(visible))
         item.setData(0, ROLE_WIREFRAME, bool(wireframe))
 
-        eye_icon = blender_icon(
+        eye_icon = studio_icon(
             "fa5s.eye" if visible else "fa5s.eye-slash",
             "#E6E6E6" if visible else "#6E6E6E",
         )
@@ -253,7 +253,7 @@ class OutlinerEditor(QFrame):
             item.setText(1, "👁" if visible else "—")
         item.setToolTip(1, "Afficher / masquer dans le Viewport 3D")
 
-        wire_icon = blender_icon(
+        wire_icon = studio_icon(
             "fa5s.border-all",
             "#E87D0D" if wireframe else "#7A7A7A",
         )

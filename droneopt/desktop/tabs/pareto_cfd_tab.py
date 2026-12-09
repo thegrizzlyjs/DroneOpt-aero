@@ -342,13 +342,13 @@ class ParetoCfdTab(QWidget):
 
         self.scatter_item.setData(spots)
 
-    def _on_scatter_clicked(self, _plot_item: Any, points: list[Any]) -> None:
-        """Handle clicks on Pareto scatter markers."""
-        if not points:
+    def _on_scatter_clicked(self, _plot_item: Any, points: Any) -> None:
+        """Handle clicks on Pareto scatter markers safely for lists and NumPy arrays."""
+        if points is None or len(points) == 0:
             return
         idx = points[0].data()
-        if isinstance(idx, int):
-            self.select_candidate(idx)
+        if isinstance(idx, (int, np.integer)) and not isinstance(idx, bool):
+            self.select_candidate(int(idx))
 
     def _on_table_row_clicked(self, row: int, _col: int) -> None:
         """Select candidate matching the clicked table row regardless of active sort order."""

@@ -1,4 +1,4 @@
-"""Viewport 3D omniprésent style Blender 4.x : modes d'ombrage, T/N-Panels, Gizmo, HUD & Pie Menu."""
+"""Viewport 3D omniprésent Studio : modes d'ombrage, T/N-Panels, Gizmo, HUD & Pie Menu."""
 from __future__ import annotations
 
 import copy
@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import pyvista as pv
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
@@ -23,20 +23,22 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from droneopt.config import JobConfig, decode, default_vector, keys_for, planform
-from droneopt.desktop.theme_blender import blender_icon
+from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.viewport_3d import AerodynamicViewport3D
 from droneopt.desktop.widgets import (
-    BlenderDragSlider,
+    StudioDragSlider,
     CollapsibleSection,
     HudOverlayWidget,
     PieMenuOverlay,
@@ -358,8 +360,105 @@ def _populate_preview_cfd_fields(mesh: pv.PolyData, v_cruise: float = 18.0) -> N
         mesh.point_data["y+"] = yplus
 
 
+_TOOL_ALIASES: dict[str, str] = {
+    "select": "select",
+    "orbit": "select",
+    "probe": "probe",
+    "sonde": "probe",
+    "sonde ponctuelle": "probe",
+    "point probe": "probe",
+    "slice": "slice",
+    "coupe": "slice",
+    "plan de coupe": "slice",
+    "plan de coupe dynamique": "slice",
+    "streamlines": "streamlines",
+    "peigne": "streamlines",
+    "rake": "streamlines",
+    "ruler": "ruler",
+    "regle": "ruler",
+    "règle": "ruler",
+    "reglage metrique": "ruler",
+    "réglage métrique": "ruler",
+    "metric": "ruler",
+}
+
+
+def _has_3d_volume_cells(dataset: pv.DataSet | None) -> bool:
+    """Return True when dataset contains genuine 3D volumetric cells (VTK type >= 10)."""
+    if dataset is None or getattr(dataset, "n_cells", 0) == 0:
+        return False
+    cell_types = getattr(dataset, "celltypes", None)
+    if cell_types is None or len(cell_types) == 0:
+        return False
+    return bool(np.any(np.asarray(cell_types) >= 10))
+
+
+def _build_preview_flow_volume(
+    mesh: pv.PolyData,
+    *,
+    v_cruise: float = 18.0,
+    alpha_deg: float = 3.0,
+) -> pv.ImageData:
+    """Build a fast 3D aerodynamic preview velocity field around a wing surface for Peigne streamlines."""
+    xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in mesh.bounds)
+    span = max(0.4, ymax - ymin)
+    chord = max(0.15, xmax - xmin)
+    x_mid = 0.5 * (xmin + xmax)
+    z_mid = 0.5 * (zmin + zmax)
+    half_span = 0.5 * span
+
+    ox0, ox1 = xmin - 0.30 * chord, xmax + 0.85 * span
+    oy0, oy1 = ymin - 0.25 * span, ymax + 0.25 * span
+    oz0, oz1 = zmin - 0.35 * span, zmax + 0.35 * span
+
+    nx, ny, nz = 18, 22, 14
+    grid = pv.ImageData(
+        dimensions=(nx, ny, nz),
+        spacing=((ox1 - ox0) / (nx - 1), (oy1 - oy0) / (ny - 1), (oz1 - oz0) / (nz - 1)),
+        origin=(ox0, oy0, oz0),
+    )
+    pts = np.asarray(grid.points, dtype=float)
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+
+    v_inf = max(5.0, float(v_cruise))
+    alpha_rad = math.radians(float(np.clip(alpha_deg, -20.0, 20.0)))
+    vx = np.full_like(x, v_inf * math.cos(alpha_rad))
+    vy = np.zeros_like(x)
+    vz = np.full_like(x, v_inf * math.sin(alpha_rad))
+
+    # Bound lifting circulation & twin counter-rotating wingtip vortices downstream of quarter-chord
+    gamma = 0.14 * v_inf * chord * (math.sin(alpha_rad) + 0.08)
+    rc2 = (0.09 * span) ** 2
+    wake_gate = 0.5 * (1.0 + np.tanh((x - x_mid) / max(0.05, 0.25 * chord)))
+    dz = z - z_mid
+
+    # Right tip vortex (+y_tip) and left tip vortex (-y_tip)
+    dy_r = y - half_span
+    r2_r = dy_r**2 + dz**2 + rc2
+    dy_l = y + half_span
+    r2_l = dy_l**2 + dz**2 + rc2
+
+    vy += wake_gate * (gamma / (2.0 * math.pi)) * (dz / r2_r - dz / r2_l)
+    vz += wake_gate * (gamma / (2.0 * math.pi)) * (-dy_r / r2_r + dy_l / r2_l)
+
+    # Slight acceleration over suction surface and gentle wake deficit behind trailing edge
+    in_span = np.exp(-((y / max(0.1, half_span * 1.05)) ** 4))
+    suction_bump = np.exp(-(((x - x_mid) / max(0.08, 0.6 * chord)) ** 2) - (dz / max(0.04, 0.20 * chord)) ** 2)
+    vx += 0.10 * v_inf * in_span * suction_bump * np.where(dz >= 0.0, 1.0, -0.4)
+
+    vel = np.column_stack([vx, vy, vz])
+    vel_mag = np.linalg.norm(vel, axis=1)
+    cp = 1.0 - (vel_mag / v_inf) ** 2
+    grid.point_data["Velocity"] = vel
+    grid.point_data["Velocity_Magnitude"] = vel_mag
+    grid.point_data["Pressure_Coefficient"] = cp
+    grid.point_data["Cp"] = cp
+    grid.point_data["Mach"] = vel_mag / 340.3
+    return grid
+
+
 class AerodynamicViewportStudio(QWidget):
-    """Central Blender-style 3D Studio Viewport with 4 shading modes, T/N-Panels, HUD, and Pie Menu."""
+    """Central 3D Studio Viewport with 4 shading modes, T/N-Panels, HUD, and Pie Menu."""
 
     shadingModeChanged = Signal(str)
     toolChanged = Signal(str)
@@ -387,8 +486,12 @@ class AerodynamicViewportStudio(QWidget):
         self._active_tool: str = "select"
         self._active_cfd_field: str = "Pressure_Coefficient"
         self._last_ruler_point: tuple[float, float, float] | None = None
+        self._ruler_points: list[tuple[float, float, float]] = []
         self.last_probe_result: dict[str, Any] | None = None
         self._syncing_camera_sliders: bool = False
+        self._syncing_tool_controls: bool = False
+        self._metric_grid_visible: bool = True
+        self._preview_flow_volume: pv.ImageData | None = None
 
         self.main_surface_actor: Any = None
         self.internal_spars_actor: Any = None
@@ -403,6 +506,11 @@ class AerodynamicViewportStudio(QWidget):
         self.np_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.propeller_actor: Any = None
         self.vlm_mesh_actor: Any = None
+        self.ruler_actors: list[Any] = []
+        self.rake_bar_actor: Any = None
+        self.rake_seeds_actor: Any = None
+        self.slice_plane_actor: Any = None
+        self.slice_frame_actor: Any = None
         self.last_cfd_info: dict[str, Any] | None = None
         self.last_cfd_path: str | None = None
         self.studio_lights: list[Any] = []
@@ -422,6 +530,7 @@ class AerodynamicViewportStudio(QWidget):
         host_layout.setSpacing(0)
 
         self.viewport_3d = AerodynamicViewport3D(self.viewport_host, dark_mode=self._dark_mode)
+        self.viewport_3d.show_vtk_probe_osd = False
         self.viewport_3d.camera_bar.hide()
         self.viewport_3d.osd_label.hide()
         host_layout.addWidget(self.viewport_3d)
@@ -430,6 +539,7 @@ class AerodynamicViewportStudio(QWidget):
         self.plotter = self.viewport_3d.plotter
         self.interactor = self.plotter.interactor if self.plotter is not None else None
         self.viewport_3d.sig_probe_updated.connect(self._on_probe_updated)
+        self.viewport_3d.sig_probe_missed.connect(self._on_probe_missed)
 
         # -- N-Panel droit (220 px, bascule touche N) -------------------- #
         self._build_n_panel()
@@ -472,10 +582,10 @@ class AerodynamicViewportStudio(QWidget):
 
     def _build_t_panel(self) -> None:
         self.t_panel = QFrame(self)
-        self.t_panel.setObjectName("BlenderTPanel")
+        self.t_panel.setObjectName("StudioTPanel")
         self.t_panel.setFixedWidth(42)
         self.t_panel.setStyleSheet(
-            "QFrame#BlenderTPanel { background-color: #242424; border-right: 1px solid #222222; }"
+            "QFrame#StudioTPanel { background-color: #242424; border-right: 1px solid #222222; }"
         )
         t_layout = QVBoxLayout(self.t_panel)
         t_layout.setContentsMargins(4, 8, 4, 8)
@@ -486,11 +596,11 @@ class AerodynamicViewportStudio(QWidget):
         self.tool_buttons: dict[str, QPushButton] = {}
 
         tool_specs = (
-            ("select", "Sélection / Orbite Caméra", "fa5s.mouse-pointer"),
-            ("probe", "Sonde Ponctuelle (Cp & Couche limite δ)", "fa5s.crosshairs"),
-            ("slice", "Plan de Coupe Dynamique X/Y/Z", "fa5s.cut"),
-            ("streamlines", "Peigne d'Injection de Lignes de Courant", "fa5s.wind"),
-            ("ruler", "Règle Métrique 3D", "fa5s.ruler"),
+            ("select", "Sélection / Orbite Caméra (Échap)", "fa5s.mouse-pointer"),
+            ("probe", "Sonde Ponctuelle — Cp, |V|, δ (P)", "fa5s.crosshairs"),
+            ("slice", "Plan de Coupe Dynamique X/Y/Z (C)", "fa5s.cut"),
+            ("streamlines", "Peigne d'Injection de Lignes de Courant (S)", "fa5s.wind"),
+            ("ruler", "Réglage Métrique / Règle 3D (M)", "fa5s.ruler"),
         )
         for key, tip, icon_name in tool_specs:
             btn = QPushButton(self.t_panel)
@@ -498,7 +608,7 @@ class AerodynamicViewportStudio(QWidget):
             btn.setCheckable(True)
             btn.setFixedSize(32, 32)
             btn.setToolTip(tip)
-            ico = blender_icon(icon_name, "#E6E6E6")
+            ico = studio_icon(icon_name, "#E6E6E6")
             if not ico.isNull():
                 btn.setIcon(ico)
             else:
@@ -506,7 +616,7 @@ class AerodynamicViewportStudio(QWidget):
             btn.setStyleSheet(
                 "QPushButton { background-color: #303030; border: 1px solid #222222; border-radius: 4px; }"
                 "QPushButton:hover { background-color: #3D3D3D; }"
-                "QPushButton:checked { background-color: #4772B3; border-color: #4772B3; color: #FFFFFF; }"
+                "QPushButton:checked { background-color: #E87D0D; border-color: #E87D0D; color: #1A1A1A; }"
             )
             btn.clicked.connect(lambda _c=False, k=key: self.set_active_tool(k))
             self.tool_group.addButton(btn)
@@ -518,66 +628,121 @@ class AerodynamicViewportStudio(QWidget):
 
     def _build_n_panel(self) -> None:
         self.n_panel = QFrame(self)
-        self.n_panel.setObjectName("BlenderNPanel")
+        self.n_panel.setObjectName("StudioNPanel")
         self.n_panel.setFixedWidth(220)
         self.n_panel.setStyleSheet(
-            "QFrame#BlenderNPanel { background-color: #2A2A2A; border-left: 1px solid #222222; }"
+            "QFrame#StudioNPanel { background-color: #2A2A2A; border-left: 1px solid #222222; }"
         )
-        n_layout = QVBoxLayout(self.n_panel)
-        n_layout.setContentsMargins(6, 6, 6, 6)
-        n_layout.setSpacing(6)
+        n_outer = QVBoxLayout(self.n_panel)
+        n_outer.setContentsMargins(6, 6, 6, 6)
+        n_outer.setSpacing(6)
 
         hdr = QLabel("N-Panel — Propriétés Vue", self.n_panel)
         hdr.setStyleSheet("color: #E6E6E6; font-weight: 700; font-size: 11px;")
-        n_layout.addWidget(hdr)
+        n_outer.addWidget(hdr)
+
+        scroll = QScrollArea(self.n_panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll_body = QWidget(scroll)
+        n_layout = QVBoxLayout(scroll_body)
+        n_layout.setContentsMargins(0, 0, 2, 0)
+        n_layout.setSpacing(6)
 
         # Caméra & Focale
-        sec_cam = CollapsibleSection("Caméra & Projection", expanded=True, parent=self.n_panel)
-        self.slider_focal_mm = BlenderDragSlider("Focale", 45.0, 18.0, 135.0, step=1.0, unit="mm", decimals=0)
-        self.slider_fov_deg = BlenderDragSlider("Angle FOV", 30.0, 10.0, 75.0, step=1.0, unit="°", decimals=0)
+        self.sec_cam = CollapsibleSection("Caméra & Projection", expanded=True, parent=scroll_body)
+        self.slider_focal_mm = StudioDragSlider("Focale", 45.0, 18.0, 135.0, step=1.0, unit="mm", decimals=0)
+        self.slider_fov_deg = StudioDragSlider("Angle FOV", 30.0, 10.0, 75.0, step=1.0, unit="°", decimals=0)
         self.slider_focal_mm.valueChanged.connect(self._on_focal_changed)
         self.slider_fov_deg.valueChanged.connect(self._on_fov_changed)
-        self.lbl_cam_matrix = QLabel("Dir: (-0.58, -0.58, -0.58)", sec_cam.content_widget)
+        self.lbl_cam_matrix = QLabel("Dir: (-0.58, -0.58, -0.58)", self.sec_cam.content_widget)
         self.lbl_cam_matrix.setStyleSheet("color: #9E9E9E; font-size: 10px;")
         self.lbl_cam_matrix.setWordWrap(True)
-        sec_cam.add_widget(self.slider_focal_mm)
-        sec_cam.add_widget(self.slider_fov_deg)
-        sec_cam.add_widget(self.lbl_cam_matrix)
-        n_layout.addWidget(sec_cam)
+        self.sec_cam.add_widget(self.slider_focal_mm)
+        self.sec_cam.add_widget(self.slider_fov_deg)
+        self.sec_cam.add_widget(self.lbl_cam_matrix)
+        n_layout.addWidget(self.sec_cam)
 
         # Plan de coupe actif
-        sec_clip = CollapsibleSection("Plan de Coupe Actif", expanded=True, parent=self.n_panel)
-        self.combo_clip_axis = QComboBox(sec_clip.content_widget)
+        self.sec_clip = CollapsibleSection("Plan de Coupe Actif", expanded=True, parent=scroll_body)
+        self.chk_clip_visible = QCheckBox("Afficher plan de coupe", self.sec_clip.content_widget)
+        self.chk_clip_visible.setObjectName("NPanelClipVisibleChk")
+        self.chk_clip_visible.setChecked(False)
+        self.chk_clip_visible.toggled.connect(self._on_clip_visibility_toggled)
+        self.combo_clip_axis = QComboBox(self.sec_clip.content_widget)
         self.combo_clip_axis.addItems(["X", "Y", "Z"])
         self.combo_clip_axis.currentTextChanged.connect(self._on_clip_axis_changed)
-        self.slider_clip_pos = BlenderDragSlider("Position", 0.20, -1.50, 2.00, step=0.02, unit="m")
+        self.slider_clip_pos = StudioDragSlider("Position", 0.20, -1.50, 2.00, step=0.02, unit="m")
         self.slider_clip_pos.valueChanged.connect(self._on_clip_slider_changed)
-        sec_clip.add_widget(self.combo_clip_axis)
-        sec_clip.add_widget(self.slider_clip_pos)
-        n_layout.addWidget(sec_clip)
+        self.btn_clear_clip = QPushButton("Masquer plan", self.sec_clip.content_widget)
+        self.btn_clear_clip.setFixedHeight(22)
+        self.btn_clear_clip.clicked.connect(self.clear_slice)
+        self.sec_clip.add_widget(self.chk_clip_visible)
+        self.sec_clip.add_widget(self.combo_clip_axis)
+        self.sec_clip.add_widget(self.slider_clip_pos)
+        self.sec_clip.add_widget(self.btn_clear_clip)
+        n_layout.addWidget(self.sec_clip)
+
+        # Peigne d'injection de lignes de courant
+        self.sec_rake = CollapsibleSection("Peigne Lignes de Courant", expanded=False, parent=scroll_body)
+        self.chk_rake_visible = QCheckBox("Afficher peigne & filets", self.sec_rake.content_widget)
+        self.chk_rake_visible.setObjectName("NPanelRakeVisibleChk")
+        self.chk_rake_visible.setChecked(False)
+        self.chk_rake_visible.toggled.connect(self._on_rake_visibility_toggled)
+        self.slider_rake_x = StudioDragSlider("Position X", 0.05, -0.50, 1.50, step=0.02, unit="m")
+        self.slider_rake_z = StudioDragSlider("Hauteur Z", 0.00, -0.40, 0.40, step=0.01, unit="m")
+        self.slider_rake_span = StudioDragSlider("Largeur", 0.70, 0.15, 1.00, step=0.05, unit="b")
+        self.slider_rake_n_seeds = StudioDragSlider("Sondes", 24.0, 4.0, 60.0, step=2.0, unit="", decimals=0)
+        for sl in (self.slider_rake_x, self.slider_rake_z, self.slider_rake_span, self.slider_rake_n_seeds):
+            sl.valueChanged.connect(self._on_rake_param_changed)
+        self.sec_rake.add_widget(self.chk_rake_visible)
+        self.sec_rake.add_widget(self.slider_rake_x)
+        self.sec_rake.add_widget(self.slider_rake_z)
+        self.sec_rake.add_widget(self.slider_rake_span)
+        self.sec_rake.add_widget(self.slider_rake_n_seeds)
+        n_layout.addWidget(self.sec_rake)
+
+        # Réglage métrique / Règle 3D
+        self.sec_ruler = CollapsibleSection("Réglage Métrique 3D", expanded=False, parent=scroll_body)
+        self.chk_metric_grid = QCheckBox("Grille métrique 3D", self.sec_ruler.content_widget)
+        self.chk_metric_grid.setObjectName("NPanelMetricGridChk")
+        self.chk_metric_grid.setChecked(True)
+        self.chk_metric_grid.toggled.connect(self.set_metric_grid_visible)
+        self.lbl_ruler_readout = QLabel("Distance : —", self.sec_ruler.content_widget)
+        self.lbl_ruler_readout.setStyleSheet("color: #CCCCCC; font-size: 10px;")
+        self.lbl_ruler_readout.setWordWrap(True)
+        self.btn_reset_ruler = QPushButton("Effacer mesure", self.sec_ruler.content_widget)
+        self.btn_reset_ruler.setFixedHeight(22)
+        self.btn_reset_ruler.clicked.connect(self.clear_ruler)
+        self.sec_ruler.add_widget(self.chk_metric_grid)
+        self.sec_ruler.add_widget(self.lbl_ruler_readout)
+        self.sec_ruler.add_widget(self.btn_reset_ruler)
+        n_layout.addWidget(self.sec_ruler)
 
         # Saturation Colormap CFD
-        sec_cmap = CollapsibleSection("Saturation Colormap CFD", expanded=True, parent=self.n_panel)
-        self.combo_scalar_field = QComboBox(sec_cmap.content_widget)
+        self.sec_cmap = CollapsibleSection("Saturation Colormap CFD", expanded=True, parent=scroll_body)
+        self.combo_scalar_field = QComboBox(self.sec_cmap.content_widget)
         self.combo_scalar_field.addItems(list(CFD_SCALAR_FIELDS))
         self.combo_scalar_field.currentTextChanged.connect(self._on_scalar_field_changed)
-        self.combo_cmap = QComboBox(sec_cmap.content_widget)
+        self.combo_cmap = QComboBox(self.sec_cmap.content_widget)
         self.combo_cmap.addItems(["viridis", "turbo", "coolwarm", "jet"])
         self.combo_cmap.currentTextChanged.connect(self._on_cmap_changed)
-        self.slider_clim_min = BlenderDragSlider("Min", -1.20, -5.0, 20.0, step=0.05, unit="")
-        self.slider_clim_max = BlenderDragSlider("Max", 0.60, -2.0, 40.0, step=0.05, unit="")
+        self.slider_clim_min = StudioDragSlider("Min", -1.20, -5.0, 20.0, step=0.05, unit="")
+        self.slider_clim_max = StudioDragSlider("Max", 0.60, -2.0, 40.0, step=0.05, unit="")
         self.slider_clim_min.valueChanged.connect(self._on_clim_changed)
         self.slider_clim_max.valueChanged.connect(self._on_clim_changed)
-        sec_cmap.add_widget(self.combo_scalar_field)
-        sec_cmap.add_widget(self.combo_cmap)
-        sec_cmap.add_widget(self.slider_clim_min)
-        sec_cmap.add_widget(self.slider_clim_max)
-        n_layout.addWidget(sec_cmap)
+        self.sec_cmap.add_widget(self.combo_scalar_field)
+        self.sec_cmap.add_widget(self.combo_cmap)
+        self.sec_cmap.add_widget(self.slider_clim_min)
+        self.sec_cmap.add_widget(self.slider_clim_max)
+        n_layout.addWidget(self.sec_cmap)
 
         n_layout.addStretch(1)
+        scroll.setWidget(scroll_body)
+        n_outer.addWidget(scroll, stretch=1)
 
     def _apply_studio_chrome(self) -> None:
-        """Apply Blender 4.x studio gradient (#1D1D1D -> #2B2B2B), grid (#3A3A3A), and 3-point lighting."""
+        """Apply Studio viewport gradient (#1D1D1D -> #2B2B2B), grid (#3A3A3A), and 3-point lighting."""
         if self.plotter is None:
             return
         if self._dark_mode:
@@ -836,14 +1001,18 @@ class AerodynamicViewportStudio(QWidget):
 
         self.viewport_3d.mesh_surface = mesh
         self.viewport_3d.mesh_volume = mesh
+        self._preview_flow_volume = None
         self.viewport_3d.active_scalar = (
             self._active_cfd_field if self._active_cfd_field in mesh.point_data else "Pressure_Coefficient"
         )
         self.viewport_3d.active_cmap = self.combo_cmap.currentText() or "viridis"
 
+        self.viewport_3d._clear_analysis_overlays()
+        self._reset_tool_actor_refs()
         self.plotter.clear()
         self.vlm_mesh_actor = None
         self._apply_studio_chrome()
+        self._sync_tool_slider_bounds()
 
         self.main_surface_actor = self.plotter.add_mesh(
             mesh,
@@ -957,7 +1126,7 @@ class AerodynamicViewportStudio(QWidget):
 
         x_cg_raw = _to_finite(metrics.get("x_cg_m"))
         x_np_raw = _to_finite(metrics.get("x_np_m"))
-        span_raw = _to_finite(metrics.get("span")) or 1.6
+        span_raw = _to_finite(metrics.get("span_m")) or _to_finite(metrics.get("span")) or 1.6
         marker_r = max(0.010, 0.014 * span_raw)
         changed_scene = False
 
@@ -1056,6 +1225,9 @@ class AerodynamicViewportStudio(QWidget):
                 pass
         self.last_cfd_info = dict(info)
         self.last_cfd_path = str(vtu_path)
+        self._preview_flow_volume = None
+        self._reset_tool_actor_refs()
+        self._sync_tool_slider_bounds()
         self.main_surface_actor = self.viewport_3d.current_surface_actor
         active_scalar = str(info.get("active_scalar") or "Pressure_Coefficient")
         self._active_cfd_field = active_scalar
@@ -1084,48 +1256,362 @@ class AerodynamicViewportStudio(QWidget):
         self.set_shading_mode("CFD Physics")
         return info
 
-    def apply_slice(self, axis: str, fraction: float, visible: bool = True) -> Any:
-        """Slice the loaded CFD volume mesh along X/Y/Z at normalized fraction in [0, 1]."""
-        if self.viewport_3d.mesh_volume is None:
+    def _safe_remove_actor(self, actor_or_name: Any) -> None:
+        """Remove a studio VTK actor cleanly without raising if absent."""
+        self.viewport_3d._safe_remove_actor(actor_or_name)
+
+    def _reset_tool_actor_refs(self) -> None:
+        """Reset cached references to transient tool VTK actors after plotter.clear()."""
+        self.ruler_actors = []
+        self._ruler_points = []
+        self._last_ruler_point = None
+        self.rake_bar_actor = None
+        self.rake_seeds_actor = None
+        self.slice_plane_actor = None
+        self.slice_frame_actor = None
+        if hasattr(self, "chk_clip_visible"):
+            self._syncing_tool_controls = True
+            try:
+                self.chk_clip_visible.setChecked(False)
+                self.chk_rake_visible.setChecked(False)
+                self.lbl_ruler_readout.setText("Distance : —")
+            finally:
+                self._syncing_tool_controls = False
+
+    def _active_scene_bounds(self) -> tuple[float, float, float, float, float, float] | None:
+        """Return finite 3D bounds of the active volume or surface mesh."""
+        ds = (
+            self.viewport_3d.mesh_volume
+            if (self.viewport_3d.mesh_volume is not None and self.viewport_3d.mesh_volume.n_points > 0)
+            else self.viewport_3d.mesh_surface
+        )
+        if ds is None or ds.n_points == 0:
             return None
-        if not visible:
-            if self.viewport_3d.current_slice_actor is not None:
-                self.viewport_3d.current_slice_actor.SetVisibility(False)
-                if self.plotter is not None:
-                    self.plotter.render()
+        bounds = tuple(float(v) for v in ds.bounds)
+        if len(bounds) != 6 or not all(math.isfinite(v) for v in bounds):
             return None
-        b = self.viewport_3d.mesh_volume.bounds
+        return bounds
+
+    def _sync_tool_slider_bounds(self) -> None:
+        """Align N-Panel slice and rake slider bounds with the active 3D scene bounds."""
+        bounds = self._active_scene_bounds()
+        if bounds is None or not hasattr(self, "slider_clip_pos"):
+            return
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+        span_x = max(0.05, xmax - xmin)
+        span_z = max(0.05, zmax - zmin)
+
+        axis = (self.combo_clip_axis.currentText() or "X").strip().upper()
+        ax_map = {"X": (xmin, xmax), "Y": (ymin, ymax), "Z": (zmin, zmax)}
+        lo, hi = ax_map.get(axis, (xmin, xmax))
+        pad = max(0.02, 0.05 * (hi - lo))
+
+        self._syncing_tool_controls = True
+        try:
+            self.slider_clip_pos.set_range(lo - pad, hi + pad)
+            if not (lo - pad <= self.slider_clip_pos.value <= hi + pad):
+                self.slider_clip_pos.set_value_silent(0.5 * (lo + hi))
+
+            self.slider_rake_x.set_range(xmin - 0.35 * span_x, xmax + 0.50 * span_x)
+            default_x = xmin + 0.10 * span_x
+            if not (self.slider_rake_x.min_val <= self.slider_rake_x.value <= self.slider_rake_x.max_val):
+                self.slider_rake_x.set_value_silent(default_x)
+
+            self.slider_rake_z.set_range(zmin - 0.60 * span_z - 0.15, zmax + 0.60 * span_z + 0.15)
+            z_mid = 0.5 * (zmin + zmax)
+            if not (self.slider_rake_z.min_val <= self.slider_rake_z.value <= self.slider_rake_z.max_val):
+                self.slider_rake_z.set_value_silent(z_mid)
+        finally:
+            self._syncing_tool_controls = False
+
+    def _resolve_streamline_dataset(self) -> pv.DataSet | None:
+        """Return real 3D CFD volume when loaded, or a lightweight preview flow volume around the wing."""
+        if _has_3d_volume_cells(self.viewport_3d.mesh_volume):
+            return self.viewport_3d.mesh_volume
+        surf = self.viewport_3d.mesh_surface
+        if surf is None or surf.n_points == 0:
+            return None
+        if self._preview_flow_volume is None:
+            v_inf = float(getattr(self._job.mission, "v_cruise", 16.0) or 16.0)
+            alpha_deg = float(getattr(self._job.mission, "alpha_deg", 3.0) or 3.0)
+            self._preview_flow_volume = _build_preview_flow_volume(
+                surf,
+                v_cruise=v_inf,
+                alpha_deg=alpha_deg,
+            )
+        return self._preview_flow_volume
+
+    def _render_slice_plane_gizmo(self, axis: str, pos_m: float) -> None:
+        """Render a translucent cutting-plane quad and orange border outline at the active slice."""
+        if self.plotter is None:
+            return
+        self._safe_remove_actor(self.slice_plane_actor)
+        self._safe_remove_actor("studio_slice_plane")
+        self._safe_remove_actor(self.slice_frame_actor)
+        self._safe_remove_actor("studio_slice_frame")
+        self.slice_plane_actor = None
+        self.slice_frame_actor = None
+
+        bounds = self._active_scene_bounds()
+        if bounds is None:
+            return
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+        cx, cy, cz = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax)
+        dx = max(0.25, (xmax - xmin) * 1.15)
+        dy = max(0.25, (ymax - ymin) * 1.15)
+        dz = max(0.20, (zmax - zmin) * 1.35)
+
         ax = str(axis).strip().upper()
-        ax_idx = {"X": 0, "Y": 2, "Z": 4}.get(ax, 0)
-        lo, hi = float(b[ax_idx]), float(b[ax_idx + 1])
+        if ax == "Y":
+            plane = pv.Plane(center=(cx, float(pos_m), cz), direction=(0, 1, 0), i_size=dz, j_size=dx, i_resolution=1, j_resolution=1)
+        elif ax == "Z":
+            plane = pv.Plane(center=(cx, cy, float(pos_m)), direction=(0, 0, 1), i_size=dx, j_size=dy, i_resolution=1, j_resolution=1)
+        else:
+            plane = pv.Plane(center=(float(pos_m), cy, cz), direction=(1, 0, 0), i_size=dz, j_size=dy, i_resolution=1, j_resolution=1)
+
+        self.slice_plane_actor = self.plotter.add_mesh(
+            plane,
+            color="#E87D0D",
+            opacity=0.14,
+            lighting=False,
+            show_scalar_bar=False,
+            pickable=False,
+            name="studio_slice_plane",
+        )
+        border = plane.extract_feature_edges(boundary_edges=True, feature_edges=False, manifold_edges=False)
+        if border.n_cells > 0:
+            self.slice_frame_actor = self.plotter.add_mesh(
+                border,
+                color="#E87D0D",
+                line_width=2.0,
+                lighting=False,
+                show_scalar_bar=False,
+                pickable=False,
+                name="studio_slice_frame",
+            )
+
+    def clear_slice(self) -> None:
+        """Remove dynamic slice contour, glyphs, and translucent plane gizmo cleanly."""
+        self.viewport_3d.clear_slice()
+        self._safe_remove_actor(self.slice_plane_actor)
+        self._safe_remove_actor("studio_slice_plane")
+        self._safe_remove_actor(self.slice_frame_actor)
+        self._safe_remove_actor("studio_slice_frame")
+        self.slice_plane_actor = None
+        self.slice_frame_actor = None
+        if hasattr(self, "chk_clip_visible"):
+            self._syncing_tool_controls = True
+            try:
+                self.chk_clip_visible.setChecked(False)
+            finally:
+                self._syncing_tool_controls = False
+        if self.plotter is not None:
+            self.plotter.render()
+
+    def clear_streamlines(self) -> None:
+        """Remove Peigne rake geometry, seed markers, and streamline tubes cleanly."""
+        self.viewport_3d.clear_streamlines()
+        self._safe_remove_actor(self.rake_bar_actor)
+        self._safe_remove_actor("studio_rake_bar")
+        self._safe_remove_actor(self.rake_seeds_actor)
+        self._safe_remove_actor("studio_rake_seeds")
+        self.rake_bar_actor = None
+        self.rake_seeds_actor = None
+        if hasattr(self, "chk_rake_visible"):
+            self._syncing_tool_controls = True
+            try:
+                self.chk_rake_visible.setChecked(False)
+            finally:
+                self._syncing_tool_controls = False
+        if self.plotter is not None:
+            self.plotter.render()
+
+    def clear_probe(self) -> None:
+        """Remove point-probe VTK marker and clear HUD probe readout."""
+        self.viewport_3d.enable_point_probe(False)
+        self.viewport_3d.clear_probe()
+        self.last_probe_result = None
+        if self._active_tool != "ruler":
+            self.hud_overlay.set_probe_text("")
+
+    def clear_ruler(self) -> None:
+        """Remove all 3D metric ruler spheres, line tubes, and HUD readout cleanly."""
+        for actor in list(self.ruler_actors):
+            self._safe_remove_actor(actor)
+        for name in ("studio_ruler_p1", "studio_ruler_p2", "studio_ruler_line", "studio_ruler_label"):
+            self._safe_remove_actor(name)
+        self.ruler_actors = []
+        self._ruler_points = []
+        self._last_ruler_point = None
+        if hasattr(self, "lbl_ruler_readout"):
+            self.lbl_ruler_readout.setText("Distance : —")
+        if self._active_tool != "probe":
+            self.hud_overlay.set_probe_text("")
+        if self.plotter is not None:
+            self.plotter.render()
+
+    def clear_tool_overlays(self, *, keep_tool: str | None = None) -> None:
+        """Cleanly remove/hide VTK overlays for all T-Panel tools other than keep_tool."""
+        if keep_tool != "ruler":
+            self.clear_ruler()
+        if keep_tool != "probe":
+            self.clear_probe()
+        if keep_tool != "slice":
+            self.clear_slice()
+        if keep_tool != "streamlines":
+            self.clear_streamlines()
+        if keep_tool != "ruler":
+            self.viewport_3d.point_pick_callback = None
+        if keep_tool in (None, "select"):
+            self.hud_overlay.set_probe_text("")
+
+    def set_metric_grid_visible(self, visible: bool) -> bool:
+        """Show or hide the 3D metric coordinate grid in the viewport."""
+        self._metric_grid_visible = bool(visible)
+        if self.plotter is not None:
+            try:
+                if self._metric_grid_visible:
+                    self.plotter.show_grid(color="#3A3A3A")
+                elif hasattr(self.plotter, "remove_bounds_axes"):
+                    self.plotter.remove_bounds_axes()
+                self.plotter.render()
+            except Exception:  # noqa: BLE001
+                pass
+        return self._metric_grid_visible
+
+    def apply_slice(self, axis: str, fraction: float, visible: bool = True) -> Any:
+        """Slice the loaded CFD volume/surface mesh along X/Y/Z at normalized fraction in [0, 1]."""
+        if not visible:
+            self.clear_slice()
+            return None
+        bounds = self._active_scene_bounds()
+        if bounds is None or self.viewport_3d.mesh_volume is None:
+            return None
+        ax = str(axis).strip().upper()
+        if ax not in {"X", "Y", "Z"}:
+            ax = "X"
+        ax_idx = {"X": 0, "Y": 2, "Z": 4}[ax]
+        lo, hi = float(bounds[ax_idx]), float(bounds[ax_idx + 1])
         pos = lo + float(np.clip(fraction, 0.0, 1.0)) * (hi - lo)
-        return self.viewport_3d.update_orthogonal_slice(
-            ax if ax in {"X", "Y", "Z"} else "X",
-            pos,
+
+        self._syncing_tool_controls = True
+        try:
+            self.combo_clip_axis.setCurrentText(ax)
+            pad = max(0.02, 0.05 * (hi - lo))
+            self.slider_clip_pos.set_range(lo - pad, hi + pad)
+            self.slider_clip_pos.set_value_silent(pos)
+            self.chk_clip_visible.setChecked(True)
+        finally:
+            self._syncing_tool_controls = False
+
+        return self._apply_slice_at_position(ax, pos)
+
+    def _apply_slice_at_position(self, axis: str, pos_m: float) -> Any:
+        """Update orthogonal slice contour and translucent plane gizmo at pos_m along axis."""
+        if self.plotter is None or self.viewport_3d.mesh_volume is None:
+            return None
+        ax = str(axis).strip().upper()
+        if ax not in {"X", "Y", "Z"}:
+            ax = "X"
+        self._render_slice_plane_gizmo(ax, float(pos_m))
+        res = self.viewport_3d.update_orthogonal_slice(
+            ax,
+            float(pos_m),
             scalar=self._active_cfd_field,
             cmap=self.combo_cmap.currentText() or "coolwarm",
         )
+        self.hud_overlay.set_probe_text(f"Plan de coupe : {ax} = {float(pos_m):.3f} m")
+        return res
+
+    def update_streamline_rake(
+        self,
+        *,
+        x_pos: float | None = None,
+        z_pos: float | None = None,
+        span_fraction: float | None = None,
+        n_seeds: int | None = None,
+        visible: bool = True,
+    ) -> Any:
+        """Render the 3D injection rake (Peigne) and integrate velocity streamlines."""
+        if not visible:
+            self.clear_streamlines()
+            return None
+        if self.plotter is None:
+            return None
+        bounds = self._active_scene_bounds()
+        if bounds is None:
+            return None
+        xmin, xmax, ymin, ymax, _zmin, _zmax = bounds
+        span_y = max(0.20, ymax - ymin)
+        y_mid = 0.5 * (ymin + ymax)
+        x_val = float(self.slider_rake_x.value) if x_pos is None else float(x_pos)
+        z_val = float(self.slider_rake_z.value) if z_pos is None else float(z_pos)
+        frac = float(np.clip(self.slider_rake_span.value if span_fraction is None else span_fraction, 0.10, 1.0))
+        seeds = max(4, min(120, int(round(self.slider_rake_n_seeds.value)) if n_seeds is None else int(n_seeds)))
+
+        self._syncing_tool_controls = True
+        try:
+            self.chk_rake_visible.setChecked(True)
+            self.slider_rake_x.set_value_silent(x_val)
+            self.slider_rake_z.set_value_silent(z_val)
+            self.slider_rake_span.set_value_silent(frac)
+            self.slider_rake_n_seeds.set_value_silent(float(seeds))
+        finally:
+            self._syncing_tool_controls = False
+
+        half_w = 0.5 * span_y * frac
+        p0 = (x_val, y_mid - half_w, z_val)
+        p1 = (x_val, y_mid + half_w, z_val)
+
+        # Render physical Peigne rake bar and injection seed spheres
+        self._safe_remove_actor(self.rake_bar_actor)
+        self._safe_remove_actor("studio_rake_bar")
+        self._safe_remove_actor(self.rake_seeds_actor)
+        self._safe_remove_actor("studio_rake_seeds")
+        rake_line = pv.Line(p0, p1, resolution=max(2, seeds - 1))
+        bar_r = max(0.002, 0.0025 * span_y)
+        self.rake_bar_actor = self.plotter.add_mesh(
+            rake_line.tube(radius=bar_r),
+            color="#E87D0D",
+            show_scalar_bar=False,
+            pickable=False,
+            name="studio_rake_bar",
+        )
+        seed_pts = pv.PolyData(np.asarray(rake_line.points, dtype=float))
+        seed_glyphs = seed_pts.glyph(geom=pv.Sphere(radius=bar_r * 2.0), scale=False, orient=False)
+        self.rake_seeds_actor = self.plotter.add_mesh(
+            seed_glyphs,
+            color="#38BDF8",
+            show_scalar_bar=False,
+            pickable=False,
+            name="studio_rake_seeds",
+        )
+
+        flow_ds = self._resolve_streamline_dataset()
+        if flow_ds is None:
+            self.plotter.render()
+            return None
+
+        max_len = max(1.5, 2.2 * max(xmax - xmin, span_y))
+        tubes = self.viewport_3d.generate_streamlines(
+            seed_point=p0,
+            line_end=p1,
+            source_mode="line",
+            n_points=seeds,
+            tube_radius=max(0.0012, 0.0015 * span_y),
+            max_length=max_len,
+            cmap=self.combo_cmap.currentText() or "turbo",
+            dataset=flow_ds,
+        )
+        source_tag = "CFD 3D" if _has_3d_volume_cells(self.viewport_3d.mesh_volume) else "flux aperçu"
+        self.hud_overlay.set_probe_text(
+            f"Peigne ({source_tag}) : {seeds} lignes | X={x_val:.2f} m, Z={z_val:.2f} m"
+        )
+        return tubes
 
     def trigger_streamlines(self, n_seeds: int = 24, visible: bool = True) -> Any:
-        """Generate 3D wake streamlines over the loaded CFD volume mesh."""
-        if self.viewport_3d.mesh_volume is None:
-            return None
-        if not visible:
-            if self.viewport_3d.current_streamlines_actor is not None:
-                self.viewport_3d.current_streamlines_actor.SetVisibility(False)
-                if self.plotter is not None:
-                    self.plotter.render()
-            return None
-        b = self.viewport_3d.mesh_volume.bounds
-        x_rake = float(b[0] + 0.10 * (b[1] - b[0]))
-        z_mid = 0.5 * float(b[4] + b[5])
-        return self.viewport_3d.generate_streamlines(
-            seed_point=(x_rake, float(b[2]) * 0.7, z_mid),
-            line_end=(x_rake, float(b[3]) * 0.7, z_mid),
-            source_mode="line",
-            n_points=max(4, int(n_seeds)),
-            cmap=self.combo_cmap.currentText() or "coolwarm",
-        )
+        """Generate or clear 3D wake streamlines over the active CFD or preview flow volume."""
+        return self.update_streamline_rake(n_seeds=n_seeds, visible=visible)
 
     def apply_isosurface(self, field: str, iso_value: float, visible: bool = True) -> Any:
         """Extract and show/hide an iso-surface contour in the CFD volume."""
@@ -1182,19 +1668,43 @@ class AerodynamicViewportStudio(QWidget):
             "fins": [self.main_surface_actor],
             "cfd": [
                 self.viewport_3d.current_slice_actor,
+                self.slice_plane_actor,
+                self.slice_frame_actor,
                 self.viewport_3d.current_streamlines_actor,
+                self.rake_bar_actor,
+                self.rake_seeds_actor,
                 self.viewport_3d.current_isosurface_actor,
             ],
             "collection_cfd": [
                 self.viewport_3d.current_slice_actor,
+                self.slice_plane_actor,
+                self.slice_frame_actor,
                 self.viewport_3d.current_streamlines_actor,
+                self.rake_bar_actor,
+                self.rake_seeds_actor,
                 self.viewport_3d.current_isosurface_actor,
                 self.vlm_mesh_actor,
             ],
-            "slice": [self.viewport_3d.current_slice_actor],
-            "cfd_slices": [self.viewport_3d.current_slice_actor],
-            "streamlines": [self.viewport_3d.current_streamlines_actor],
-            "cfd_streamlines": [self.viewport_3d.current_streamlines_actor],
+            "slice": [
+                self.viewport_3d.current_slice_actor,
+                self.slice_plane_actor,
+                self.slice_frame_actor,
+            ],
+            "cfd_slices": [
+                self.viewport_3d.current_slice_actor,
+                self.slice_plane_actor,
+                self.slice_frame_actor,
+            ],
+            "streamlines": [
+                self.viewport_3d.current_streamlines_actor,
+                self.rake_bar_actor,
+                self.rake_seeds_actor,
+            ],
+            "cfd_streamlines": [
+                self.viewport_3d.current_streamlines_actor,
+                self.rake_bar_actor,
+                self.rake_seeds_actor,
+            ],
             "isosurface": [self.viewport_3d.current_isosurface_actor],
             "cfd_volume_mesh": [self.viewport_3d.current_isosurface_actor, self.vlm_mesh_actor],
         }
@@ -1329,25 +1839,61 @@ class AerodynamicViewportStudio(QWidget):
 
     def set_active_tool(self, tool_key: str) -> str:
         """Select active T-Panel interactive tool (select, probe, slice, streamlines, ruler)."""
-        key = str(tool_key).strip().lower()
+        raw = str(tool_key).strip().lower()
+        key = _TOOL_ALIASES.get(raw, raw)
         self._active_tool = key
         if key in self.tool_buttons and not self.tool_buttons[key].isChecked():
             self.tool_buttons[key].setChecked(True)
-        self.viewport_3d.enable_point_probe(key == "probe")
-        if key == "slice":
-            self._on_clip_slider_changed(self.slider_clip_pos.value)
-        elif key == "streamlines" and self.viewport_3d.mesh_volume is not None:
-            b = self.viewport_3d.mesh_volume.bounds
-            x_rake = float(b[0] + 0.10 * (b[1] - b[0]))
-            z_mid = 0.5 * float(b[4] + b[5])
-            p0 = (x_rake, float(b[2]) * 0.7, z_mid)
-            p1 = (x_rake, float(b[3]) * 0.7, z_mid)
-            self.viewport_3d.generate_streamlines(
-                seed_point=p0,
-                line_end=p1,
-                source_mode="line",
-                n_points=24,
+
+        # Clean up overlays owned by previously active T-Panel tools
+        self.clear_tool_overlays(keep_tool=key)
+
+        if key == "probe":
+            self.viewport_3d.point_pick_callback = None
+            self.viewport_3d.enable_point_probe(True)
+            self.hud_overlay.set_probe_text(
+                "Sonde ponctuelle : cliquez sur le modèle (Cp, |V|, δ)"
             )
+        elif key == "slice":
+            self.viewport_3d.enable_point_probe(False)
+            self._sync_tool_slider_bounds()
+            self.sec_clip.set_expanded(True)
+            if not self.n_panel.isVisible():
+                self.n_panel.setVisible(True)
+                self._reposition_overlays()
+            self._syncing_tool_controls = True
+            try:
+                self.chk_clip_visible.setChecked(True)
+            finally:
+                self._syncing_tool_controls = False
+            self._apply_slice_at_position(
+                self.combo_clip_axis.currentText() or "X",
+                float(self.slider_clip_pos.value),
+            )
+        elif key == "streamlines":
+            self.viewport_3d.enable_point_probe(False)
+            self._sync_tool_slider_bounds()
+            self.sec_rake.set_expanded(True)
+            if not self.n_panel.isVisible():
+                self.n_panel.setVisible(True)
+                self._reposition_overlays()
+            self.update_streamline_rake(visible=True)
+        elif key == "ruler":
+            self.viewport_3d.enable_point_probe(False)
+            self.set_metric_grid_visible(True)
+            if hasattr(self, "chk_metric_grid"):
+                self.chk_metric_grid.blockSignals(True)
+                self.chk_metric_grid.setChecked(True)
+                self.chk_metric_grid.blockSignals(False)
+            self.sec_ruler.set_expanded(True)
+            self.viewport_3d.point_pick_callback = self._on_ruler_point_picked
+            self.hud_overlay.set_probe_text(
+                "Règle 3D : cliquez 2 points sur le modèle (Échap pour quitter)"
+            )
+        else:
+            self.viewport_3d.enable_point_probe(False)
+            self.viewport_3d.point_pick_callback = None
+
         self.toolChanged.emit(key)
         return key
 
@@ -1362,34 +1908,145 @@ class AerodynamicViewportStudio(QWidget):
             self.viewport_3d.current_streamlines_raw is None
             or self.viewport_3d.current_streamlines_raw.n_cells == 0
         ) and self.viewport_3d.mesh_volume is not None:
-            b = self.viewport_3d.mesh_volume.bounds
-            x_rake = float(b[0] + 0.10 * (b[1] - b[0]))
-            z_mid = 0.5 * float(b[4] + b[5])
-            if getattr(self._job, "propeller", None) is not None and self._job.propeller.enabled:
-                x_rake = float(b[0] + 0.75 * (b[1] - b[0]))
-                z_mid = float(self._job.propeller.z_offset_m)
-            self.viewport_3d.generate_streamlines(
-                seed_point=(x_rake, float(b[2]) * 0.7, z_mid),
-                line_end=(x_rake, float(b[3]) * 0.7, z_mid),
-                source_mode="line",
-                n_points=24,
-            )
+            bounds = self._active_scene_bounds()
+            if bounds is not None:
+                x_rake = float(bounds[0] + 0.10 * (bounds[1] - bounds[0]))
+                z_mid = 0.5 * float(bounds[4] + bounds[5])
+                if getattr(self._job, "propeller", None) is not None and self._job.propeller.enabled:
+                    x_rake = float(bounds[0] + 0.75 * (bounds[1] - bounds[0]))
+                    z_mid = float(self._job.propeller.z_offset_m)
+                flow_ds = self._resolve_streamline_dataset()
+                if flow_ds is not None:
+                    self.viewport_3d.generate_streamlines(
+                        seed_point=(x_rake, float(bounds[2]) * 0.7, z_mid),
+                        line_end=(x_rake, float(bounds[3]) * 0.7, z_mid),
+                        source_mode="line",
+                        n_points=24,
+                        dataset=flow_ds,
+                    )
 
         if phase is not None:
             self.viewport_3d._particle_phase = float(phase) % 1.0
             return self.viewport_3d.step_particles(delta_phase=0.0)
         return self.viewport_3d.step_particles(delta_phase=delta_phase)
 
+    def _on_ruler_point_picked(self, xyz: tuple[float, float, float] | None) -> float | None:
+        """Handle interactive 3D viewport clicks while the 3D Metric Ruler tool is active."""
+        if xyz is None:
+            self.hud_overlay.set_probe_text(
+                "Règle 3D : clic hors géométrie — cliquez sur le modèle"
+            )
+            return None
+        return self.add_ruler_point(xyz)
+
+    def add_ruler_point(self, xyz: tuple[float, float, float]) -> float | None:
+        """Register one 3D point for the metric ruler; measure and render segment on 2nd point."""
+        pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
+        if not all(math.isfinite(v) for v in pt):
+            return None
+
+        if len(self._ruler_points) >= 2:
+            self.clear_ruler()
+
+        self._ruler_points.append(pt)
+        self._last_ruler_point = pt
+
+        if len(self._ruler_points) == 1:
+            if self.plotter is not None:
+                bounds = self._active_scene_bounds()
+                diag = (
+                    max(0.2, math.dist((bounds[0], bounds[2], bounds[4]), (bounds[1], bounds[3], bounds[5])))
+                    if bounds is not None
+                    else 1.0
+                )
+                a1 = self.plotter.add_mesh(
+                    pv.Sphere(radius=0.011 * diag, center=pt),
+                    color="#E87D0D",
+                    show_scalar_bar=False,
+                    pickable=False,
+                    name="studio_ruler_p1",
+                )
+                self.ruler_actors = [a1]
+                self.plotter.render()
+            msg = f"Règle 3D : P1=({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}) m — cliquez P2"
+            self.hud_overlay.set_probe_text(msg)
+            if hasattr(self, "lbl_ruler_readout"):
+                self.lbl_ruler_readout.setText(f"P1: ({pt[0]:.3f}, {pt[1]:.3f}, {pt[2]:.3f}) m")
+            return None
+
+        p1, p2 = self._ruler_points[0], self._ruler_points[1]
+        return self.measure_distance(p1, p2)
+
     def measure_distance(
         self,
         p1: tuple[float, float, float],
         p2: tuple[float, float, float],
     ) -> float:
-        """Compute Euclidean 3D distance in meters between p1 and p2 and display on HUD."""
-        dist = float(math.dist(p1, p2))
-        self.hud_overlay.set_probe_text(f"Règle 3D : {dist:.3f} m ({dist * 1e3:.1f} mm)")
+        """Compute Euclidean 3D distance in meters between p1 and p2, render 3D ruler actors, and update HUD."""
+        pt1 = (float(p1[0]), float(p1[1]), float(p1[2]))
+        pt2 = (float(p2[0]), float(p2[1]), float(p2[2]))
+        dist = float(math.dist(pt1, pt2))
+        dx = abs(pt2[0] - pt1[0])
+        dy = abs(pt2[1] - pt1[1])
+        dz = abs(pt2[2] - pt1[2])
+        self._ruler_points = [pt1, pt2]
+        self._last_ruler_point = pt2
+
+        if self.plotter is not None:
+            for name in ("studio_ruler_p1", "studio_ruler_p2", "studio_ruler_line", "studio_ruler_label"):
+                self._safe_remove_actor(name)
+            bounds = self._active_scene_bounds()
+            diag = (
+                max(0.2, math.dist((bounds[0], bounds[2], bounds[4]), (bounds[1], bounds[3], bounds[5])))
+                if bounds is not None
+                else max(0.5, dist)
+            )
+            r_pt = 0.011 * diag
+            a1 = self.plotter.add_mesh(
+                pv.Sphere(radius=r_pt, center=pt1),
+                color="#E87D0D",
+                show_scalar_bar=False,
+                pickable=False,
+                name="studio_ruler_p1",
+            )
+            a2 = self.plotter.add_mesh(
+                pv.Sphere(radius=r_pt, center=pt2),
+                color="#E87D0D",
+                show_scalar_bar=False,
+                pickable=False,
+                name="studio_ruler_p2",
+            )
+            actors: list[Any] = [a1, a2]
+            if dist > 1e-6:
+                seg = pv.Line(pt1, pt2, resolution=1).tube(radius=max(0.0018, 0.0035 * diag))
+                a_line = self.plotter.add_mesh(
+                    seg,
+                    color="#E87D0D",
+                    show_scalar_bar=False,
+                    pickable=False,
+                    name="studio_ruler_line",
+                )
+                actors.append(a_line)
+            self.ruler_actors = actors
+            self.plotter.render()
+
+        hud_msg = (
+            f"Règle 3D : {dist:.3f} m ({dist * 1e3:.1f} mm) | "
+            f"Δ=({dx:.3f}, {dy:.3f}, {dz:.3f}) m"
+        )
+        self.hud_overlay.set_probe_text(hud_msg)
+        if hasattr(self, "lbl_ruler_readout"):
+            self.lbl_ruler_readout.setText(
+                f"Distance : {dist:.3f} m ({dist * 1e3:.1f} mm)\n"
+                f"ΔX={dx:.3f} ΔY={dy:.3f} ΔZ={dz:.3f} m"
+            )
         self.rulerMeasured.emit(dist)
         return dist
+
+    def _on_probe_missed(self) -> None:
+        """Display a clean non-crashing HUD hint when clicking empty space in Point Probe mode."""
+        if self._active_tool == "probe":
+            self.hud_overlay.set_probe_text("Sonde : clic hors géométrie — cliquez sur le modèle")
 
     def _estimate_boundary_layer_thickness(self, xyz: tuple[float, float, float]) -> float:
         """Estimate local aerodynamic boundary layer thickness delta (m) at 3D point xyz."""
@@ -1405,7 +2062,7 @@ class AerodynamicViewportStudio(QWidget):
         return float(0.37 * x_run / (re_x ** 0.2))
 
     def probe_point(self, xyz: tuple[float, float, float]) -> dict[str, Any] | None:
-        """Probe local aerodynamic fields (Cp, boundary layer delta) at 3D coordinates."""
+        """Probe local aerodynamic fields (Cp, |V|, P, boundary layer delta) at 3D coordinates."""
         raw = self.viewport_3d.probe_point(xyz)
         if raw is None:
             return None
@@ -1419,6 +2076,8 @@ class AerodynamicViewportStudio(QWidget):
 
         cp_val = _to_finite(enriched.get("Cp"))
         cp_display = cp_val if cp_val is not None else float("nan")
+        vel_mag = _to_finite(enriched.get("Velocity_Magnitude"))
+        p_val = _to_finite(enriched.get("Pressure"))
 
         delta_val = _to_finite(enriched.get("delta", enriched.get("boundary_layer_thickness")))
         if delta_val is None:
@@ -1428,10 +2087,16 @@ class AerodynamicViewportStudio(QWidget):
         enriched["delta_mm"] = delta_val * 1e3
 
         self.last_probe_result = enriched
-        self.hud_overlay.set_probe_text(
-            f"Sonde ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f}) m | "
-            f"Cp={cp_display:.3f} | δ={delta_val * 1e3:.2f} mm"
-        )
+        parts = [
+            f"Sonde ({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f}) m",
+            f"Cp={cp_display:.3f}",
+        ]
+        if vel_mag is not None:
+            parts.append(f"|V|={vel_mag:.1f} m/s")
+        if p_val is not None:
+            parts.append(f"P={p_val:.0f} Pa")
+        parts.append(f"δ={delta_val * 1e3:.2f} mm")
+        self.hud_overlay.set_probe_text(" | ".join(parts))
         self.probePointSelected.emit(enriched)
         self.probeSampled.emit(enriched)
 
@@ -1544,15 +2209,60 @@ class AerodynamicViewportStudio(QWidget):
         finally:
             self._syncing_camera_sliders = False
 
+    def _on_clip_visibility_toggled(self, checked: bool) -> None:
+        """Toggle the dynamic clipping plane from the N-Panel checkbox."""
+        if self._syncing_tool_controls:
+            return
+        if checked:
+            self._sync_tool_slider_bounds()
+            self._apply_slice_at_position(
+                self.combo_clip_axis.currentText() or "X",
+                float(self.slider_clip_pos.value),
+            )
+        else:
+            self.clear_slice()
+
     def _on_clip_axis_changed(self, _axis: str) -> None:
-        self._on_clip_slider_changed(self.slider_clip_pos.value)
+        """Re-sync bounds and refresh the clipping plane when its normal axis changes."""
+        if self._syncing_tool_controls:
+            return
+        self._sync_tool_slider_bounds()
+        if self._active_tool == "slice" or self.chk_clip_visible.isChecked():
+            self._apply_slice_at_position(
+                self.combo_clip_axis.currentText() or "X",
+                float(self.slider_clip_pos.value),
+            )
 
     def _on_clip_slider_changed(self, pos_m: float) -> None:
-        if self.viewport_3d.mesh_volume is not None:
-            self.viewport_3d.update_orthogonal_slice(
-                self.combo_clip_axis.currentText() or "X",
-                float(pos_m),
-            )
+        """Move the dynamic clipping plane in real time along its active normal."""
+        if self._syncing_tool_controls:
+            return
+        if not self.chk_clip_visible.isChecked():
+            self._syncing_tool_controls = True
+            try:
+                self.chk_clip_visible.setChecked(True)
+            finally:
+                self._syncing_tool_controls = False
+        self._apply_slice_at_position(
+            self.combo_clip_axis.currentText() or "X",
+            float(pos_m),
+        )
+
+    def _on_rake_visibility_toggled(self, checked: bool) -> None:
+        """Toggle visibility of the Peigne streamline rake from the N-Panel."""
+        if self._syncing_tool_controls:
+            return
+        if checked:
+            self.update_streamline_rake(visible=True)
+        else:
+            self.clear_streamlines()
+
+    def _on_rake_param_changed(self, _val: float) -> None:
+        """Refresh the Peigne rake and streamlines when any N-Panel parameter changes."""
+        if self._syncing_tool_controls:
+            return
+        if self._active_tool == "streamlines" or self.chk_rake_visible.isChecked():
+            self.update_streamline_rake(visible=True)
 
     def _on_scalar_field_changed(self, field_name: str) -> None:
         self.set_cfd_scalar_field(field_name)
@@ -1607,6 +2317,14 @@ class AerodynamicViewportStudio(QWidget):
             self.frame_selection()
             event.accept()
             return True
+        if key == Qt.Key.Key_Escape:
+            self.set_active_tool("select")
+            event.accept()
+            return True
+        if key == Qt.Key.Key_M and not ctrl_held:
+            self.set_active_tool("select" if self._active_tool == "ruler" else "ruler")
+            event.accept()
+            return True
         return False
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -1641,7 +2359,10 @@ class AerodynamicViewportStudio(QWidget):
         self._reposition_overlays()
 
     def close_resources(self) -> None:
-        """Release underlying PyVistaQt / VTK plotter cleanly."""
+        """Release underlying PyVistaQt / VTK plotter and clear tool callbacks cleanly."""
+        self.viewport_3d.point_pick_callback = None
+        self.viewport_3d.enable_point_probe(False)
+        self._reset_tool_actor_refs()
         self.viewport_3d.close_plotter()
         self.plotter = None
 

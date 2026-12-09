@@ -142,7 +142,7 @@ def _sanitize_recent_projects(raw: Any) -> list[str]:
 
 @dataclass
 class WorkspaceState:
-    """Serializable configuration of the DroneOpt Blender-style studio workspace."""
+    """Serializable configuration of the DroneOpt Studio workspace."""
 
     schema_version: int = SCHEMA_VERSION
     active_workspace: str = "Modeling"

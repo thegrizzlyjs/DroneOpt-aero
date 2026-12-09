@@ -31,7 +31,7 @@ def _first_finite(data: Mapping[str, Any], keys: tuple[str, ...]) -> float | Non
 
 
 class HudOverlayWidget(QFrame):
-    """Semi-transparent Blender-style top-left HUD displaying aerodynamic & mass KPIs."""
+    """Semi-transparent Studio top-left HUD displaying aerodynamic & mass KPIs."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Initialize compact 2-column metric grid over translucent dark backdrop."""

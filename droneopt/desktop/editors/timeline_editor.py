@@ -1,4 +1,4 @@
-"""Dope Sheet / Timeline interactive style Blender 4.x pour morphing NSGA-II et advection CFD."""
+"""Dope Sheet / Timeline interactive Studio pour morphing NSGA-II et advection CFD."""
 from __future__ import annotations
 
 import csv
@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import default_vector, keys_for
-from droneopt.desktop.theme_blender import blender_icon
+from droneopt.desktop.theme_studio import studio_icon
 
 TIMELINE_HEIGHT_PX: int = 95
 PLAYHEAD_COLOR: str = "#4772B3"
@@ -183,7 +183,7 @@ class TimelineKeyframe:
 
     @property
     def color(self) -> str:
-        """Return Blender-styled diamond hex color for this keyframe kind."""
+        """Return Studio diamond hex color for this keyframe kind."""
         return KEYFRAME_COLOR_PARETO if self.kind == "pareto" else KEYFRAME_COLOR_MUTATION
 
 
@@ -432,7 +432,7 @@ class TimelineRulerTrack(QWidget):
 
 
 class TimelineEditor(QFrame):
-    """Blender-inspired 95 px Dope Sheet / Timeline for NSGA-II morphing and CFD particle advection."""
+    """Compact 95 px Studio Dope Sheet / Timeline for NSGA-II morphing and CFD particle advection."""
 
     frameChanged = Signal(int)
     scrubPositionChanged = Signal(float)
@@ -453,7 +453,7 @@ class TimelineEditor(QFrame):
         """Build the 95 px transport bar, graduated ruler track, and 30/60 FPS playback timer."""
         super().__init__(parent)
         self.setObjectName("TimelineEditor")
-        self.setProperty("blenderEditor", True)
+        self.setProperty("studioEditor", True)
         self.setFixedHeight(TIMELINE_HEIGHT_PX)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet(
@@ -627,7 +627,7 @@ class TimelineEditor(QFrame):
         btn.setCheckable(checkable)
         btn.setFixedSize(26, 22)
         btn.setToolTip(tooltip)
-        ico = blender_icon(icon_name, "#E6E6E6")
+        ico = studio_icon(icon_name, "#E6E6E6")
         if not ico.isNull():
             btn.setIcon(ico)
         else:
@@ -711,7 +711,7 @@ class TimelineEditor(QFrame):
         self.btn_play_pause.setChecked(self._is_playing)
         self.btn_play_pause.blockSignals(False)
         icon_name = "fa5s.pause" if self._is_playing else "fa5s.play"
-        ico = blender_icon(icon_name, "#FFFFFF" if self._is_playing else "#E6E6E6")
+        ico = studio_icon(icon_name, "#FFFFFF" if self._is_playing else "#E6E6E6")
         if not ico.isNull():
             self.btn_play_pause.setIcon(ico)
         else:

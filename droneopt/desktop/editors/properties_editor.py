@@ -1,4 +1,4 @@
-"""Éditeur de Propriétés à onglets verticaux style Blender 4.x pour DroneOpt Studio."""
+"""Éditeur de Propriétés à onglets verticaux Studio pour DroneOpt Studio."""
 from __future__ import annotations
 
 import copy
@@ -37,8 +37,8 @@ from droneopt.config import (
     planform,
     variables_for,
 )
-from droneopt.desktop.theme_blender import blender_icon
-from droneopt.desktop.widgets import BlenderDragSlider, CollapsibleSection
+from droneopt.desktop.theme_studio import studio_icon
+from droneopt.desktop.widgets import StudioDragSlider, CollapsibleSection
 from droneopt.service import compute_mass_and_cg
 
 from .outliner_editor import OutlinerEditor
@@ -96,7 +96,7 @@ def _isa_atmosphere(altitude_m: float) -> tuple[float, float]:
 
 
 class PropertiesEditor(QFrame):
-    """Blender 4.x Properties Editor with a 34 px vertical icon rail and DragSliders."""
+    """Studio Properties Editor with a 34 px vertical icon rail and DragSliders."""
 
     jobChanged = Signal(object)
     sig_geometry_changed = jobChanged
@@ -115,11 +115,11 @@ class PropertiesEditor(QFrame):
         """Build the 34 px vertical icon rail and 6 stacked property pages."""
         super().__init__(parent)
         self.setObjectName("PropertiesEditor")
-        self.setProperty("blenderEditor", True)
+        self.setProperty("studioEditor", True)
 
         self._job: JobConfig = copy.deepcopy(job) if job is not None else JobConfig()
         self._syncing: bool = False
-        self.sliders: dict[str, BlenderDragSlider] = {}
+        self.sliders: dict[str, StudioDragSlider] = {}
         self.objective_checks: dict[str, QCheckBox] = {}
         self._bounds_keys: list[str] = []
         self.tab_buttons: dict[str, QPushButton] = {}
@@ -153,7 +153,7 @@ class PropertiesEditor(QFrame):
             btn.setCheckable(True)
             btn.setFixedSize(28, 28)
             btn.setToolTip(tab_title)
-            icon = blender_icon(icon_name, "#E6E6E6")
+            icon = studio_icon(icon_name, "#E6E6E6")
             if not icon.isNull():
                 btn.setIcon(icon)
                 btn.setIconSize(QSize(14, 14))
@@ -213,8 +213,8 @@ class PropertiesEditor(QFrame):
         *,
         parent: QWidget | None = None,
         decimals: int | None = None,
-    ) -> BlenderDragSlider:
-        slider = BlenderDragSlider(
+    ) -> StudioDragSlider:
+        slider = StudioDragSlider(
             label,
             value,
             min_val,

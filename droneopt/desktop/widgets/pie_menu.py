@@ -1,4 +1,4 @@
-"""Menu radial (Pie Menu) style Blender 4.x déclenché par la touche Z."""
+"""Menu radial (Pie Menu) Studio déclenché par la touche Z."""
 from __future__ import annotations
 
 import math
@@ -158,7 +158,7 @@ class PieMenuOverlay(QWidget):
             painter.setPen(QPen(QColor(80, 80, 80, 210), 1))
             painter.drawPie(rect_outer, start_angle, span_angle)
 
-        # Évidement central avec anneau focus Blender #4772B3
+        # Évidement central avec anneau focus Studio #4772B3
         painter.setBrush(QColor(24, 24, 24, 240))
         painter.setPen(QPen(QColor(71, 114, 179), 2))
         painter.drawEllipse(

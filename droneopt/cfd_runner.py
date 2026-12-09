@@ -1241,7 +1241,19 @@ def _render_su2_config(
     actdisk_type: str = "VARIABLES_JUMP",
 ) -> str:
     """Generate SU2 RANS k-omega SST configuration file 0/su2_config.cfg."""
-    low_diss_line = "ROE_LOW_DISSIPATION= FD\n" if bc.mach < 0.3 else ""
+    prop_cfg = _resolve_propeller_config(propeller)
+    prop_active = prop_cfg is not None and prop_cfg.enabled
+    if bc.mach < 0.3:
+        # DDES FD low-dissipation strips Roe damping across the double-surface
+        # actuator disk jump in SU2 v8.6+, causing rapid NaN divergence / MPI_ABORT.
+        # NTS_DUCROS retains low-Mach accuracy while preserving dissipation at the disk.
+        low_diss_line = (
+            "ROE_LOW_DISSIPATION= NTS_DUCROS\n"
+            if prop_active
+            else "ROE_LOW_DISSIPATION= FD\n"
+        )
+    else:
+        low_diss_line = ""
     cauchy_block = (
         f"% Critere de convergence de Cauchy sur la trainee (SU2 v8+ : CONV_FIELD= DRAG ; spec : CONV_FIELD= CAUCHY, CONV_CAUCHY_CRIT= DRAG)\n"
         f"CONV_FIELD= {cauchy_field}\n"
@@ -1251,9 +1263,8 @@ def _render_su2_config(
         if cauchy_converge
         else ""
     )
-    prop_cfg = _resolve_propeller_config(propeller)
     actdisk_block = ""
-    if prop_cfg is not None and prop_cfg.enabled:
+    if prop_active and prop_cfg is not None:
         if delta_p_disk_pa is not None:
             dp_pa = float(delta_p_disk_pa)
         else:
@@ -1940,6 +1951,214 @@ def _compute_calibrated_fallback_data(meta: Mapping[str, Any]) -> tuple[dict[str
     return summary, polar_rows
 
 
+_MPI_BOILERPLATE_PREFIXES: tuple[str, ...] = (
+    "mpi_abort was invoked",
+    "proc:",
+    "errorcode:",
+    "note: invoking mpi_abort",
+    "you may or may not see output",
+    "exactly when open mpi kills them",
+    "primary job terminated normally",
+    "mpirun detected that one or more processes exited",
+    "prterun detected that one or more processes exited",
+    "thus causing the job to be terminated",
+    "process name:",
+    "exit code:",
+)
+
+_SU2_ERROR_KEYWORDS: tuple[str, ...] = (
+    "error in ",
+    "error:",
+    "su2 has diverged",
+    "nan detected",
+    "fatal",
+    "unknown option",
+    "not found",
+    "invalid",
+    "segmentation fault",
+    "signal:",
+    "unable to open",
+    "marker",
+    "libpmix",
+    "prterun",
+)
+
+
+def _is_separator_or_mpi_boilerplate(line: str) -> bool:
+    """Return True for Open MPI MPI_ABORT boilerplate lines or pure dashed separator rules."""
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if set(stripped) <= {"-", "=", "+", "|", "*"}:
+        return True
+    low = stripped.lower()
+    if "error exit" in low and stripped.startswith("-"):
+        return True
+    return any(low.startswith(prefix) for prefix in _MPI_BOILERPLATE_PREFIXES)
+
+
+def extract_su2_error_summary(
+    log_text: str,
+    *,
+    log_path: Path | None = None,
+    max_lines: int = 8,
+) -> str:
+    """Extract meaningful SU2 diagnostic lines while stripping Open MPI MPI_ABORT boilerplate."""
+    raw_lines = [ln.strip() for ln in str(log_text or "").splitlines() if ln.strip()]
+    if not raw_lines and log_path is not None and log_path.is_file():
+        try:
+            raw_lines = [
+                ln.strip()
+                for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
+        except OSError:
+            raw_lines = []
+
+    meaningful = [ln for ln in raw_lines if not _is_separator_or_mpi_boilerplate(ln)]
+    if not meaningful:
+        meaningful = raw_lines[-max_lines:]
+
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        if entry and entry not in seen:
+            seen.add(entry)
+            selected.append(entry)
+
+    for idx, line in enumerate(meaningful):
+        low = line.lower()
+        if any(kw in low for kw in _SU2_ERROR_KEYWORDS):
+            _add(line)
+            if "error in " in low:
+                for nxt in meaningful[idx + 1 : idx + 3]:
+                    if not _SU2_TABLE_ROW_RE.match(nxt):
+                        _add(nxt)
+
+    # Include the last completed solver iteration table row when available
+    last_iter_row = next(
+        (ln for ln in reversed(meaningful) if _SU2_TABLE_ROW_RE.match(ln)),
+        None,
+    )
+    if selected:
+        if last_iter_row is not None and last_iter_row not in seen:
+            selected.append(f"Dernière iter: {last_iter_row}")
+        out_lines = selected[-max_lines:]
+    else:
+        out_lines = meaningful[-max_lines:]
+
+    summary = " | ".join(out_lines)
+    if log_path is not None:
+        log_hint = f"log: {to_posix_path(log_path)}"
+        summary = f"{summary} ({log_hint})" if summary else log_hint
+    return summary
+
+
+def _is_numeric_token(token: str) -> bool:
+    """Return True if a SU2 config token parses cleanly as a finite float."""
+    try:
+        return math.isfinite(float(token))
+    except ValueError:
+        return False
+
+
+def extract_su2_cfg_markers(cfg_path: Path | str) -> set[str]:
+    """Parse boundary marker names declared inside a SU2 .cfg file."""
+    path = Path(cfg_path)
+    if not path.is_file():
+        return set()
+    marker_keys = {
+        "MARKER_HEATFLUX",
+        "MARKER_ISOTHERMAL",
+        "MARKER_FAR",
+        "MARKER_EULER",
+        "MARKER_SYM",
+        "MARKER_WALL",
+        "MARKER_ACTDISK",
+        "MARKER_PLOTTING",
+        "MARKER_MONITORING",
+    }
+    declared: set[str] = set()
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.split("%", 1)[0].strip()
+        if "=" not in line:
+            continue
+        key, rhs = (part.strip() for part in line.split("=", 1))
+        key_up = key.upper()
+        if key_up not in marker_keys:
+            continue
+        inner = rhs.strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1]
+        tokens = [tok.strip() for tok in inner.split(",") if tok.strip()]
+        if not tokens:
+            continue
+        if key_up == "MARKER_ACTDISK":
+            for i in range(0, len(tokens), 8):
+                for name_tok in tokens[i : i + 2]:
+                    if name_tok.upper() != "NONE" and not _is_numeric_token(name_tok):
+                        declared.add(name_tok)
+        else:
+            for tok in tokens:
+                if tok.upper() != "NONE" and not _is_numeric_token(tok):
+                    declared.add(tok)
+    return declared
+
+
+def validate_su2_cfg_markers(cfg_path: Path | str, su2_info: Mapping[str, Any]) -> None:
+    """Raise an explicit RuntimeError if any marker referenced in .cfg is missing or empty in .su2."""
+    declared = extract_su2_cfg_markers(cfg_path)
+    if not declared:
+        return
+    mesh_markers = su2_info.get("markers") or {}
+    missing = sorted(
+        m for m in declared if m not in mesh_markers or int(mesh_markers.get(m, 0)) <= 0
+    )
+    if missing:
+        raise RuntimeError(
+            "Incohérence marqueurs SU2 (.cfg vs .su2) — marqueur(s) manquant(s) ou vide(s) : "
+            f"{', '.join(missing)} (marqueurs présents dans le maillage : {dict(mesh_markers)})."
+        )
+
+
+def _effective_su2_mpi_procs(
+    requested_procs: int,
+    nelem: int,
+    mpirun_executable: str | None,
+) -> int:
+    """Compute safe MPI rank count capped by mesh size so small meshes are not over-partitioned."""
+    req = int(requested_procs)
+    if req == 1 or not mpirun_executable:
+        return 1
+    allocated = allocate_cfd_cpu_cores(req)
+    if nelem > 0:
+        max_for_mesh = max(1, int(nelem) // 15000)
+        return max(1, min(allocated, max_for_mesh))
+    return max(1, allocated)
+
+
+def _is_mpi_launcher_startup_crash(log_text: str, last_iter: int) -> bool:
+    """Return True when mpirun/prterun/PMIx crashed before SU2 completed a single iteration."""
+    if last_iter > 0:
+        return False
+    low = str(log_text or "").lower()
+    has_launcher = any(tok in low for tok in ("libpmix", "prterun", "pmix", "orte", "mpirun", "hydra"))
+    has_crash = any(
+        tok in low
+        for tok in (
+            "segmentation fault",
+            "signal: 11",
+            "signal 11",
+            "failed to start",
+            "cannot open shared object",
+            "detected that one or more processes exited",
+            "noticed that process rank",
+        )
+    )
+    return has_launcher and has_crash
+
+
 def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_path: Path) -> None:
     """Execute SU2_CFD or simpleFoam asynchronously and stream progress to stdout and cfd_status.json."""
     cfg = meta["config"]
@@ -2008,12 +2227,23 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                 f"zero_tets={su2_info.get('n_zero_volume_tets')}, "
                 f"bad_faces={su2_info.get('n_misoriented_boundary_faces')}."
             )
+        validate_su2_cfg_markers(case_dir / "0" / "su2_config.cfg", su2_info)
+
+    requested_procs = int(meta.get("n_procs_effective", 1))
+    if mode == "su2":
+        effective_procs = _effective_su2_mpi_procs(
+            requested_procs,
+            int(su2_info["nelem"]),
+            meta.get("mpirun_executable"),
+        )
+    else:
+        effective_procs = requested_procs
 
     cmd = build_solver_command(
         mode,
         case_dir,
         solver_executable=solver_exe,
-        n_procs=int(meta.get("n_procs_effective", 1)),
+        n_procs=effective_procs,
         docker_image=str(meta.get("docker_image", "opencfd/openfoam-default")),
         mpirun_executable=meta.get("mpirun_executable"),
     )
@@ -2038,11 +2268,15 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
         "residuals": {},
     }
     history_rows: list[dict[str, Any]] = []
+    collected_lines: list[str] = []
 
     assert proc.stdout is not None
     for raw_line in proc.stdout:
         sys.stdout.write(raw_line)
         sys.stdout.flush()
+        stripped_ln = raw_line.rstrip("\r\n")
+        if stripped_ln:
+            collected_lines.append(stripped_ln)
         prev_iter = state["iteration"]
         _parse_solver_line(raw_line, state)
         if state["iteration"] != prev_iter or state["residuals"]:
@@ -2108,6 +2342,11 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
         return
 
     if rc != 0:
+        diag = extract_su2_error_summary(
+            "\n".join(collected_lines),
+            log_path=case_dir / "solver.log",
+        )
+        err_detail = f" ({diag})" if diag else ""
         _atomic_write_json(
             status_path,
             {
@@ -2124,7 +2363,7 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                 "cm": state["cm"],
                 "residuals": state["residuals"],
                 "elapsed_s": elapsed,
-                "error": f"Le solveur {mode} s'est terminé avec le code {rc}.",
+                "error": f"Le solveur {mode} s'est terminé avec le code {rc}.{err_detail}",
             },
         )
         return
@@ -2666,21 +2905,6 @@ class BatchCfdCandidateResult:
         if self.ld_cfd is not None and np.isfinite(self.ld_cfd) and np.isfinite(self.ld_vlm) and self.ld_vlm != 0.0:
             self.delta_ld_pct = float(((self.ld_cfd - self.ld_vlm) / self.ld_vlm) * 100.0)
 
-    @property
-    def has_su2(self) -> bool:
-        """Return True when the SU2_CFD executable is available."""
-        return bool(self.su2_cfd)
-
-    @property
-    def has_gmsh_cli(self) -> bool:
-        """Return True when the standalone Gmsh executable is available."""
-        return bool(self.gmsh)
-
-    @property
-    def has_mpi(self) -> bool:
-        """Return True when an MPI launcher (mpirun/mpiexec) is available."""
-        return bool(self.mpirun)
-
     def to_dict(self) -> dict[str, Any]:
         """Serialize candidate batch result to a JSON-safe dictionary."""
         return asdict(self)
@@ -2966,6 +3190,7 @@ def run_su2_simulation(
             f"zero_tets={su2_info.get('n_zero_volume_tets')}, "
             f"bad_faces={su2_info.get('n_misoriented_boundary_faces')}."
         )
+    validate_su2_cfg_markers(cfg_file, su2_info)
 
     try:
         cfg_rel = to_posix_path(cfg_file.resolve().relative_to(cdir.resolve()))
@@ -3019,10 +3244,15 @@ def run_su2_simulation(
             }
         raise FileNotFoundError("Solveur SU2_CFD introuvable dans le PATH.")
 
+    eff_procs = 1
     if Path(exe).suffix.lower() == ".py":
         cmd = [sys.executable, str(exe), cfg_rel]
     else:
-        eff_procs = 1 if opts.n_procs == 1 else allocate_cfd_cpu_cores(opts.n_procs)
+        eff_procs = _effective_su2_mpi_procs(
+            opts.n_procs,
+            int(su2_info["nelem"]),
+            solvers.mpirun,
+        )
         cmd = build_solver_command(
             "su2",
             cdir,
@@ -3054,40 +3284,40 @@ def run_su2_simulation(
 
     log_path = cdir / "solver.log"
     t0 = time.time()
-    if log_callback is None and status_callback is None:
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(cdir),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=effective_timeout,
-                env=env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            partial_out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-            partial_err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
-            log_path.write_text(partial_out + ("\n" + partial_err if partial_err else ""), encoding="utf-8")
-            raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
 
-        elapsed = float(time.time() - t0)
-        combined_log = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        log_path.write_text(combined_log, encoding="utf-8")
+    def _run_once(run_cmd: list[str]) -> tuple[int, str, int]:
+        """Execute one SU2_CFD attempt, write solver.log, and return (rc, combined_log, last_iter)."""
+        if log_callback is None and status_callback is None:
+            try:
+                proc = subprocess.run(
+                    run_cmd,
+                    cwd=str(cdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=effective_timeout,
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                partial_out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+                partial_err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+                log_path.write_text(partial_out + ("\n" + partial_err if partial_err else ""), encoding="utf-8")
+                raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
 
-        if proc.returncode != 0:
-            tail_lines = [ln.strip() for ln in combined_log.splitlines() if ln.strip()][-5:]
-            tail_hint = f" ({' | '.join(tail_lines)})" if tail_lines else ""
-            raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {proc.returncode}.{tail_hint}")
-        rc = int(proc.returncode)
-    else:
+            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            log_path.write_text(combined, encoding="utf-8")
+            st: dict[str, Any] = {"iteration": 0, "cl": None, "cd": None, "cm": None, "residuals": {}}
+            for ln in combined.splitlines():
+                _parse_solver_line(ln, st)
+            return int(proc.returncode), combined, int(st.get("iteration", 0))
+
         collected_lines: list[str] = []
         state: dict[str, Any] = {"iteration": 0, "cl": None, "cd": None, "cm": None, "residuals": {}}
         last_reported_iter = -1
         with open(log_path, "w", encoding="utf-8", errors="replace") as log_file:
             popen = subprocess.Popen(
-                cmd,
+                run_cmd,
                 cwd=str(cdir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -3116,15 +3346,29 @@ def run_su2_simulation(
                             last_reported_iter = cur_iter
                             status_callback(f"SU2 Iter {cur_iter}/{opts.max_iterations}")
                 remaining = max(0.1, effective_timeout - (time.time() - t0))
-                rc = int(popen.wait(timeout=remaining))
+                run_rc = int(popen.wait(timeout=remaining))
             except subprocess.TimeoutExpired as exc:
                 popen.kill()
                 raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
-        elapsed = float(time.time() - t0)
-        if rc != 0:
-            tail_lines = collected_lines[-5:]
-            tail_hint = f" ({' | '.join(tail_lines)})" if tail_lines else ""
-            raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {rc}.{tail_hint}")
+        return run_rc, "\n".join(collected_lines), int(state.get("iteration", 0))
+
+    rc, combined_log, last_iter = _run_once(cmd)
+    if rc != 0 and eff_procs > 1 and _is_mpi_launcher_startup_crash(combined_log, last_iter):
+        warn_msg = (
+            f"[CFD] Lanceur MPI en échec au démarrage (code {rc}, np={eff_procs}) : "
+            "bascule automatique en exécution série SU2_CFD."
+        )
+        logger.warning(warn_msg)
+        if log_callback is not None:
+            log_callback(warn_msg)
+        cmd = [str(exe), cfg_rel]
+        rc, combined_log, last_iter = _run_once(cmd)
+
+    elapsed = float(time.time() - t0)
+    if rc != 0:
+        diag = extract_su2_error_summary(combined_log, log_path=log_path)
+        tail_hint = f" ({diag})" if diag else ""
+        raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {rc}.{tail_hint}")
 
     return {
         "returncode": rc,

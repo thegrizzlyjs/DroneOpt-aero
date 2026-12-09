@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import os
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from vtkmodules.vtkRenderingCore import vtkPointPicker
+from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkPointPicker
 
 from droneopt.geometry_3d import build_propeller_3d_assembly
 from droneopt.service import select_cfd_result_file, select_render_backend
@@ -296,13 +297,16 @@ class _OffscreenInteractorWidget(QFrame):
         super().resizeEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        """Handle mouse clicks for interactive point probing when enabled."""
+        """Handle mouse clicks for interactive point probing or ruler picking when enabled."""
         pos = event.position()
         px, py = int(round(pos.x())), int(round(pos.y()))
         self.last_mouse_pos = (px, py)
         viewport = getattr(self, "_viewport", None)
-        if viewport is not None and event.button() == Qt.MouseButton.LeftButton and viewport.probe_enabled:
-            viewport.pick_display_point(px, py, qt_coords=True)
+        if viewport is not None and event.button() == Qt.MouseButton.LeftButton:
+            if viewport.point_pick_callback is not None:
+                viewport.handle_display_click(px, py, qt_coords=True)
+            elif viewport.probe_enabled:
+                viewport.pick_display_point(px, py, qt_coords=True)
         super().mousePressEvent(event)
 
 
@@ -323,26 +327,40 @@ class _HeadlessQtPlotter(pv.Plotter):
 
 
 class _ProbeClickFilter(QObject):
-    """Event filter intercepting left-clicks on QtInteractor when point probe is active."""
+    """Event filter intercepting non-drag left-clicks on QtInteractor for probe or ruler tools."""
 
     def __init__(self, viewport: AerodynamicViewport3D) -> None:
         super().__init__(viewport)
         self._viewport = viewport
+        self._press_pos: tuple[int, int] | None = None
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        """Dispatch left-click screen coordinates to the viewport point picker."""
+        """Dispatch crisp left-clicks (without camera orbit drag) to the 3D picker."""
+        active_pick = self._viewport.probe_enabled or (self._viewport.point_pick_callback is not None)
+        if not active_pick:
+            self._press_pos = None
+            return super().eventFilter(watched, event)
+
+        etype = event.type()
         if (
-            self._viewport.probe_enabled
-            and event.type() == QEvent.Type.MouseButtonPress
+            etype == QEvent.Type.MouseButtonPress
             and isinstance(event, QMouseEvent)
             and event.button() == Qt.MouseButton.LeftButton
         ):
             pos = event.position()
-            self._viewport.pick_display_point(
-                int(round(pos.x())),
-                int(round(pos.y())),
-                qt_coords=True,
-            )
+            self._press_pos = (int(round(pos.x())), int(round(pos.y())))
+        elif (
+            etype == QEvent.Type.MouseButtonRelease
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+            and self._press_pos is not None
+        ):
+            pos = event.position()
+            px, py = int(round(pos.x())), int(round(pos.y()))
+            sx, sy = self._press_pos
+            self._press_pos = None
+            if abs(px - sx) + abs(py - sy) <= 5:
+                self._viewport.handle_display_click(px, py, qt_coords=True)
         return super().eventFilter(watched, event)
 
 
@@ -351,6 +369,7 @@ class AerodynamicViewport3D(QWidget):
 
     sig_scene_loaded = Signal(dict)
     sig_probe_updated = Signal(dict)
+    sig_probe_missed = Signal()
 
     def __init__(self, parent: QWidget | None = None, *, dark_mode: bool = True) -> None:
         """Initialize the 3D plotter, camera manager, filters state, and OSD overlay."""
@@ -393,6 +412,8 @@ class AerodynamicViewport3D(QWidget):
         self.surface_opacity: float = 1.0
         self.projection_mode: str = "perspective"
         self.probe_enabled: bool = False
+        self.show_vtk_probe_osd: bool = True
+        self.point_pick_callback: Callable[[tuple[float, float, float] | None], Any] | None = None
         self.last_probe_result: dict[str, Any] | None = None
 
         self._particle_phase: float = 0.0
@@ -899,6 +920,48 @@ class AerodynamicViewport3D(QWidget):
     # ------------------------------------------------------------------ #
     # Plans de coupe interactifs (Slicing X/Y/Z + glyphes)
     # ------------------------------------------------------------------ #
+    def _safe_remove_actor(self, actor_or_name: Any) -> None:
+        """Remove a VTK actor or named actor cleanly without raising if already removed."""
+        if actor_or_name is None or self.plotter is None:
+            return
+        try:
+            self.plotter.remove_actor(actor_or_name)
+        except Exception:  # noqa: BLE001 - safe cleanup guard
+            pass
+
+    def clear_slice(self) -> None:
+        """Remove orthogonal slice and velocity glyph actors cleanly from the scene."""
+        self._safe_remove_actor(self.current_slice_actor)
+        self._safe_remove_actor("cfd_slice")
+        self._safe_remove_actor(self.current_slice_glyphs_actor)
+        self._safe_remove_actor("cfd_slice_vectors")
+        self.current_slice_actor = None
+        self.current_slice_glyphs_actor = None
+        self.current_slice_mesh = None
+        if self.plotter is not None:
+            self.plotter.render()
+
+    def clear_streamlines(self) -> None:
+        """Remove streamline tubes and animated particles cleanly from the scene."""
+        self.stop_particle_animation(clear_actor=True)
+        self._safe_remove_actor(self.current_streamlines_actor)
+        self._safe_remove_actor("cfd_streamlines")
+        self.current_streamlines_actor = None
+        self.current_streamlines_mesh = None
+        self.current_streamlines_raw = None
+        if self.plotter is not None:
+            self.plotter.render()
+
+    def clear_probe(self) -> None:
+        """Remove point-probe sphere marker and VTK OSD text cleanly from the scene."""
+        self._safe_remove_actor(self.current_probe_actor)
+        self._safe_remove_actor("probe_marker")
+        self._safe_remove_actor("probe_osd")
+        self.current_probe_actor = None
+        self.last_probe_result = None
+        if self.plotter is not None:
+            self.plotter.render()
+
     def update_orthogonal_slice(
         self,
         normal: str,
@@ -910,15 +973,15 @@ class AerodynamicViewport3D(QWidget):
         glyph_factor: float = 0.015,
     ) -> pv.PolyData | None:
         """Slice the CFD volume along an X/Y/Z (or XYZ) plane and optionally show velocity vectors."""
-        if self.mesh_volume is None:
+        if self.mesh_volume is None or self.plotter is None or self.mesh_volume.n_cells == 0:
             return None
 
-        if self.current_slice_actor is not None:
-            self.plotter.remove_actor(self.current_slice_actor)
-            self.current_slice_actor = None
-        if self.current_slice_glyphs_actor is not None:
-            self.plotter.remove_actor(self.current_slice_glyphs_actor)
-            self.current_slice_glyphs_actor = None
+        self._safe_remove_actor(self.current_slice_actor)
+        self._safe_remove_actor("cfd_slice")
+        self.current_slice_actor = None
+        self._safe_remove_actor(self.current_slice_glyphs_actor)
+        self._safe_remove_actor("cfd_slice_vectors")
+        self.current_slice_glyphs_actor = None
 
         xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in self.mesh_volume.bounds)
         cx, cy, cz = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax)
@@ -942,14 +1005,27 @@ class AerodynamicViewport3D(QWidget):
 
         resolved_scalar = _resolve_scalar_key(scalar or self.active_scalar, slice_poly)
         slice_cmap = cmap if cmap in ALLOWED_COLORMAPS else "coolwarm"
-        self.current_slice_actor = self.plotter.add_mesh(
-            slice_poly,
-            scalars=resolved_scalar,
-            cmap=slice_cmap,
-            lighting=False,
-            show_scalar_bar=False,
-            name="cfd_slice",
+        is_contour_only = bool(
+            isinstance(slice_poly, pv.PolyData)
+            and slice_poly.GetNumberOfLines() > 0
+            and slice_poly.GetNumberOfStrips() == 0
+            and slice_poly.GetNumberOfPolys() == 0
         )
+        add_kw: dict[str, Any] = {
+            "lighting": False,
+            "show_scalar_bar": False,
+            "name": "cfd_slice",
+        }
+        if is_contour_only:
+            add_kw["line_width"] = 4.0
+        if resolved_scalar is not None and (
+            resolved_scalar in slice_poly.point_data or resolved_scalar in slice_poly.cell_data
+        ):
+            add_kw["scalars"] = resolved_scalar
+            add_kw["cmap"] = slice_cmap
+        else:
+            add_kw["color"] = "#E87D0D"
+        self.current_slice_actor = self.plotter.add_mesh(slice_poly, **add_kw)
 
         if show_vectors and "Velocity" in slice_poly.point_data and slice_poly.n_points > 0:
             step = max(1, slice_poly.n_points // 300)
@@ -986,19 +1062,21 @@ class AerodynamicViewport3D(QWidget):
         source_mode: str = "sphere",
         line_end: tuple[float, float, float] | None = None,
         cmap: str = "turbo",
+        dataset: pv.DataSet | None = None,
     ) -> pv.PolyData | None:
         """Integrate RK45 streamlines along Velocity from a sphere or upstream injection line."""
-        if self.mesh_volume is None:
+        target_ds = dataset if dataset is not None else self.mesh_volume
+        if target_ds is None or self.plotter is None or target_ds.n_cells == 0:
             return None
-        vec_key = "Velocity" if "Velocity" in self.mesh_volume.point_data else (
-            "U" if "U" in self.mesh_volume.point_data else None
+        vec_key = "Velocity" if "Velocity" in target_ds.point_data else (
+            "U" if "U" in target_ds.point_data else None
         )
         if vec_key is None:
             return None
 
-        if self.current_streamlines_actor is not None:
-            self.plotter.remove_actor(self.current_streamlines_actor)
-            self.current_streamlines_actor = None
+        self._safe_remove_actor(self.current_streamlines_actor)
+        self._safe_remove_actor("cfd_streamlines")
+        self.current_streamlines_actor = None
 
         n_pts = max(2, min(300, int(n_points)))
         mode = str(source_mode).strip().lower()
@@ -1011,14 +1089,14 @@ class AerodynamicViewport3D(QWidget):
             )
             src = pv.Line(p0, p1, resolution=max(2, n_pts - 1))
             raw_sl = _streamlines_with_compat(
-                self.mesh_volume,
+                target_ds,
                 vectors=vec_key,
                 source=src,
                 max_length=max_length,
             )
         else:
             raw_sl = _streamlines_with_compat(
-                self.mesh_volume,
+                target_ds,
                 vectors=vec_key,
                 source_center=tuple(float(v) for v in seed_point),
                 source_radius=max(1e-3, float(radius)),
@@ -1215,13 +1293,17 @@ class AerodynamicViewport3D(QWidget):
         self.probe_enabled = bool(enabled)
 
     def _evaluate_probe_at_dataset(self, xyz: tuple[float, float, float]) -> dict[str, Any] | None:
-        """Sample exact point coordinates, Cp, Mach, and Velocity nearest to xyz."""
+        """Sample exact point coordinates, Cp, Mach, Pressure, and Velocity nearest to xyz."""
+        if self.plotter is None:
+            return None
+        if len(xyz) != 3 or not all(np.isfinite(float(v)) for v in xyz):
+            return None
         target = self.mesh_surface if (self.mesh_surface is not None and self.mesh_surface.n_points > 0) else self.mesh_volume
         if target is None or target.n_points == 0:
             return None
 
         pt_idx = int(target.find_closest_point(xyz))
-        if pt_idx < 0:
+        if pt_idx < 0 or pt_idx >= target.n_points:
             return None
         actual_xyz = tuple(float(v) for v in target.points[pt_idx])
 
@@ -1231,17 +1313,29 @@ class AerodynamicViewport3D(QWidget):
             else (float(target.point_data["Cp"][pt_idx]) if "Cp" in target.point_data else float("nan"))
         )
         mach_val = float(target.point_data["Mach"][pt_idx]) if "Mach" in target.point_data else float("nan")
+        pressure_val = (
+            float(target.point_data["Pressure"][pt_idx])
+            if "Pressure" in target.point_data
+            else (float(target.point_data["p"][pt_idx]) if "p" in target.point_data else float("nan"))
+        )
         if "Velocity" in target.point_data:
             vel_vec = tuple(float(v) for v in target.point_data["Velocity"][pt_idx])
+            vel_mag = float(np.linalg.norm(vel_vec)) if all(np.isfinite(v) for v in vel_vec) else float("nan")
+        elif "Velocity_Magnitude" in target.point_data:
+            vel_mag = float(target.point_data["Velocity_Magnitude"][pt_idx])
+            vel_vec = (vel_mag, 0.0, 0.0)
         else:
             vel_vec = (float("nan"), float("nan"), float("nan"))
+            vel_mag = float("nan")
 
         result = {
             "point_id": pt_idx,
             "xyz": actual_xyz,
             "Cp": cp_val,
             "Mach": mach_val,
+            "Pressure": pressure_val,
             "Velocity": vel_vec,
+            "Velocity_Magnitude": vel_mag,
         }
         self.last_probe_result = result
 
@@ -1259,16 +1353,17 @@ class AerodynamicViewport3D(QWidget):
             f"V=({vel_vec[0]:.2f}, {vel_vec[1]:.2f}, {vel_vec[2]:.2f}) m/s"
         )
         self.osd_label.setText(osd_text)
-        try:
-            self.plotter.add_text(
-                osd_text,
-                position="upper_left",
-                font_size=10,
-                color="#F8FAFC" if self._dark_mode else "#0F172A",
-                name="probe_osd",
-            )
-        except Exception:  # noqa: BLE001 - text actor guard
-            pass
+        if self.show_vtk_probe_osd:
+            try:
+                self.plotter.add_text(
+                    osd_text,
+                    position="upper_left",
+                    font_size=10,
+                    color="#F8FAFC" if self._dark_mode else "#0F172A",
+                    name="probe_osd",
+                )
+            except Exception:  # noqa: BLE001 - text actor guard
+                pass
         self.plotter.render()
         self.sig_probe_updated.emit(result)
         return result
@@ -1277,6 +1372,70 @@ class AerodynamicViewport3D(QWidget):
         """Probe CFD fields directly at world coordinates (X, Y, Z)."""
         return self._evaluate_probe_at_dataset(tuple(float(v) for v in xyz))
 
+    def pick_world_point(
+        self,
+        x_px: int,
+        y_px: int,
+        *,
+        qt_coords: bool = False,
+    ) -> tuple[float, float, float] | None:
+        """Pick world 3D coordinates under screen pixel (x_px, y_px) with HiDPI scaling."""
+        if self.plotter is None or self.plotter.renderer is None:
+            return None
+        target = self.mesh_surface if (self.mesh_surface is not None and self.mesh_surface.n_points > 0) else self.mesh_volume
+        if target is None or target.n_points == 0:
+            return None
+
+        x_vtk = float(x_px)
+        y_vtk = float(y_px)
+        if qt_coords:
+            interactor = getattr(self.plotter, "interactor", None)
+            w_qt = max(1, int(interactor.width())) if interactor is not None else 1
+            h_qt = max(1, int(interactor.height())) if interactor is not None else 1
+            ren_win = getattr(self.plotter, "ren_win", None)
+            win_size = ren_win.GetSize() if ren_win is not None else getattr(self.plotter, "window_size", (w_qt, h_qt))
+            w_vtk = max(1, int(win_size[0])) if win_size else w_qt
+            h_vtk = max(1, int(win_size[1])) if win_size else h_qt
+            sx = float(w_vtk) / float(w_qt)
+            sy = float(h_vtk) / float(h_qt)
+            x_vtk = float(x_px) * sx
+            y_vtk = float(max(0.0, float(h_vtk) - 1.0 - float(y_px) * sy))
+
+        try:
+            cell_picker = vtkCellPicker()
+            cell_picker.SetTolerance(0.015)
+            hit_cell = int(cell_picker.Pick(x_vtk, y_vtk, 0.0, self.plotter.renderer))
+            if hit_cell and cell_picker.GetCellId() >= 0:
+                picked = tuple(float(v) for v in cell_picker.GetPickPosition())
+                if all(np.isfinite(v) for v in picked):
+                    return picked
+
+            pt_picker = vtkPointPicker()
+            pt_picker.SetTolerance(0.03)
+            hit_pt = int(pt_picker.Pick(x_vtk, y_vtk, 0.0, self.plotter.renderer))
+            if hit_pt and pt_picker.GetPointId() >= 0:
+                picked = tuple(float(v) for v in pt_picker.GetPickPosition())
+                if all(np.isfinite(v) for v in picked):
+                    return picked
+        except Exception:  # noqa: BLE001 - empty/uninitialized VTK renderer must not crash
+            return None
+        return None
+
+    def handle_display_click(
+        self,
+        x_px: int,
+        y_px: int,
+        *,
+        qt_coords: bool = True,
+    ) -> Any:
+        """Dispatch a 3D viewport click to either the active pick callback or point probe."""
+        if self.point_pick_callback is not None:
+            picked_xyz = self.pick_world_point(x_px, y_px, qt_coords=qt_coords)
+            return self.point_pick_callback(picked_xyz)
+        if self.probe_enabled:
+            return self.pick_display_point(x_px, y_px, qt_coords=qt_coords)
+        return None
+
     def pick_display_point(
         self,
         x_px: int,
@@ -1284,20 +1443,12 @@ class AerodynamicViewport3D(QWidget):
         *,
         qt_coords: bool = False,
     ) -> dict[str, Any] | None:
-        """Pick a 3D surface/volume vertex from display coordinates via vtkPointPicker."""
-        if self.plotter is None or self.plotter.renderer is None:
-            return None
-        y_vtk = float(y_px)
-        if qt_coords:
-            h = max(1, int(self.plotter.interactor.height()))
-            y_vtk = float(max(0, h - 1 - int(y_px)))
-
-        picker = vtkPointPicker()
-        picker.SetTolerance(0.03)
-        hit = int(picker.Pick(float(x_px), y_vtk, 0.0, self.plotter.renderer))
-        if hit and picker.GetPointId() >= 0:
-            picked_xyz = tuple(float(v) for v in picker.GetPickPosition())
+        """Pick a 3D surface/volume location from display coordinates via VTK cell/point pickers."""
+        picked_xyz = self.pick_world_point(x_px, y_px, qt_coords=qt_coords)
+        if picked_xyz is not None:
             return self._evaluate_probe_at_dataset(picked_xyz)
+        self.osd_label.setText("Sonde : clic hors géométrie.")
+        self.sig_probe_missed.emit()
         return None
 
     # ------------------------------------------------------------------ #
@@ -1339,6 +1490,13 @@ class AerodynamicViewport3D(QWidget):
         """Stop timers cleanly and close PyVistaQt / VTK render windows."""
         self.stop_particle_animation()
         if self.plotter is not None:
+            interactor = getattr(self.plotter, "interactor", None)
+            if interactor is not None:
+                try:
+                    interactor._plotter = None
+                    interactor._viewport = None
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 self.plotter.close()
             except Exception:  # noqa: BLE001 - teardown must never raise

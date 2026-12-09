@@ -1,4 +1,4 @@
-"""Éditeurs modulaires de l'espace de travail spatial style Blender 4.x pour DroneOpt Desktop.
+"""Éditeurs modulaires de l'espace de travail spatial Studio pour DroneOpt Desktop.
 
 Modules cibles du Bloc 8 :
 - ``outliner_editor.py`` : ``OutlinerEditor`` (arborescence hiérarchique des collections 3D).

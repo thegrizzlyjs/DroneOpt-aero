@@ -1,4 +1,4 @@
-"""Panneau accordéon compact style Blender 4.x avec case d'activation optionnelle."""
+"""Panneau accordéon compact Studio avec case d'activation optionnelle."""
 from __future__ import annotations
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, Signal
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 
 class CollapsibleSection(QFrame):
-    """Blender-style 24 px collapsible section with optional header enable checkbox."""
+    """Compact 24 px collapsible section with optional header enable checkbox."""
 
     toggled = Signal(bool)
     enableToggled = Signal(bool)
@@ -30,10 +30,10 @@ class CollapsibleSection(QFrame):
     ) -> None:
         """Build the compact collapsible section container and optional header checkbox."""
         super().__init__(parent)
-        self.setObjectName("BlenderCollapsibleSection")
-        self.setProperty("blenderEditor", True)
+        self.setObjectName("StudioCollapsibleSection")
+        self.setProperty("studioEditor", True)
         self.setStyleSheet(
-            "QFrame#BlenderCollapsibleSection {"
+            "QFrame#StudioCollapsibleSection {"
             " background-color: #2B2B2B;"
             " border: 1px solid #222222;"
             " border-radius: 4px;"

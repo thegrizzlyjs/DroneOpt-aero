@@ -1,4 +1,4 @@
-"""Tests unitaires Qt6 (pytest-qt) des Workspaces Blender et du Tiroir Analytique PyQtGraph."""
+"""Tests unitaires Qt6 (pytest-qt) des Workspaces Studio et du Tiroir Analytique PyQtGraph."""
 from __future__ import annotations
 
 import os

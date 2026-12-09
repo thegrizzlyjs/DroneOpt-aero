@@ -1,4 +1,4 @@
-"""Tests unitaires Qt6/PyVista du Viewport 3D Studio Blender 4.x, HUD et Pie Menu."""
+"""Tests unitaires Qt6/PyVista du Viewport 3D Studio, HUD et Pie Menu."""
 from __future__ import annotations
 
 import math

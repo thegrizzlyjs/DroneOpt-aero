@@ -1,6 +1,7 @@
-"""Orchestrateur spatial de Workspaces style Blender 4.x et fenêtres détachables."""
+"""Orchestrateur spatial de Workspaces Studio et fenêtres détachables."""
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import subprocess
@@ -39,7 +40,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from droneopt.cfd_runner import BatchCfdCandidateResult, CfdOptions
+from droneopt.cfd_runner import (
+    BatchCfdCandidateResult,
+    CfdOptions,
+    extract_su2_error_summary,
+)
 from droneopt.config import JobConfig, decode, keys_for, planform
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
@@ -49,7 +54,7 @@ from droneopt.desktop.editors.timeline_editor import (
     MODE_EVOLUTION,
     TimelineEditor,
 )
-from droneopt.desktop.theme_blender import apply_blender_theme, blender_icon
+from droneopt.desktop.theme_studio import apply_studio_theme, studio_icon
 from droneopt.desktop.viewport_3d import is_headless_qt
 from droneopt.desktop.workers import WorkerRunnable
 from droneopt.desktop.workspace_state import (
@@ -66,7 +71,6 @@ from droneopt.service import (
     build_certification_report_markdown,
     build_fast_aircraft_preview_mesh,
     evaluate_design_with_polar,
-    evaluate_start_design,
     export_assembly_step,
     export_assembly_stl,
     export_standalone_cfd_package,
@@ -106,31 +110,353 @@ _WORKSPACE_ALIASES: dict[str, str] = {
 }
 
 
-def _read_system_telemetry() -> str:
-    """Read lightweight CPU load and process RAM usage without external psutil dependency."""
-    cpu_txt = "CPU: —"
-    getloadavg = getattr(os, "getloadavg", None)
-    if callable(getloadavg):
+class _MacOSVMStats64(ctypes.Structure):
+    """Mach ``vm_statistics64_data_t`` layout for live macOS RAM telemetry."""
+
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations", ctypes.c_uint64),
+        ("pageins", ctypes.c_uint64),
+        ("pageouts", ctypes.c_uint64),
+        ("faults", ctypes.c_uint64),
+        ("cow_faults", ctypes.c_uint64),
+        ("lookups", ctypes.c_uint64),
+        ("hits", ctypes.c_uint64),
+        ("purges", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions", ctypes.c_uint64),
+        ("compressions", ctypes.c_uint64),
+        ("swapins", ctypes.c_uint64),
+        ("swapouts", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+    ]
+
+
+class _MacOSTimeValue(ctypes.Structure):
+    """Mach ``time_value_t`` sub-structure inside ``mach_task_basic_info``."""
+
+    _fields_ = [
+        ("seconds", ctypes.c_int32),
+        ("microseconds", ctypes.c_int32),
+    ]
+
+
+class _MacOSTaskBasicInfo(ctypes.Structure):
+    """Mach ``mach_task_basic_info_data_t`` layout for live process resident memory."""
+
+    _fields_ = [
+        ("virtual_size", ctypes.c_uint64),
+        ("resident_size", ctypes.c_uint64),
+        ("resident_size_max", ctypes.c_uint64),
+        ("user_time", _MacOSTimeValue),
+        ("system_time", _MacOSTimeValue),
+        ("policy", ctypes.c_int32),
+        ("suspend_count", ctypes.c_int32),
+    ]
+
+
+class _WinMemoryStatusEx(ctypes.Structure):
+    """Win32 ``MEMORYSTATUSEX`` structure for live Windows RAM telemetry."""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+class _WinFileTime(ctypes.Structure):
+    """Win32 ``FILETIME`` structure for ``GetSystemTimes`` CPU tick deltas."""
+
+    _fields_ = [
+        ("dwLowDateTime", ctypes.c_uint32),
+        ("dwHighDateTime", ctypes.c_uint32),
+    ]
+
+
+class SystemTelemetrySampler:
+    """Non-blocking cross-platform CPU and RAM usage sampler (zero subprocesses, optional psutil)."""
+
+    def __init__(self) -> None:
+        """Initialize delta counters and lazy OS library handles."""
+        self._prev_cpu_ticks: tuple[int, int] | None = None
+        self._psutil: Any = None
+        self._psutil_checked: bool = False
+        self._darwin_libc: Any = None
+        self._darwin_checked: bool = False
+
+    def _get_psutil(self) -> Any:
+        """Return optional ``psutil`` module if installed, caching lookup."""
+        if not self._psutil_checked:
+            self._psutil_checked = True
+            try:
+                import psutil  # type: ignore[import-not-found]
+
+                psutil.cpu_percent(interval=None)
+                self._psutil = psutil
+            except Exception:  # noqa: BLE001
+                self._psutil = None
+        return self._psutil
+
+    def _get_darwin_libc(self) -> Any:
+        """Return cached macOS ``libSystem`` CDLL handle with Mach signatures configured."""
+        if not self._darwin_checked:
+            self._darwin_checked = True
+            if sys.platform == "darwin":
+                try:
+                    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                    libc.mach_host_self.restype = ctypes.c_uint32
+                    libc.mach_task_self.restype = ctypes.c_uint32
+                    libc.host_statistics.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_uint32),
+                    ]
+                    libc.host_statistics.restype = ctypes.c_int
+                    libc.host_statistics64.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_uint32),
+                    ]
+                    libc.host_statistics64.restype = ctypes.c_int
+                    libc.task_info.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_uint32),
+                    ]
+                    libc.task_info.restype = ctypes.c_int
+                    self._darwin_libc = libc
+                except Exception:  # noqa: BLE001
+                    self._darwin_libc = None
+        return self._darwin_libc
+
+    def _read_cpu_ticks(self) -> tuple[int, int] | None:
+        """Return cumulative ``(busy_ticks, total_ticks)`` from native OS counters."""
+        if sys.platform == "darwin":
+            libc = self._get_darwin_libc()
+            if libc is not None:
+                try:
+                    arr = (ctypes.c_uint32 * 4)()
+                    cnt = ctypes.c_uint32(4)
+                    kr = int(libc.host_statistics(libc.mach_host_self(), 3, ctypes.byref(arr), ctypes.byref(cnt)))
+                    if kr == 0:
+                        busy = int(arr[0]) + int(arr[1]) + int(arr[3])
+                        total = busy + int(arr[2])
+                        return (busy, total)
+                except Exception:  # noqa: BLE001
+                    return None
+        elif sys.platform.startswith("linux"):
+            try:
+                first_line = Path("/proc/stat").read_text(encoding="ascii", errors="ignore").splitlines()[0]
+                parts = [int(tok) for tok in first_line.split()[1:9]]
+                if len(parts) >= 4:
+                    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+                    total = sum(parts)
+                    return (max(0, total - idle), total)
+            except Exception:  # noqa: BLE001
+                return None
+        elif sys.platform.startswith("win"):
+            try:
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                idle_ft, kernel_ft, user_ft = _WinFileTime(), _WinFileTime(), _WinFileTime()
+                if kernel32.GetSystemTimes(
+                    ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)
+                ):
+                    idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
+                    kernel = (kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime
+                    user = (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime
+                    total = kernel + user
+                    busy = max(0, total - idle)
+                    return (busy, total)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _read_system_memory_gb(self) -> tuple[float | None, float | None]:
+        """Return live ``(used_gb, total_gb)`` system memory from native OS counters."""
+        if sys.platform == "darwin":
+            libc = self._get_darwin_libc()
+            if libc is not None:
+                try:
+                    total = ctypes.c_uint64(0)
+                    sz = ctypes.c_size_t(ctypes.sizeof(total))
+                    libc.sysctlbyname(b"hw.memsize", ctypes.byref(total), ctypes.byref(sz), None, 0)
+                    stats = _MacOSVMStats64()
+                    cnt = ctypes.c_uint32(ctypes.sizeof(stats) // 4)
+                    kr = int(libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(stats), ctypes.byref(cnt)))
+                    if kr == 0 and total.value > 0:
+                        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+                        used_pages = (
+                            max(0, int(stats.internal_page_count) - int(stats.purgeable_count))
+                            + int(stats.wire_count)
+                            + int(stats.compressor_page_count)
+                        )
+                        used_gb = (used_pages * page_size) / (1024.0**3)
+                        total_gb = float(total.value) / (1024.0**3)
+                        return (used_gb, total_gb)
+                except Exception:  # noqa: BLE001
+                    return (None, None)
+        elif sys.platform.startswith("linux"):
+            try:
+                meminfo: dict[str, int] = {}
+                for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="ignore").splitlines():
+                    if ":" in line:
+                        k, rest = line.split(":", 1)
+                        val_tok = rest.strip().split()
+                        if val_tok and val_tok[0].isdigit():
+                            meminfo[k] = int(val_tok[0])
+                total_kb = meminfo.get("MemTotal")
+                avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree"))
+                if total_kb and avail_kb is not None:
+                    used_gb = max(0.0, float(total_kb - avail_kb)) / (1024.0**2)
+                    total_gb = float(total_kb) / (1024.0**2)
+                    return (used_gb, total_gb)
+            except Exception:  # noqa: BLE001
+                return (None, None)
+        elif sys.platform.startswith("win"):
+            try:
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                mem = _WinMemoryStatusEx()
+                mem.dwLength = ctypes.sizeof(mem)
+                if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)) and mem.ullTotalPhys > 0:
+                    used_gb = float(mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0**3)
+                    total_gb = float(mem.ullTotalPhys) / (1024.0**3)
+                    return (used_gb, total_gb)
+            except Exception:  # noqa: BLE001
+                return (None, None)
+        return (None, None)
+
+    def _read_process_rss_gb(self) -> float | None:
+        """Return current resident memory (GiB) of the Studio process."""
+        if sys.platform == "darwin":
+            libc = self._get_darwin_libc()
+            if libc is not None:
+                try:
+                    info = _MacOSTaskBasicInfo()
+                    cnt = ctypes.c_uint32(ctypes.sizeof(info) // 4)
+                    kr = int(libc.task_info(libc.mach_task_self(), 20, ctypes.byref(info), ctypes.byref(cnt)))
+                    if kr == 0 and info.resident_size > 0:
+                        return float(info.resident_size) / (1024.0**3)
+                except Exception:  # noqa: BLE001
+                    pass
+        elif sys.platform.startswith("linux"):
+            try:
+                parts = Path("/proc/self/statm").read_text(encoding="ascii", errors="ignore").split()
+                if len(parts) >= 2:
+                    rss_pages = int(parts[1])
+                    return (rss_pages * int(os.sysconf("SC_PAGE_SIZE"))) / (1024.0**3)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            load1 = float(getloadavg()[0])
-            cores = max(1, int(os.cpu_count() or 1))
-            cpu_pct = min(100.0, max(0.0, (load1 / cores) * 100.0))
-            cpu_txt = f"CPU: {cpu_pct:.0f}%"
-        except OSError:
-            pass
+            import resource
 
-    ram_txt = "RAM: —"
-    try:
-        import resource
+            rss_raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            rss_bytes = rss_raw if sys.platform == "darwin" else rss_raw * 1024.0
+            return rss_bytes / (1024.0**3)
+        except Exception:  # noqa: BLE001
+            return None
 
-        rss_raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        rss_bytes = rss_raw if sys.platform == "darwin" else rss_raw * 1024.0
-        ram_gb = rss_bytes / (1024.0 ** 3)
-        ram_txt = f"RAM: {ram_gb:.2f}G"
-    except Exception:  # noqa: BLE001
-        pass
+    def sample(self) -> dict[str, Any]:
+        """Collect a non-blocking real-time CPU/RAM snapshot and formatted TopBar strings."""
+        cpu_pct: float | None = None
+        ram_used_gb: float | None = None
+        ram_total_gb: float | None = None
+        proc_rss_gb: float | None = None
 
-    return f"{cpu_txt}  {ram_txt}"
+        psutil_mod = self._get_psutil()
+        if psutil_mod is not None:
+            try:
+                cpu_pct = float(psutil_mod.cpu_percent(interval=None))
+                vm = psutil_mod.virtual_memory()
+                ram_used_gb = float(vm.used) / (1024.0**3)
+                ram_total_gb = float(vm.total) / (1024.0**3)
+                proc_rss_gb = float(psutil_mod.Process().memory_info().rss) / (1024.0**3)
+            except Exception:  # noqa: BLE001
+                pass
+
+        if cpu_pct is None:
+            ticks = self._read_cpu_ticks()
+            if ticks is not None:
+                prev = self._prev_cpu_ticks
+                self._prev_cpu_ticks = ticks
+                if prev is not None:
+                    d_busy = ticks[0] - prev[0]
+                    d_total = ticks[1] - prev[1]
+                    if d_total > 0:
+                        cpu_pct = min(100.0, max(0.0, (float(d_busy) / float(d_total)) * 100.0))
+
+        if cpu_pct is None:
+            getloadavg = getattr(os, "getloadavg", None)
+            if callable(getloadavg):
+                try:
+                    load1 = float(getloadavg()[0])
+                    cores = max(1, int(os.cpu_count() or 1))
+                    cpu_pct = min(100.0, max(0.0, (load1 / cores) * 100.0))
+                except OSError:
+                    pass
+
+        if ram_used_gb is None:
+            ram_used_gb, ram_total_gb = self._read_system_memory_gb()
+        if proc_rss_gb is None:
+            proc_rss_gb = self._read_process_rss_gb()
+
+        cpu_txt = f"CPU: {cpu_pct:.0f}%" if cpu_pct is not None and math.isfinite(cpu_pct) else "CPU: —"
+        if (
+            ram_used_gb is not None
+            and ram_total_gb is not None
+            and math.isfinite(ram_used_gb)
+            and math.isfinite(ram_total_gb)
+            and ram_total_gb > 0.0
+        ):
+            ram_txt = f"RAM: {ram_used_gb:.1f}/{ram_total_gb:.0f}G"
+        elif proc_rss_gb is not None and math.isfinite(proc_rss_gb):
+            ram_txt = f"RAM: {proc_rss_gb:.2f}G"
+        else:
+            ram_txt = "RAM: —"
+
+        tooltip_parts: list[str] = []
+        if cpu_pct is not None and math.isfinite(cpu_pct):
+            tooltip_parts.append(f"CPU système : {cpu_pct:.1f}%")
+        if ram_used_gb is not None and ram_total_gb is not None:
+            tooltip_parts.append(f"RAM système : {ram_used_gb:.2f} / {ram_total_gb:.1f} Go")
+        if proc_rss_gb is not None and math.isfinite(proc_rss_gb):
+            tooltip_parts.append(f"Processus Studio : {proc_rss_gb:.2f} Go")
+        tooltip = " | ".join(tooltip_parts) if tooltip_parts else "Télémétrie système temps réel"
+
+        return {
+            "cpu_pct": cpu_pct,
+            "ram_used_gb": ram_used_gb,
+            "ram_total_gb": ram_total_gb,
+            "proc_rss_gb": proc_rss_gb,
+            "text": f"{cpu_txt}  {ram_txt}",
+            "tooltip": tooltip,
+        }
+
+
+_TELEMETRY_SAMPLER = SystemTelemetrySampler()
+
+
+def _read_system_telemetry() -> str:
+    """Read real-time system CPU and RAM usage without blocking the UI thread."""
+    return str(_TELEMETRY_SAMPLER.sample()["text"])
 
 
 class _HostHeaderClickFilter(QObject):
@@ -156,7 +482,7 @@ class _HostHeaderClickFilter(QObject):
 
 
 class WorkspaceTopBar(QFrame):
-    """Unified 32 px Blender 4.x TopBar with workspace switcher, solver trigger, shading pills, and CPU/RAM monitor."""
+    """Unified 32 px Studio TopBar with workspace switcher, solver trigger, shading pills, and CPU/RAM monitor."""
 
     workspaceSelected = Signal(str)
     shadingSelected = Signal(str)
@@ -168,11 +494,11 @@ class WorkspaceTopBar(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         """Build the 32 px TopBar ribbon."""
         super().__init__(parent)
-        self.setObjectName("BlenderTopBar")
-        self.setProperty("blenderHeader", True)
+        self.setObjectName("StudioTopBar")
+        self.setProperty("studioHeader", True)
         self.setFixedHeight(32)
         self.setStyleSheet(
-            "QFrame#BlenderTopBar {"
+            "QFrame#StudioTopBar {"
             " background-color: #242424;"
             " border-bottom: 1px solid #181818;"
             "}"
@@ -273,10 +599,13 @@ class WorkspaceTopBar(QFrame):
 
         layout.addSpacing(8)
 
-        self.lbl_system_status = QLabel(_read_system_telemetry(), self)
+        self._telemetry_sampler = SystemTelemetrySampler()
+        self.last_telemetry_snapshot: dict[str, Any] = {}
+        self.lbl_system_status = QLabel("", self)
         self.lbl_system_status.setObjectName("TopBarSystemStatus")
         self.lbl_system_status.setStyleSheet("color: #9E9E9E; font-size: 11px;")
         layout.addWidget(self.lbl_system_status)
+        self.refresh_telemetry()
 
     def set_active_workspace(self, workspace_name: str) -> None:
         """Sync segmented button state to the active workspace."""
@@ -290,9 +619,14 @@ class WorkspaceTopBar(QFrame):
         if btn is not None and not btn.isChecked():
             btn.setChecked(True)
 
-    def refresh_telemetry(self) -> None:
-        """Update CPU/RAM resource string."""
-        self.lbl_system_status.setText(_read_system_telemetry())
+    def refresh_telemetry(self) -> str:
+        """Update real-time CPU/RAM resource string and detailed tooltip."""
+        snapshot = self._telemetry_sampler.sample()
+        self.last_telemetry_snapshot = snapshot
+        text = str(snapshot["text"])
+        self.lbl_system_status.setText(text)
+        self.lbl_system_status.setToolTip(str(snapshot["tooltip"]))
+        return text
 
     def _apply_run_solver_style(self, *, running: bool) -> None:
         if running:
@@ -355,7 +689,7 @@ class DetachablePanelHost(QFrame):
         self.btn_detach = QPushButton(self.header_frame)
         self.btn_detach.setFixedSize(18, 18)
         self.btn_detach.setToolTip("Détacher / Réintégrer ce panneau (Ctrl + Clic)")
-        ico = blender_icon("fa5s.external-link-alt", "#CCCCCC")
+        ico = studio_icon("fa5s.external-link-alt", "#CCCCCC")
         if not ico.isNull():
             self.btn_detach.setIcon(ico)
         else:
@@ -445,7 +779,7 @@ class ExportFabPanel(QFrame):
         """Build the Export & Fab audit card and STL/STEP/SU2/PDF/MD triggers."""
         super().__init__(parent)
         self.setObjectName("ExportFabPanel")
-        self.setProperty("blenderEditor", True)
+        self.setProperty("studioEditor", True)
         self._job: JobConfig = job if job is not None else JobConfig()
         self.last_audit: dict[str, Any] = {}
         self.last_exported_path: Path | None = None
@@ -812,7 +1146,7 @@ class CfdBatchDrawer(QFrame):
 
 
 class StudioWorkspaceManager(QWidget):
-    """Blender 4.x spatial workspace orchestrator unifying TopBar, 3D Viewport, Outliner, Properties, Analytics, and Export."""
+    """Studio spatial workspace orchestrator unifying TopBar, 3D Viewport, Outliner, Properties, Analytics, and Export."""
 
     workspaceChanged = Signal(str)
     pareto3dUpdated = Signal(object)
@@ -838,7 +1172,7 @@ class StudioWorkspaceManager(QWidget):
         auto_persist_state: bool | None = None,
         auto_eval_vlm_on_start: bool | None = None,
     ) -> None:
-        """Construct the multi-workspace Blender studio shell and wire all cross-editor signals."""
+        """Construct the multi-workspace Studio shell and wire all cross-editor signals."""
         super().__init__(parent)
         self.setObjectName("StudioWorkspaceManager")
         self.resize(1400, 860)
@@ -878,7 +1212,7 @@ class StudioWorkspaceManager(QWidget):
         self._n_panel_width: int = 220
         self._last_splitter_sizes: dict[str, list[int]] = WorkspaceState.factory_defaults().splitters
 
-        apply_blender_theme(self, dark_mode=self._dark_mode)
+        apply_studio_theme(self, dark_mode=self._dark_mode)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1077,8 +1411,9 @@ class StudioWorkspaceManager(QWidget):
         }
 
         self._telemetry_timer = QTimer(self)
-        self._telemetry_timer.setInterval(2000)
+        self._telemetry_timer.setInterval(1500)
         self._telemetry_timer.timeout.connect(self.top_bar.refresh_telemetry)
+        self._telemetry_timer.start()
 
         self._vlm_debounce_timer = QTimer(self)
         self._vlm_debounce_timer.setSingleShot(True)
@@ -1177,6 +1512,10 @@ class StudioWorkspaceManager(QWidget):
         if probe_sig is not None and hasattr(probe_sig, "connect"):
             probe_sig.connect(self._on_viewport_probe_selected)
 
+        tool_sig = getattr(self.viewport_studio, "toolChanged", None)
+        if tool_sig is not None and hasattr(tool_sig, "connect"):
+            tool_sig.connect(self._on_viewport_tool_changed)
+
         self.combo_tunnel_scalar.currentTextChanged.connect(self._on_tunnel_scalar_changed)
 
         self.analytics_drawer.candidateHovered.connect(self._on_pareto_candidate_activated)
@@ -1240,6 +1579,17 @@ class StudioWorkspaceManager(QWidget):
     def _on_viewport_probe_selected(self, payload: Mapping[str, Any]) -> None:
         self.last_probe_point = dict(payload)
         self.probePointReceived.emit(dict(payload))
+
+    def _on_viewport_tool_changed(self, tool_key: str) -> None:
+        """Keep CFD Tunnel side-panel slice and streamline toggles synchronized with T-Panel."""
+        self.chk_slice.blockSignals(True)
+        self.chk_streamlines.blockSignals(True)
+        try:
+            self.chk_slice.setChecked(tool_key == "slice")
+            self.chk_streamlines.setChecked(tool_key == "streamlines")
+        finally:
+            self.chk_slice.blockSignals(False)
+            self.chk_streamlines.blockSignals(False)
 
     def _on_tunnel_scalar_changed(self, scalar_name: str) -> None:
         set_scalar = getattr(self.viewport_studio, "set_cfd_scalar_field", None)
@@ -1417,7 +1767,7 @@ class StudioWorkspaceManager(QWidget):
         return (left_px, right_px)
 
     def set_workspace(self, workspace_name: str) -> tuple[int, int]:
-        """Switch active workspace layout and apply exact Blender splitter proportions."""
+        """Switch active workspace layout and apply exact Studio splitter proportions."""
         norm = _WORKSPACE_ALIASES.get(str(workspace_name).strip().lower(), workspace_name)
         if norm not in WORKSPACE_RATIOS:
             raise ValueError(f"Workspace inconnu : {workspace_name!r} (attendu {WORKSPACES})")
@@ -1566,7 +1916,7 @@ class StudioWorkspaceManager(QWidget):
 
         if bool(state.dark_mode) != self._dark_mode:
             self._dark_mode = bool(state.dark_mode)
-            apply_blender_theme(self, dark_mode=self._dark_mode)
+            apply_studio_theme(self, dark_mode=self._dark_mode)
 
         self.resize(int(state.window_size[0]), int(state.window_size[1]))
         self.set_workspace(state.active_workspace)
@@ -1738,7 +2088,7 @@ class StudioWorkspaceManager(QWidget):
         return worker
 
     def _apply_vlm_payload(self, req_seq: int, payload: Mapping[str, Any]) -> dict[str, Any]:
-        if req_seq != self._vlm_request_seq:
+        if self._resources_closed or req_seq != self._vlm_request_seq:
             return dict(payload)
         data = dict(payload)
         self._last_vlm_payload = data
@@ -1777,13 +2127,15 @@ class StudioWorkspaceManager(QWidget):
         return data
 
     def _on_vlm_worker_result(self, req_seq: int, result: object) -> None:
+        if self._resources_closed:
+            return
         if isinstance(result, Mapping):
             self._apply_vlm_payload(req_seq, result)
         elif req_seq == self._vlm_request_seq:
             self._report_error("VLM", "Réponse VLM invalide")
 
     def _on_vlm_worker_error(self, req_seq: int, message: str, tb: str) -> None:
-        if req_seq != self._vlm_request_seq:
+        if self._resources_closed or req_seq != self._vlm_request_seq:
             return
         self._report_error("VLM", message, tb)
         if self._solver_state != "RUNNING":
@@ -2139,6 +2491,8 @@ class StudioWorkspaceManager(QWidget):
         return worker
 
     def _on_cfd_worker_result(self, result: object) -> None:
+        if self._resources_closed:
+            return
         if isinstance(result, Mapping):
             source = list(result.get("source", []))
             payload = result.get("payload")
@@ -2147,6 +2501,8 @@ class StudioWorkspaceManager(QWidget):
             self._on_cfd_audit_finished(False, [], None, "Réponse CFD invalide")
 
     def _on_cfd_worker_error(self, message: str, tb: str) -> None:
+        if self._resources_closed:
+            return
         self._report_error("CFD Worker", message, tb)
         self._on_cfd_audit_finished(False, [], None, message)
 
@@ -2248,8 +2604,21 @@ class StudioWorkspaceManager(QWidget):
 
         n_ok = int(payload.get("n_success", 0)) + int(payload.get("n_skipped", 0))
         n_fail = int(payload.get("n_failed", 0))
+        if n_fail > 0:
+            for failed_res in results:
+                if failed_res.status != "FAILED":
+                    continue
+                detail = str(failed_res.error_message or "Solveur CFD en échec")
+                if failed_res.folder_path:
+                    solver_log = Path(failed_res.folder_path) / "solver.log"
+                    if solver_log.is_file() and "log:" not in detail:
+                        log_diag = extract_su2_error_summary("", log_path=solver_log)
+                        if log_diag:
+                            detail = f"{detail} | {log_diag}"
+                self.append_log(f"[CFD:{failed_res.design_id}] {detail}")
         if n_ok == 0 and n_fail > 0:
             first_err = next((r.error_message for r in results if r.error_message), "Solveur CFD en échec")
+            self.toggle_solver_console(True)
             self._set_solver_state("ERROR", progress=0, message=f"Erreur CFD ({n_fail} échec(s))")
             self._report_error("CFD", str(first_err))
         else:

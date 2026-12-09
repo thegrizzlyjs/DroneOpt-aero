@@ -1,4 +1,4 @@
-"""Widget numérique interactif compact style Blender 4.x pour droneopt."""
+"""Widget numérique interactif compact Studio pour droneopt."""
 from __future__ import annotations
 
 import math
@@ -21,7 +21,7 @@ def _infer_decimals(step: float) -> int:
 class _LineEditEventFilter(QObject):
     """Handle Escape cancellation and focus-out confirmation on the inline editor."""
 
-    def __init__(self, slider: BlenderDragSlider) -> None:
+    def __init__(self, slider: StudioDragSlider) -> None:
         super().__init__(slider)
         self._slider = slider
 
@@ -44,7 +44,7 @@ class _LineEditEventFilter(QObject):
         return super().eventFilter(watched, event)
 
 
-class BlenderDragSlider(QWidget):
+class StudioDragSlider(QWidget):
     """Curseur de valeur numérique horizontal hybride (glisser / saisie directe)."""
 
     valueChanged = Signal(float)
@@ -61,9 +61,9 @@ class BlenderDragSlider(QWidget):
         *,
         decimals: int | None = None,
     ) -> None:
-        """Initialize a compact 22 px Blender drag-slider with inline keyboard editing."""
+        """Initialize a compact 22 px Studio drag-slider with inline keyboard editing."""
         super().__init__(parent)
-        self.setObjectName("BlenderDragSlider")
+        self.setObjectName("StudioDragSlider")
         self.label = str(label)
         self.min_val = float(min_val)
         self.max_val = float(max_val)
@@ -90,7 +90,7 @@ class BlenderDragSlider(QWidget):
         self._editing_cancelled: bool = False
 
         self._line_edit = QLineEdit(self)
-        self._line_edit.setObjectName("BlenderDragSliderLineEdit")
+        self._line_edit.setObjectName("StudioDragSliderLineEdit")
         self._line_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._line_edit.hide()
         self._line_edit.setStyleSheet(
@@ -264,7 +264,7 @@ class BlenderDragSlider(QWidget):
         self.update()
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        """Render the rounded Blender rail, 35% progress fill, micro-arrows, and text."""
+        """Render the rounded Studio rail, 35% progress fill, micro-arrows, and text."""
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)

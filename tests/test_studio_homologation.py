@@ -22,7 +22,7 @@ from droneopt.desktop.platform_graphics import (
     graphics_profile_summary,
     platform_font_family,
 )
-from droneopt.desktop.theme_blender import build_blender_stylesheet
+from droneopt.desktop.theme_studio import build_studio_stylesheet
 from droneopt.desktop.workspace_state import (
     DEFAULT_SHORTCUTS,
     MAX_RECENT_PROJECTS,
@@ -279,7 +279,7 @@ def test_cross_platform_graphics_profiles_macos_linux_windows() -> None:
     assert win.font_size_px == 12
     assert "Segoe UI" in platform_font_family("win32")
 
-    qss_win = build_blender_stylesheet(dark_mode=True, platform_name="win32")
+    qss_win = build_studio_stylesheet(dark_mode=True, platform_name="win32")
     assert '"Segoe UI"' in qss_win
     assert "font-size: 12px;" in qss_win
 
