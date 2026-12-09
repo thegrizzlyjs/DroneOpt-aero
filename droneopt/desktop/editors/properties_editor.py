@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 from typing import Any
 
@@ -29,9 +30,12 @@ from droneopt.cfd_runner import CfdOptions, detect_cfd_solvers
 from droneopt.config import (
     EFFORT_PRESETS,
     OBJECTIVES,
+    TAIL_MATERIAL_DENSITIES_KG_M3,
     FinConfig,
+    JetConfig,
     JobConfig,
     PropellerConfig,
+    TailConfig,
     WingletConfig,
     decode,
     planform,
@@ -47,7 +51,7 @@ PROPERTIES_TABS_SPEC: tuple[tuple[str, str, str], ...] = (
     ("mission", "Mission & Atmosphère", "fa5s.globe"),
     ("wing", "Géométrie Aile", "fa5s.fighter-jet"),
     ("appendages", "Appendages", "fa5s.layer-group"),
-    ("propulsion", "Propulsion Arrière", "fa5s.fan"),
+    ("propulsion", "Propulsion & Queue", "fa5s.fan"),
     ("structure", "Structure & Centrage", "fa5s.balance-scale"),
     ("solvers", "Solveurs & Simulation", "fa5s.cogs"),
 )
@@ -119,6 +123,10 @@ class PropertiesEditor(QFrame):
 
         self._job: JobConfig = copy.deepcopy(job) if job is not None else JobConfig()
         self._syncing: bool = False
+        self._fin_use_y_offset: bool = False
+        self._fin_use_tip_chord: bool = False
+        self._fin_common_widgets: list[QWidget] = []
+        self._fin_twin_widgets: list[QWidget] = []
         self.sliders: dict[str, StudioDragSlider] = {}
         self.objective_checks: dict[str, QCheckBox] = {}
         self._bounds_keys: list[str] = []
@@ -334,29 +342,140 @@ class PropertiesEditor(QFrame):
             checkable_enable=True,
             enabled_checked=False,
         )
+        self.combo_fin_mode = QComboBox()
+        self.combo_fin_mode.setObjectName("ComboFinMode")
+        self.combo_fin_mode.addItems(["Aucune", "Simple dérive", "Double dérive"])
+        self.combo_fin_mode.currentIndexChanged.connect(lambda _i: self._on_fin_mode_changed())
+
+        fin_mode_card = QFrame(self.stack_host)
+        fin_mode_card.setObjectName("FinModeSelectorCard")
+        fin_mode_card.setStyleSheet(
+            "QFrame#FinModeSelectorCard { background-color: #2B2B2B; border: 1px solid #222222; border-radius: 4px; }"
+        )
+        fm_layout = QHBoxLayout(fin_mode_card)
+        fm_layout.setContentsMargins(8, 5, 8, 5)
+        fm_layout.setSpacing(6)
+        lbl_fm = QLabel("Mode dérives :", fin_mode_card)
+        lbl_fm.setStyleSheet("color: #CCCCCC; font-size: 11px; font-weight: 600;")
+        fm_layout.addWidget(lbl_fm)
+        fm_layout.addWidget(self.combo_fin_mode, stretch=1)
+
         self.combo_fin_layout = QComboBox()
-        self.combo_fin_layout.addItems(["central", "twin"])
-        self.combo_fin_layout.currentIndexChanged.connect(lambda _i: self._on_control_edited())
+        self.combo_fin_layout.setObjectName("ComboFinLayout")
+        self.combo_fin_layout.addItems(["central", "single", "twin"])
+        self.combo_fin_layout.currentIndexChanged.connect(lambda _i: self._on_fin_layout_changed())
         self.sec_fins.add_widget(self.combo_fin_layout)
-        self.sec_fins.add_widget(self._make_slider("fin_height", "Hauteur dérive", 0.15, 0.05, 0.60, 0.01, "m"))
-        self.sec_fins.add_widget(self._make_slider("fin_chord", "Corde base", 0.12, 0.04, 0.40, 0.01, "m"))
-        self.sec_fins.add_widget(self._make_slider("fin_taper", "Effilement dérive", 0.60, 0.25, 1.00, 0.02, ""))
-        self.sec_fins.add_widget(self._make_slider("fin_span_frac", "Pos. envergure", 0.0, 0.0, 1.0, 0.05, ""))
-        self.sec_fins.add_widget(self._make_slider("fin_x_offset", "Pos. corde X", 0.50, 0.0, 1.0, 0.05, ""))
-        self.sec_fins.add_widget(self._make_slider("fin_sweep", "Flèche dérive", 25.0, 0.0, 60.0, 1.0, "°"))
-        self.sec_fins.add_widget(self._make_slider("fin_cant", "Dièdre dérive", 0.0, -30.0, 30.0, 1.0, "°"))
-        self.sec_fins.add_widget(self._make_slider("fin_toe_in", "Pincement dérive", 0.0, -10.0, 10.0, 0.5, "°"))
+
+        sl_fin_height = self._make_slider("fin_height", "Hauteur dérive", 0.15, 0.05, 0.60, 0.01, "m")
+        sl_fin_chord = self._make_slider("fin_chord", "Corde base", 0.12, 0.04, 0.40, 0.01, "m")
+        sl_fin_tip = self._make_slider("fin_tip_chord", "Corde sommet", 0.072, 0.015, 0.45, 0.005, "m", decimals=3)
+        sl_fin_taper = self._make_slider("fin_taper", "Effilement dérive", 0.60, 0.15, 1.50, 0.02, "")
+        sl_fin_span = self._make_slider("fin_span_frac", "Pos. envergure", 0.0, 0.0, 1.0, 0.05, "")
+        sl_fin_y_off = self._make_slider("fin_y_offset_m", "Déport latéral Y", 0.0, 0.0, 1.50, 0.01, "m", decimals=3)
+        sl_fin_x = self._make_slider("fin_x_offset", "Pos. corde X", 0.50, -0.20, 1.50, 0.05, "")
+        sl_fin_sweep = self._make_slider("fin_sweep", "Flèche dérive", 25.0, -30.0, 60.0, 1.0, "°")
+        sl_fin_cant = self._make_slider("fin_cant", "Dièdre dérive", 0.0, -30.0, 30.0, 1.0, "°")
+        sl_fin_toe = self._make_slider("fin_toe_in", "Pincement dérive", 0.0, -10.0, 10.0, 0.5, "°")
         self.combo_fin_airfoil = QComboBox()
-        self.combo_fin_airfoil.addItems(["naca0009", "naca0012", "naca0006"])
+        self.combo_fin_airfoil.setObjectName("ComboFinAirfoil")
+        self.combo_fin_airfoil.addItems(["naca0009", "naca0012", "naca0006", "naca0015"])
         self.combo_fin_airfoil.currentIndexChanged.connect(lambda _i: self._on_control_edited())
-        self.sec_fins.add_widget(self.combo_fin_airfoil)
         self.chk_optimize_fins = QCheckBox("Optimiser géométrie dérives (NSGA-II)")
         self.chk_optimize_fins.stateChanged.connect(lambda _s: self._on_control_edited())
-        self.sec_fins.add_widget(self.chk_optimize_fins)
-        self.sec_fins.enableToggled.connect(lambda _v: self._on_control_edited())
-        self.stacked_layout.addWidget(self._wrap_scroll_page([self.sec_winglets, self.sec_fins], self.stack_host))
 
-        # 4. Propulsion Arrière (PropellerConfig)
+        for w in (
+            sl_fin_height,
+            sl_fin_chord,
+            sl_fin_tip,
+            sl_fin_taper,
+            sl_fin_span,
+            sl_fin_y_off,
+            sl_fin_x,
+            sl_fin_sweep,
+            sl_fin_cant,
+            sl_fin_toe,
+            self.combo_fin_airfoil,
+            self.chk_optimize_fins,
+        ):
+            self.sec_fins.add_widget(w)
+
+        self._fin_common_widgets = [
+            self.combo_fin_layout,
+            sl_fin_height,
+            sl_fin_chord,
+            sl_fin_tip,
+            sl_fin_taper,
+            sl_fin_x,
+            sl_fin_sweep,
+            self.combo_fin_airfoil,
+            self.chk_optimize_fins,
+        ]
+        self._fin_twin_widgets = [
+            sl_fin_span,
+            sl_fin_y_off,
+            sl_fin_cant,
+            sl_fin_toe,
+        ]
+        self.sec_fins.enableToggled.connect(lambda _v: self._on_fin_section_enabled_toggled())
+        self.stacked_layout.addWidget(
+            self._wrap_scroll_page([self.sec_winglets, fin_mode_card, self.sec_fins], self.stack_host)
+        )
+
+        # 4. Propulsion & Queue (TailConfig + PropellerConfig / JetConfig)
+        self.sec_tail = CollapsibleSection(
+            "Queue / Cône arrière (TailConfig)",
+            expanded=True,
+            checkable_enable=True,
+            enabled_checked=False,
+        )
+        self.combo_tail_style = QComboBox()
+        self.combo_tail_style.setObjectName("ComboTailStyle")
+        self.combo_tail_style.addItems(["cone", "boom_pod"])
+        self.combo_tail_style.currentIndexChanged.connect(lambda _i: self._on_tail_style_changed())
+        self.sec_tail.add_widget(self.combo_tail_style)
+        self.sec_tail.add_widget(self._make_slider("tail_length", "Longueur queue", 0.35, 0.03, 1.50, 0.01, "m", decimals=3))
+        self.sec_tail.add_widget(self._make_slider("tail_root_diam", "Diamètre emplanture", 0.065, 0.008, 0.40, 0.002, "m", decimals=3))
+        self.sec_tail.add_widget(self._make_slider("tail_tip_diam", "Diamètre extrémité", 0.028, 0.005, 0.30, 0.002, "m", decimals=3))
+        self.sec_tail.add_widget(self._make_slider("tail_z_offset", "Décalage Z queue", 0.000, -0.30, 0.30, 0.005, "m", decimals=3))
+        self.sec_tail.add_widget(self._make_slider("tail_wall_thickness", "Épaisseur paroi", 0.0015, 0.0002, 0.020, 0.0002, "m", decimals=4))
+        sl_boom = self._make_slider("tail_boom_diam", "Diamètre poutre", 0.018, 0.005, 0.20, 0.002, "m", decimals=3)
+        sl_pod = self._make_slider("tail_pod_frac", "Fraction nacelle", 0.35, 0.15, 0.70, 0.02, "", decimals=2)
+        self.sec_tail.add_widget(sl_boom)
+        self.sec_tail.add_widget(sl_pod)
+        self._tail_boom_widgets: list[QWidget] = [sl_boom, sl_pod]
+        self.combo_tail_material = QComboBox()
+        self.combo_tail_material.setObjectName("ComboTailMaterial")
+        self.combo_tail_material.addItems(list(TAIL_MATERIAL_DENSITIES_KG_M3.keys()))
+        self.combo_tail_material.currentIndexChanged.connect(lambda _i: self._on_control_edited())
+        self.sec_tail.add_widget(self.combo_tail_material)
+        self.chk_mount_fins_on_tail = QCheckBox("Monter la dérive centrale sur la queue")
+        self.chk_mount_fins_on_tail.setObjectName("ChkMountFinsOnTail")
+        self.chk_mount_fins_on_tail.stateChanged.connect(lambda _s: self._on_control_edited())
+        self.sec_tail.add_widget(self.chk_mount_fins_on_tail)
+        self.lbl_tail_mass = QLabel("Queue : inactive")
+        self.lbl_tail_mass.setStyleSheet("color: #9E9E9E; font-size: 11px; padding: 1px 4px;")
+        self.sec_tail.add_widget(self.lbl_tail_mass)
+        self.sec_tail.enableToggled.connect(lambda _v: self._on_control_edited())
+
+        prop_mode_card = QFrame(self.stack_host)
+        prop_mode_card.setObjectName("PropulsionModeSelectorCard")
+        prop_mode_card.setStyleSheet(
+            "QFrame#PropulsionModeSelectorCard { background-color: #2B2B2B; border: 1px solid #222222; border-radius: 4px; }"
+        )
+        pm_layout = QHBoxLayout(prop_mode_card)
+        pm_layout.setContentsMargins(8, 5, 8, 5)
+        pm_layout.setSpacing(6)
+        lbl_pm = QLabel("Propulsion :", prop_mode_card)
+        lbl_pm.setStyleSheet("color: #CCCCCC; font-size: 11px; font-weight: 600;")
+        self.combo_propulsion_mode = QComboBox(prop_mode_card)
+        self.combo_propulsion_mode.setObjectName("ComboPropulsionMode")
+        self.combo_propulsion_mode.addItem("Planeur", "none")
+        self.combo_propulsion_mode.addItem("Hélice Pusher", "propeller")
+        self.combo_propulsion_mode.addItem("Réacteur-EDF", "jet")
+        self.combo_propulsion_mode.currentIndexChanged.connect(lambda _i: self._on_propulsion_mode_changed())
+        pm_layout.addWidget(lbl_pm)
+        pm_layout.addWidget(self.combo_propulsion_mode, stretch=1)
+
         self.sec_prop = CollapsibleSection(
             "Hélice Pusher (PropellerConfig)",
             expanded=True,
@@ -378,8 +497,41 @@ class PropertiesEditor(QFrame):
         self.sec_prop.add_widget(self._make_slider("prop_mass", "Masse hélice", 0.025, 0.0, 0.5, 0.005, "kg", decimals=3))
         self.sec_prop.add_widget(self._make_slider("esc_mass", "Masse ESC", 0.035, 0.0, 1.0, 0.005, "kg", decimals=3))
         self.sec_prop.add_widget(self._make_slider("prop_ground_clearance", "Garde au sol min", 0.040, 0.0, 0.30, 0.005, "m", decimals=3))
-        self.sec_prop.enableToggled.connect(lambda _v: self._on_control_edited())
-        self.stacked_layout.addWidget(self._wrap_scroll_page([self.sec_prop], self.stack_host))
+        self.sec_prop.enableToggled.connect(self._on_prop_section_toggled)
+
+        self.sec_jet = CollapsibleSection(
+            "Réacteur / EDF (JetConfig)",
+            expanded=True,
+            checkable_enable=True,
+            enabled_checked=False,
+        )
+        self.combo_jet_subtype = QComboBox()
+        self.combo_jet_subtype.setObjectName("ComboJetSubtype")
+        self.combo_jet_subtype.addItems(["micro_turbine", "edf"])
+        self.combo_jet_subtype.currentIndexChanged.connect(lambda _i: self._on_jet_subtype_changed())
+        self.sec_jet.add_widget(self.combo_jet_subtype)
+        self.sec_jet.add_widget(self._make_slider("jet_thrust", "Poussée statique", 18.0, 0.5, 500.0, 0.5, "N"))
+        self.sec_jet.add_widget(self._make_slider("jet_inlet_diam", "Diamètre entrée", 0.056, 0.010, 0.40, 0.002, "m", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_exhaust_diam", "Diamètre tuyère", 0.042, 0.010, 0.35, 0.002, "m", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_nacelle_len", "Longueur nacelle", 0.180, 0.040, 1.00, 0.005, "m", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_tsfc", "TSFC", 3.8e-5, 0.0, 5e-4, 1e-6, "kg/(N·s)", decimals=6))
+        self.sec_jet.add_widget(self._make_slider("jet_fuel_mass", "Masse carburant", 0.250, 0.0, 15.0, 0.02, "kg", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_edf_efficiency", "Rendement EDF", 0.62, 0.10, 0.95, 0.01, "", decimals=2))
+        self.sec_jet.add_widget(self._make_slider("jet_dry_mass", "Masse sèche", 0.350, 0.010, 15.0, 0.02, "kg", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_x_offset", "Décalage X", 0.000, -0.50, 1.00, 0.01, "m", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_z_offset", "Décalage Z", 0.045, -0.30, 0.30, 0.005, "m", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_tilt", "Calage tuyère", 0.0, -25.0, 25.0, 0.5, "°"))
+        self.lbl_jet_perf = QLabel("Réacteur : V_e = — m/s")
+        self.lbl_jet_perf.setStyleSheet("color: #9E9E9E; font-size: 11px; padding: 1px 4px;")
+        self.sec_jet.add_widget(self.lbl_jet_perf)
+        self.sec_jet.enableToggled.connect(self._on_jet_section_toggled)
+
+        self.stacked_layout.addWidget(
+            self._wrap_scroll_page(
+                [self.sec_tail, prop_mode_card, self.sec_prop, self.sec_jet],
+                self.stack_host,
+            )
+        )
 
         # 5. Structure & Centrage
         sec_struct = CollapsibleSection("Matériaux & Longerons Carbone", expanded=True)
@@ -591,12 +743,25 @@ class PropertiesEditor(QFrame):
             self.sliders["winglet_taper"].set_value_silent(job.winglets.taper_ratio)
             self.sliders["winglet_toe_in"].set_value_silent(job.winglets.toe_in_deg)
 
+            self._fin_use_y_offset = job.fins.y_offset_m is not None
+            self._fin_use_tip_chord = job.fins.tip_chord_m is not None
             self.sec_fins.set_section_enabled(job.fins.enabled)
             self.combo_fin_layout.setCurrentText(job.fins.layout)
+            if not job.fins.enabled:
+                self.combo_fin_mode.setCurrentText("Aucune")
+            elif job.fins.is_twin:
+                self.combo_fin_mode.setCurrentText("Double dérive")
+            else:
+                self.combo_fin_mode.setCurrentText("Simple dérive")
             self.sliders["fin_height"].set_value_silent(job.fins.height_m)
             self.sliders["fin_chord"].set_value_silent(job.fins.root_chord_m)
             self.sliders["fin_taper"].set_value_silent(job.fins.taper_ratio)
-            self.sliders["fin_span_frac"].set_value_silent(job.fins.span_fraction)
+            self.sliders["fin_tip_chord"].set_value_silent(job.fins.resolved_tip_chord_m)
+            half_span = max(0.25, 0.5 * float(span_val))
+            eff_y_off = job.fins.resolve_y_offset_m(half_span)
+            eff_span_frac = job.fins.resolve_span_fraction(half_span)
+            self.sliders["fin_span_frac"].set_value_silent(eff_span_frac)
+            self.sliders["fin_y_offset_m"].set_value_silent(eff_y_off)
             self.sliders["fin_x_offset"].set_value_silent(job.fins.x_offset_fraction)
             self.sliders["fin_sweep"].set_value_silent(job.fins.sweep_deg)
             self.sliders["fin_cant"].set_value_silent(job.fins.cant_deg)
@@ -604,10 +769,34 @@ class PropertiesEditor(QFrame):
             if self.combo_fin_airfoil.findText(job.fins.airfoil_name) >= 0:
                 self.combo_fin_airfoil.setCurrentText(job.fins.airfoil_name)
             self.chk_optimize_fins.setChecked(bool(job.fins.optimize_fins))
+            self._update_fin_controls_visibility()
 
-            # Propulsion
+            # Queue (TailConfig)
+            tail = job.tail
+            self.sec_tail.set_section_enabled(tail.enabled)
+            if self.combo_tail_style.findText(tail.style) >= 0:
+                self.combo_tail_style.setCurrentText(tail.style)
+            self.sliders["tail_length"].set_value_silent(tail.length_m)
+            self.sliders["tail_root_diam"].set_value_silent(tail.root_diameter_m)
+            self.sliders["tail_tip_diam"].set_value_silent(tail.tip_diameter_m)
+            self.sliders["tail_z_offset"].set_value_silent(tail.z_offset_m)
+            self.sliders["tail_wall_thickness"].set_value_silent(tail.wall_thickness_m)
+            self.sliders["tail_boom_diam"].set_value_silent(tail.boom_diameter_m)
+            self.sliders["tail_pod_frac"].set_value_silent(tail.pod_length_fraction)
+            if self.combo_tail_material.findText(tail.material) >= 0:
+                self.combo_tail_material.setCurrentText(tail.material)
+            self.chk_mount_fins_on_tail.setChecked(bool(tail.mount_fins_on_tail))
+            self._update_tail_controls_visibility()
+
+            # Propulsion (PropulsionConfig: propeller | jet | none)
             prop = job.propeller
-            self.sec_prop.set_section_enabled(prop.enabled)
+            jet = job.jet
+            active_mode = job.active_propulsion_mode
+            mode_idx = self.combo_propulsion_mode.findData(active_mode)
+            if mode_idx >= 0:
+                self.combo_propulsion_mode.setCurrentIndex(mode_idx)
+
+            self.sec_prop.set_section_enabled(active_mode == "propeller")
             self.sliders["prop_diameter"].set_value_silent(prop.diameter_m)
             self.sliders["prop_pitch"].set_value_silent(prop.pitch_m)
             self.combo_prop_blades.setCurrentText(str(prop.num_blades))
@@ -620,6 +809,22 @@ class PropertiesEditor(QFrame):
             self.sliders["prop_mass"].set_value_silent(prop.prop_mass_kg)
             self.sliders["esc_mass"].set_value_silent(prop.esc_mass_kg)
             self.sliders["prop_ground_clearance"].set_value_silent(prop.ground_clearance_min_m)
+
+            self.sec_jet.set_section_enabled(active_mode == "jet")
+            if self.combo_jet_subtype.findText(jet.subtype) >= 0:
+                self.combo_jet_subtype.setCurrentText(jet.subtype)
+            self.sliders["jet_thrust"].set_value_silent(jet.thrust_static_n)
+            self.sliders["jet_inlet_diam"].set_value_silent(jet.inlet_diameter_m)
+            self.sliders["jet_exhaust_diam"].set_value_silent(jet.exhaust_diameter_m)
+            self.sliders["jet_nacelle_len"].set_value_silent(jet.nacelle_length_m)
+            self.sliders["jet_tsfc"].set_value_silent(jet.tsfc_kg_per_ns)
+            self.sliders["jet_fuel_mass"].set_value_silent(jet.fuel_mass_kg)
+            self.sliders["jet_edf_efficiency"].set_value_silent(jet.edf_efficiency)
+            self.sliders["jet_dry_mass"].set_value_silent(jet.dry_mass_kg)
+            self.sliders["jet_x_offset"].set_value_silent(jet.x_offset_m)
+            self.sliders["jet_z_offset"].set_value_silent(jet.z_offset_m)
+            self.sliders["jet_tilt"].set_value_silent(jet.thrust_tilt_deg)
+            self._update_propulsion_controls_visibility(active_mode)
 
             # Structure & Centrage
             self.sliders["skin_density"].set_value_silent(job.mission.skin_density_kg_m2)
@@ -823,9 +1028,210 @@ class PropertiesEditor(QFrame):
                 f"color: {color}; font-weight: 700; font-size: 11px; padding: 1px 4px;"
             )
 
+    def set_fin_mode(self, mode: str) -> str:
+        """Select fin configuration mode ('none'/'Aucune', 'central'/'Simple dérive', 'twin'/'Double dérive')."""
+        norm = str(mode).strip().lower()
+        if norm in {"none", "aucune", "off"}:
+            self.combo_fin_mode.setCurrentText("Aucune")
+        elif norm in {"twin", "double", "double dérive"}:
+            self.combo_fin_mode.setCurrentText("Double dérive")
+        elif norm in {"central", "single", "simple", "simple dérive"}:
+            if norm == "single":
+                self._syncing = True
+                try:
+                    self.combo_fin_layout.setCurrentText("single")
+                finally:
+                    self._syncing = False
+            self.combo_fin_mode.setCurrentText("Simple dérive")
+        return self.combo_fin_mode.currentText()
+
+    def set_propulsion_mode(self, mode: str) -> str:
+        """Switch active propulsion mode ('propeller', 'jet', 'none' or French UI labels)."""
+        norm = str(mode).strip().lower()
+        target_code = "none"
+        if norm in {"propeller", "prop", "hélice", "hélice pusher"}:
+            target_code = "propeller"
+        elif norm in {"jet", "edf", "micro_turbine", "réacteur-edf", "réacteur / edf"}:
+            target_code = "jet"
+        idx = self.combo_propulsion_mode.findData(target_code)
+        if idx >= 0:
+            self.combo_propulsion_mode.setCurrentIndex(idx)
+        return target_code
+
+    def _update_fin_controls_visibility(self) -> None:
+        """Show/hide common fin sliders and twin-fin-only controls based on active fin mode."""
+        enabled = bool(self.sec_fins.is_section_enabled)
+        is_twin = enabled and (self.combo_fin_layout.currentText() == "twin")
+        for w in self._fin_common_widgets:
+            w.setVisible(enabled)
+        for w in self._fin_twin_widgets:
+            w.setVisible(is_twin)
+
+    def _update_tail_controls_visibility(self) -> None:
+        """Show boom_pod-specific tail sliders only when style == 'boom_pod'."""
+        is_boom = self.combo_tail_style.currentText() == "boom_pod"
+        for w in self._tail_boom_widgets:
+            w.setVisible(is_boom)
+
+    def _update_propulsion_controls_visibility(self, mode: str) -> None:
+        """Display exclusively PropellerConfig or JetConfig section (or neither in Planeur mode)."""
+        self.sec_prop.setVisible(mode == "propeller")
+        self.sec_jet.setVisible(mode == "jet")
+        is_edf = self.combo_jet_subtype.currentText() == "edf"
+        self.sliders["jet_edf_efficiency"].setVisible(is_edf)
+        self.sliders["jet_tsfc"].setVisible(not is_edf)
+        self.sliders["jet_fuel_mass"].setVisible(not is_edf)
+
+    def _on_fin_mode_changed(self) -> None:
+        if self._syncing:
+            return
+        mode_txt = self.combo_fin_mode.currentText()
+        self._syncing = True
+        try:
+            if mode_txt == "Aucune":
+                self.sec_fins.set_section_enabled(False)
+            elif mode_txt == "Double dérive":
+                self.sec_fins.set_section_enabled(True)
+                self.combo_fin_layout.setCurrentText("twin")
+                if self.sliders["fin_span_frac"].value < 0.10 and not self._fin_use_y_offset:
+                    self.sliders["fin_span_frac"].set_value_silent(0.60)
+                    half_span = max(0.25, 0.5 * float(self.sliders["span"].value))
+                    self.sliders["fin_y_offset_m"].set_value_silent(0.60 * half_span)
+            else:
+                self.sec_fins.set_section_enabled(True)
+                if self.combo_fin_layout.currentText() == "twin":
+                    self.combo_fin_layout.setCurrentText("central")
+            self._update_fin_controls_visibility()
+        finally:
+            self._syncing = False
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_fin_layout_changed(self) -> None:
+        if self._syncing:
+            return
+        layout_txt = self.combo_fin_layout.currentText() or "central"
+        self._syncing = True
+        try:
+            if not self.sec_fins.is_section_enabled:
+                self.combo_fin_mode.setCurrentText("Aucune")
+            elif layout_txt == "twin":
+                self.combo_fin_mode.setCurrentText("Double dérive")
+            else:
+                self.combo_fin_mode.setCurrentText("Simple dérive")
+            self._update_fin_controls_visibility()
+        finally:
+            self._syncing = False
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_fin_section_enabled_toggled(self) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            if not self.sec_fins.is_section_enabled:
+                self.combo_fin_mode.setCurrentText("Aucune")
+            elif self.combo_fin_layout.currentText() == "twin":
+                self.combo_fin_mode.setCurrentText("Double dérive")
+            else:
+                self.combo_fin_mode.setCurrentText("Simple dérive")
+            self._update_fin_controls_visibility()
+        finally:
+            self._syncing = False
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_tail_style_changed(self) -> None:
+        if self._syncing:
+            return
+        self._update_tail_controls_visibility()
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_propulsion_mode_changed(self) -> None:
+        if self._syncing:
+            return
+        mode = str(self.combo_propulsion_mode.currentData() or "none")
+        self._syncing = True
+        try:
+            self.sec_prop.set_section_enabled(mode == "propeller")
+            self.sec_jet.set_section_enabled(mode == "jet")
+            self._update_propulsion_controls_visibility(mode)
+        finally:
+            self._syncing = False
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_prop_section_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        cur_mode = str(self.combo_propulsion_mode.currentData() or "none")
+        target_mode = "propeller" if checked else ("jet" if cur_mode == "jet" else "none")
+        self._syncing = True
+        try:
+            idx = self.combo_propulsion_mode.findData(target_mode)
+            if idx >= 0:
+                self.combo_propulsion_mode.setCurrentIndex(idx)
+            if checked:
+                self.sec_jet.set_section_enabled(False)
+            self._update_propulsion_controls_visibility(target_mode)
+        finally:
+            self._syncing = False
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_jet_section_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        cur_mode = str(self.combo_propulsion_mode.currentData() or "none")
+        target_mode = "jet" if checked else ("propeller" if cur_mode == "propeller" else "none")
+        self._syncing = True
+        try:
+            idx = self.combo_propulsion_mode.findData(target_mode)
+            if idx >= 0:
+                self.combo_propulsion_mode.setCurrentIndex(idx)
+            if checked:
+                self.sec_prop.set_section_enabled(False)
+            self._update_propulsion_controls_visibility(target_mode)
+        finally:
+            self._syncing = False
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
+    def _on_jet_subtype_changed(self) -> None:
+        if self._syncing:
+            return
+        mode = str(self.combo_propulsion_mode.currentData() or "none")
+        self._update_propulsion_controls_visibility(mode)
+        self._apply_controls_to_job()
+        self.jobChanged.emit(self._job)
+
     def _on_slider_edited(self, key: str, value: float) -> None:
         if self._syncing:
             return
+        self._syncing = True
+        try:
+            if key in {"fin_chord", "fin_taper"}:
+                self._fin_use_tip_chord = False
+                c_root = max(0.01, float(self.sliders["fin_chord"].value))
+                taper = max(0.15, float(self.sliders["fin_taper"].value))
+                self.sliders["fin_tip_chord"].set_value_silent(c_root * taper)
+            elif key == "fin_tip_chord":
+                self._fin_use_tip_chord = True
+                c_root = max(0.01, float(self.sliders["fin_chord"].value))
+                ratio = float(np.clip(float(value) / c_root, 0.15, 1.49))
+                self.sliders["fin_taper"].set_value_silent(ratio)
+            elif key == "fin_span_frac":
+                self._fin_use_y_offset = False
+                half_span = max(0.25, 0.5 * float(self.sliders["span"].value))
+                self.sliders["fin_y_offset_m"].set_value_silent(float(value) * half_span)
+            elif key == "fin_y_offset_m":
+                self._fin_use_y_offset = True
+                half_span = max(0.25, 0.5 * float(self.sliders["span"].value))
+                self.sliders["fin_span_frac"].set_value_silent(float(np.clip(float(value) / half_span, 0.0, 1.0)))
+        finally:
+            self._syncing = False
         self._apply_controls_to_job()
         self.parameterChanged.emit(key, float(value))
         self.jobChanged.emit(self._job)
@@ -916,15 +1322,30 @@ class PropertiesEditor(QFrame):
         )
 
         fin_layout: Any = self.combo_fin_layout.currentText() or "central"
-        span_frac = 0.0 if fin_layout == "central" else max(0.10, float(self.sliders["fin_span_frac"].value))
+        if fin_layout in {"central", "single"}:
+            span_frac = 0.0
+            y_off_val: float | None = None
+        else:
+            span_frac = float(np.clip(self.sliders["fin_span_frac"].value, 0.0, 1.0))
+            if span_frac < 0.05 and not self._fin_use_y_offset:
+                span_frac = 0.10
+            y_off_val = float(self.sliders["fin_y_offset_m"].value) if self._fin_use_y_offset else None
+        root_chord_val = float(self.sliders["fin_chord"].value)
+        tip_chord_val: float | None = (
+            float(np.clip(self.sliders["fin_tip_chord"].value, 0.005, 1.49 * root_chord_val))
+            if self._fin_use_tip_chord
+            else None
+        )
         job.fins = FinConfig(
             enabled=self.sec_fins.is_section_enabled,
             layout=fin_layout,
             span_fraction=span_frac,
+            y_offset_m=y_off_val,
             x_offset_fraction=float(self.sliders["fin_x_offset"].value),
             height_m=float(self.sliders["fin_height"].value),
-            root_chord_m=float(self.sliders["fin_chord"].value),
+            root_chord_m=root_chord_val,
             taper_ratio=float(self.sliders["fin_taper"].value),
+            tip_chord_m=tip_chord_val,
             sweep_deg=float(self.sliders["fin_sweep"].value),
             cant_deg=float(self.sliders["fin_cant"].value),
             toe_in_deg=float(self.sliders["fin_toe_in"].value),
@@ -932,10 +1353,27 @@ class PropertiesEditor(QFrame):
             optimize_fins=bool(self.chk_optimize_fins.isChecked()),
         )
 
+        tail_style: Any = self.combo_tail_style.currentText() or "cone"
+        tail_mat: Any = self.combo_tail_material.currentText() or "carbon_composite"
+        job.tail = TailConfig(
+            enabled=self.sec_tail.is_section_enabled,
+            style=tail_style,
+            length_m=float(self.sliders["tail_length"].value),
+            root_diameter_m=float(self.sliders["tail_root_diam"].value),
+            tip_diameter_m=float(self.sliders["tail_tip_diam"].value),
+            z_offset_m=float(self.sliders["tail_z_offset"].value),
+            wall_thickness_m=float(self.sliders["tail_wall_thickness"].value),
+            material=tail_mat,
+            boom_diameter_m=float(self.sliders["tail_boom_diam"].value),
+            pod_length_fraction=float(self.sliders["tail_pod_frac"].value),
+            mount_fins_on_tail=bool(self.chk_mount_fins_on_tail.isChecked()),
+        )
+
+        prop_mode: Any = str(self.combo_propulsion_mode.currentData() or "none")
         diam = float(self.sliders["prop_diameter"].value)
         hub_d = min(float(self.sliders["prop_hub_diameter"].value), 0.45 * diam)
         job.propeller = PropellerConfig(
-            enabled=self.sec_prop.is_section_enabled,
+            enabled=(prop_mode == "propeller"),
             diameter_m=diam,
             pitch_m=float(self.sliders["prop_pitch"].value),
             num_blades=int(self.combo_prop_blades.currentText() or "2"),
@@ -949,6 +1387,24 @@ class PropertiesEditor(QFrame):
             esc_mass_kg=float(self.sliders["esc_mass"].value),
             ground_clearance_min_m=float(self.sliders["prop_ground_clearance"].value),
         )
+
+        jet_sub: Any = self.combo_jet_subtype.currentText() or "micro_turbine"
+        job.jet = JetConfig(
+            enabled=(prop_mode == "jet"),
+            subtype=jet_sub,
+            thrust_static_n=float(self.sliders["jet_thrust"].value),
+            exhaust_diameter_m=float(self.sliders["jet_exhaust_diam"].value),
+            inlet_diameter_m=float(self.sliders["jet_inlet_diam"].value),
+            nacelle_length_m=float(self.sliders["jet_nacelle_len"].value),
+            tsfc_kg_per_ns=float(self.sliders["jet_tsfc"].value),
+            fuel_mass_kg=float(self.sliders["jet_fuel_mass"].value),
+            edf_efficiency=float(self.sliders["jet_edf_efficiency"].value),
+            dry_mass_kg=float(self.sliders["jet_dry_mass"].value),
+            x_offset_m=float(self.sliders["jet_x_offset"].value),
+            z_offset_m=float(self.sliders["jet_z_offset"].value),
+            thrust_tilt_deg=float(self.sliders["jet_tilt"].value),
+        )
+        job.set_propulsion_mode(prop_mode)
 
         job.mass_breakdown.enabled = bool(self.chk_mass_breakdown.isChecked())
         job.mass_breakdown.battery.mass_kg = max(0.01, float(self.sliders["battery_mass_kg"].value))
@@ -980,22 +1436,75 @@ class PropertiesEditor(QFrame):
         self._job = job
         self._refresh_derived_readouts()
 
+    def _compute_live_mass_cg(self, pf: Any) -> tuple[float, float]:
+        """Compute total mass and longitudinal CG seamlessly across pre-merge and post-merge backends."""
+        job = self._job
+        sig_params = inspect.signature(compute_mass_and_cg).parameters
+        active_prop = job.propeller if job.active_propulsion_mode == "propeller" else None
+        active_jet = job.jet if job.active_propulsion_mode == "jet" else None
+
+        if "tail" in sig_params or "jet" in sig_params:
+            kwargs: dict[str, Any] = {"propeller": active_prop}
+            if "tail" in sig_params:
+                kwargs["tail"] = job.tail
+            if "jet" in sig_params:
+                kwargs["jet"] = active_jet
+            mb = compute_mass_and_cg(pf, job.fins, job.mission, **kwargs)
+            return float(mb.total_mass), float(mb.x_cg)
+
+        mb = compute_mass_and_cg(pf, job.fins, job.mission, propeller=active_prop)
+        total_m = float(mb.total_mass)
+        mx = total_m * float(mb.x_cg)
+
+        if job.tail.enabled:
+            t_props = job.tail.mass_properties(pf)
+            m_tail = float(t_props["mass_kg"])
+            total_m += m_tail
+            mx += m_tail * float(t_props["x_cg_m"])
+            if job.fins.enabled and job.fins.is_single and job.tail.mount_fins_on_tail:
+                f_no_tail = job.fins.mass_properties(pf, job.mission.areal_structural_density)
+                f_tail = job.fins.mass_properties(
+                    pf, job.mission.areal_structural_density, tail=job.tail
+                )
+                mx += float(f_tail["mass_total_kg"]) * (
+                    float(f_tail["x_cg_fin_m"]) - float(f_no_tail["x_cg_fin_m"])
+                )
+
+        if active_jet is not None and active_jet.enabled:
+            for comp in active_jet.components(pf, tail=job.tail):
+                total_m += float(comp.mass_kg)
+                mx += float(comp.mass_kg) * float(comp.x_m)
+
+        x_cg = mx / max(total_m, 1e-9)
+        return float(total_m), float(x_cg)
+
     def _refresh_derived_readouts(self) -> None:
         t_c, rho = _isa_atmosphere(self._job.mission.altitude_m)
         self.lbl_isa_info.setText(f"ISA : {t_c:.1f} °C | ρ = {rho:.3f} kg/m³")
 
+        if self._job.jet.enabled:
+            ve = self._job.jet.effective_exhaust_velocity_ms(rho)
+            t_net = self._job.jet.available_thrust_n(self._job.mission.v_cruise, rho)
+            mdot = self._job.jet.static_mass_flow_kg_s(rho)
+            self.lbl_jet_perf.setText(f"V_e = {ve:.0f} m/s | ṁ = {mdot:.3f} kg/s | T_net = {t_net:.1f} N")
+        else:
+            self.lbl_jet_perf.setText("Réacteur : inactif")
+
         try:
             pf = planform(decode(self._job.start(), self._job.param_mode))
-            mb = compute_mass_and_cg(
-                pf,
-                self._job.fins,
-                self._job.mission,
-                propeller=self._job.propeller,
-            )
+            if self._job.tail.enabled:
+                tp = self._job.tail.mass_properties(pf)
+                self.lbl_tail_mass.setText(
+                    f"Queue : {tp['mass_kg'] * 1e3:.0f} g | f = {self._job.tail.fineness_ratio():.1f}"
+                )
+            else:
+                self.lbl_tail_mass.setText("Queue : inactive")
+
+            total_mass, x_cg = self._compute_live_mass_cg(pf)
             x_np_est = float(pf.x_mac_le + 0.25 * pf.mac)
-            sm_pct = float((x_np_est - mb.x_cg) / max(pf.mac, 1e-6) * 100.0)
-            self.lbl_total_mass.setText(f"Masse totale : {mb.total_mass:.3f} kg")
-            self.lbl_xcg.setText(f"Centre de gravité X_cg : {mb.x_cg * 1e3:.1f} mm")
+            sm_pct = float((x_np_est - x_cg) / max(pf.mac, 1e-6) * 100.0)
+            self.lbl_total_mass.setText(f"Masse totale : {total_mass:.3f} kg")
+            self.lbl_xcg.setText(f"Centre de gravité X_cg : {x_cg * 1e3:.1f} mm")
             color = "#6BBF4E" if 3.0 <= sm_pct <= 8.0 else ("#E87D0D" if 0.0 <= sm_pct <= 12.0 else "#E05252")
             self.lbl_static_margin.setText(f"Marge statique SM : {sm_pct:.2f} %")
             self.lbl_static_margin.setStyleSheet(

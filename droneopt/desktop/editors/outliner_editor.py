@@ -51,8 +51,10 @@ OUTLINER_COLLECTIONS_SPEC: tuple[tuple[str, str, str, str, tuple[tuple[str, str,
         "propulsion",
         "fa5s.folder",
         (
+            ("tail_cone", "Cône / Poutre de Queue", "propulsion", "fa5s.rocket"),
             ("prop_hub", "Cône de queue & Moyeu", "propulsion", "fa5s.cube"),
             ("prop_blades", "Pales d'Hélice", "propulsion", "fa5s.fan"),
+            ("jet_nacelle", "Nacelle & Tuyère Réacteur", "propulsion", "fa5s.fire"),
             ("actuator_disk", "Disque Actuateur CFD", "propulsion", "fa5s.wind"),
         ),
     ),
@@ -196,11 +198,12 @@ class OutlinerEditor(QFrame):
                 self._items_by_key[col_key] = col_item
 
                 for ch_key, ch_label, ch_ctx, ch_icon in children:
+                    dyn_label = self._resolve_item_label(ch_key, ch_label, self._job)
                     vis_ch = prev_vis.get(ch_key, True)
                     wire_ch = prev_wire.get(ch_key, False)
                     ch_item = self._make_tree_item(
                         key=ch_key,
-                        label=ch_label,
+                        label=dyn_label,
                         context=ch_ctx,
                         icon_name=ch_icon,
                         visible=vis_ch,
@@ -212,6 +215,27 @@ class OutlinerEditor(QFrame):
                 col_item.setExpanded(True)
         finally:
             self.tree.blockSignals(False)
+
+    @staticmethod
+    def _resolve_item_label(item_key: str, base_label: str, job: JobConfig) -> str:
+        """Compute dynamic Outliner item label reflecting fin, tail, and propulsion states."""
+        if item_key == "fins":
+            if not job.fins.enabled:
+                return "Dérives & Empennages (Aucune)"
+            if job.fins.is_twin:
+                return "Dérives & Empennages (Double)"
+            return "Dérives & Empennages (Simple)"
+        if item_key == "tail_cone":
+            if not job.tail.enabled:
+                return "Cône / Poutre de Queue"
+            style_tag = "Poutre" if job.tail.style == "boom_pod" else "Cône"
+            return f"Cône / Poutre de Queue ({style_tag})"
+        if item_key == "jet_nacelle":
+            if job.active_propulsion_mode != "jet":
+                return "Nacelle & Tuyère Réacteur"
+            sub_tag = "EDF" if job.jet.subtype == "edf" else "Turbine"
+            return f"Nacelle & Tuyère Réacteur ({sub_tag})"
+        return base_label
 
     def _make_tree_item(
         self,
@@ -316,23 +340,30 @@ class OutlinerEditor(QFrame):
         self._apply_visibility_to_item(item, new_vis)
         return new_vis
 
+    def _apply_wireframe_to_item(self, item: QTreeWidgetItem, wireframe: bool) -> None:
+        """Apply wireframe state to item, bound actor, and child items recursively."""
+        vis = bool(item.data(0, ROLE_VISIBLE))
+        self._refresh_item_action_columns(item, visible=vis, wireframe=bool(wireframe))
+        key = str(item.data(0, ROLE_KEY))
+        actor = self._bound_actors.get(key)
+        if actor is not None and hasattr(actor, "GetProperty"):
+            prop = actor.GetProperty()
+            if wireframe and hasattr(prop, "SetRepresentationToWireframe"):
+                prop.SetRepresentationToWireframe()
+            elif not wireframe and hasattr(prop, "SetRepresentationToSurface"):
+                prop.SetRepresentationToSurface()
+        self.wireframeToggled.emit(key, bool(wireframe))
+
+        for idx in range(item.childCount()):
+            self._apply_wireframe_to_item(item.child(idx), wireframe)
+
     def toggle_item_wireframe(self, key_or_label: str) -> bool:
         """Toggle the local wireframe/X-Ray column state on an item."""
         item = self.find_item(key_or_label)
         if item is None:
             raise KeyError(f"Élément Outliner introuvable : {key_or_label!r}")
         new_wire = not bool(item.data(0, ROLE_WIREFRAME))
-        vis = bool(item.data(0, ROLE_VISIBLE))
-        self._refresh_item_action_columns(item, visible=vis, wireframe=new_wire)
-        key = str(item.data(0, ROLE_KEY))
-        actor = self._bound_actors.get(key)
-        if actor is not None and hasattr(actor, "GetProperty"):
-            prop = actor.GetProperty()
-            if new_wire and hasattr(prop, "SetRepresentationToWireframe"):
-                prop.SetRepresentationToWireframe()
-            elif not new_wire and hasattr(prop, "SetRepresentationToSurface"):
-                prop.SetRepresentationToSurface()
-        self.wireframeToggled.emit(key, new_wire)
+        self._apply_wireframe_to_item(item, new_wire)
         return new_wire
 
     def select_item(self, key_or_label: str) -> QTreeWidgetItem | None:

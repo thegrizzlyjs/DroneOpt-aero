@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import math
 import os
 import subprocess
@@ -189,16 +190,122 @@ class _WinFileTime(ctypes.Structure):
     ]
 
 
+class _MacOSProcBSDInfo(ctypes.Structure):
+    """Mach/BSD ``proc_bsdinfo`` layout for parent-child process tree traversal."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+class _MacOSProcTaskInfo(ctypes.Structure):
+    """Mach/BSD ``proc_taskinfo`` layout for per-process RSS and CPU time."""
+
+    _fields_ = [
+        ("pti_virtual_size", ctypes.c_uint64),
+        ("pti_resident_size", ctypes.c_uint64),
+        ("pti_total_user", ctypes.c_uint64),
+        ("pti_total_system", ctypes.c_uint64),
+        ("pti_threads_user", ctypes.c_uint64),
+        ("pti_threads_system", ctypes.c_uint64),
+        ("pti_policy", ctypes.c_int32),
+        ("pti_faults", ctypes.c_int32),
+        ("pti_pageins", ctypes.c_int32),
+        ("pti_cow_faults", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_int32),
+        ("pti_messages_received", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_int32),
+        ("pti_syscalls_unix", ctypes.c_int32),
+        ("pti_csw", ctypes.c_int32),
+        ("pti_threadnum", ctypes.c_int32),
+        ("pti_numrunning", ctypes.c_int32),
+        ("pti_priority", ctypes.c_int32),
+    ]
+
+
+class _MacOSProcTaskAllInfo(ctypes.Structure):
+    """Combined macOS ``proc_taskallinfo`` structure for ``PROC_PIDTASKALLINFO``."""
+
+    _fields_ = [("pbsd", _MacOSProcBSDInfo), ("ptinfo", _MacOSProcTaskInfo)]
+
+
+class _MacOSTimebaseInfo(ctypes.Structure):
+    """Mach ``mach_timebase_info_data_t`` converting Mach ticks to nanoseconds."""
+
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+class _WinProcessEntry32W(ctypes.Structure):
+    """Win32 ``PROCESSENTRY32W`` for recursive parent/child enumeration."""
+
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+class _WinProcessMemoryCounters(ctypes.Structure):
+    """Win32 ``PROCESS_MEMORY_COUNTERS`` layout for per-process WorkingSetSize."""
+
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
 class SystemTelemetrySampler:
-    """Non-blocking cross-platform CPU and RAM usage sampler (zero subprocesses, optional psutil)."""
+    """Non-blocking cross-platform CPU and RAM sampler covering system and full solver process tree."""
 
     def __init__(self) -> None:
-        """Initialize delta counters and lazy OS library handles."""
+        """Initialize delta counters, process-tree cache, and lazy OS library handles."""
         self._prev_cpu_ticks: tuple[int, int] | None = None
+        self._prev_proc_cpu_s: dict[int, tuple[float, float]] = {}
+        self._psutil_proc_cache: dict[tuple[int, float], Any] = {}
         self._psutil: Any = None
         self._psutil_checked: bool = False
         self._darwin_libc: Any = None
         self._darwin_checked: bool = False
+        self._darwin_timebase_ns: float = 1.0
+        # Prime initial delta counters non-blockingly so first timer tick has valid deltas
+        self._prev_cpu_ticks = self._read_cpu_ticks()
+        self._sample_process_tree()
 
     def _get_psutil(self) -> Any:
         """Return optional ``psutil`` module if installed, caching lookup."""
@@ -214,7 +321,7 @@ class SystemTelemetrySampler:
         return self._psutil
 
     def _get_darwin_libc(self) -> Any:
-        """Return cached macOS ``libSystem`` CDLL handle with Mach signatures configured."""
+        """Return cached macOS ``libSystem`` CDLL handle with Mach and libproc signatures configured."""
         if not self._darwin_checked:
             self._darwin_checked = True
             if sys.platform == "darwin":
@@ -243,10 +350,355 @@ class SystemTelemetrySampler:
                         ctypes.POINTER(ctypes.c_uint32),
                     ]
                     libc.task_info.restype = ctypes.c_int
+                    libc.mach_timebase_info.argtypes = [ctypes.c_void_p]
+                    libc.mach_timebase_info.restype = ctypes.c_int
+                    libc.proc_listchildpids.argtypes = [
+                        ctypes.c_int32,
+                        ctypes.c_void_p,
+                        ctypes.c_int32,
+                    ]
+                    libc.proc_listchildpids.restype = ctypes.c_int32
+                    libc.proc_pidinfo.argtypes = [
+                        ctypes.c_int32,
+                        ctypes.c_int32,
+                        ctypes.c_uint64,
+                        ctypes.c_void_p,
+                        ctypes.c_int32,
+                    ]
+                    libc.proc_pidinfo.restype = ctypes.c_int32
+                    tb = _MacOSTimebaseInfo()
+                    if libc.mach_timebase_info(ctypes.byref(tb)) == 0 and tb.denom > 0:
+                        self._darwin_timebase_ns = float(tb.numer) / float(tb.denom)
                     self._darwin_libc = libc
                 except Exception:  # noqa: BLE001
                     self._darwin_libc = None
         return self._darwin_libc
+
+    def _compute_proc_tree_cpu_pct(
+        self,
+        samples: list[tuple[int, float, float | None]],
+        now_wall: float,
+    ) -> float:
+        """Compute aggregate CPU% across process tree from cumulative (pid, cpu_s, start_epoch) samples."""
+        total_pct = 0.0
+        new_prev: dict[int, tuple[float, float]] = {}
+        max_pct = 100.0 * max(1, int(os.cpu_count() or 1))
+        now_epoch = time.time()
+        for pid, cpu_s, start_epoch in samples:
+            new_prev[pid] = (now_wall, cpu_s)
+            prev = self._prev_proc_cpu_s.get(pid)
+            if prev is not None:
+                dt = now_wall - prev[0]
+                if dt > 1e-4:
+                    d_cpu = max(0.0, cpu_s - prev[1])
+                    total_pct += min(max_pct, (d_cpu / dt) * 100.0)
+            elif start_epoch is not None and pid != os.getpid():
+                age_s = now_epoch - start_epoch
+                if 0.05 <= age_s <= 10.0:
+                    total_pct += min(max_pct, (max(0.0, cpu_s) / age_s) * 100.0)
+        self._prev_proc_cpu_s = new_prev
+        return float(total_pct)
+
+    def _sample_process_tree_psutil(self, psutil_mod: Any) -> dict[str, Any] | None:
+        """Measure Studio + recursive child processes via psutil without blocking."""
+        try:
+            root_pid = os.getpid()
+            root = psutil_mod.Process(root_pid)
+            procs = [root, *root.children(recursive=True)]
+        except Exception:  # noqa: BLE001
+            return None
+
+        now_wall = time.monotonic()
+        total_rss_bytes = 0
+        root_rss_bytes = 0
+        cpu_samples: list[tuple[int, float, float | None]] = []
+        child_names: list[str] = []
+        active_keys: set[tuple[int, float]] = set()
+
+        for proc in procs:
+            try:
+                pid = int(proc.pid)
+                ctime = float(proc.create_time())
+                key = (pid, ctime)
+                active_keys.add(key)
+                cached = self._psutil_proc_cache.get(key)
+                if cached is None:
+                    cached = proc
+                    self._psutil_proc_cache[key] = cached
+                mem = cached.memory_info()
+                rss = int(getattr(mem, "rss", 0))
+                total_rss_bytes += rss
+                if pid == root_pid:
+                    root_rss_bytes = rss
+                else:
+                    child_names.append(str(cached.name() or pid))
+                ctimes = cached.cpu_times()
+                cpu_s = float(getattr(ctimes, "user", 0.0) + getattr(ctimes, "system", 0.0))
+                cpu_samples.append((pid, cpu_s, ctime))
+            except Exception:  # noqa: BLE001
+                continue
+
+        for dead_key in [k for k in self._psutil_proc_cache if k not in active_keys]:
+            self._psutil_proc_cache.pop(dead_key, None)
+
+        tree_cpu_pct = self._compute_proc_tree_cpu_pct(cpu_samples, now_wall)
+        return {
+            "proc_rss_gb": float(root_rss_bytes) / (1024.0**3),
+            "tree_rss_gb": float(total_rss_bytes) / (1024.0**3),
+            "tree_cpu_pct": tree_cpu_pct,
+            "child_count": len(child_names),
+            "child_names": child_names,
+        }
+
+    def _sample_process_tree_darwin(self) -> dict[str, Any] | None:
+        """Measure Studio + recursive child processes on macOS via zero-subprocess libproc."""
+        libc = self._get_darwin_libc()
+        if libc is None:
+            return None
+
+        root_pid = os.getpid()
+        seen: set[int] = {root_pid}
+        queue: list[int] = [root_pid]
+        tree_pids: list[int] = []
+
+        while queue:
+            cur_pid = queue.pop(0)
+            tree_pids.append(cur_pid)
+            cap = 128
+            while True:
+                buf = (ctypes.c_int32 * cap)()
+                n_children = int(libc.proc_listchildpids(cur_pid, buf, ctypes.sizeof(buf)))
+                if n_children <= 0:
+                    break
+                if n_children >= cap and cap < 4096:
+                    cap *= 2
+                    continue
+                for idx in range(min(n_children, cap)):
+                    ch_pid = int(buf[idx])
+                    if ch_pid > 0 and ch_pid not in seen:
+                        seen.add(ch_pid)
+                        queue.append(ch_pid)
+                break
+
+        now_wall = time.monotonic()
+        total_rss_bytes = 0
+        root_rss_bytes = 0
+        cpu_samples: list[tuple[int, float, float | None]] = []
+        child_names: list[str] = []
+        tb_scale_s = self._darwin_timebase_ns * 1e-9
+
+        for pid in tree_pids:
+            info = _MacOSProcTaskAllInfo()
+            rc = int(libc.proc_pidinfo(pid, 2, 0, ctypes.byref(info), ctypes.sizeof(info)))
+            if rc <= 0:
+                continue
+            rss = int(info.ptinfo.pti_resident_size)
+            total_rss_bytes += rss
+            if pid == root_pid:
+                root_rss_bytes = rss
+            else:
+                raw_name = info.pbsd.pbi_name or info.pbsd.pbi_comm
+                name = raw_name.decode("utf-8", errors="replace").split("\x00", 1)[0].strip()
+                child_names.append(name or str(pid))
+            cpu_s = float(info.ptinfo.pti_total_user + info.ptinfo.pti_total_system) * tb_scale_s
+            start_ep = float(info.pbsd.pbi_start_tvsec) + float(info.pbsd.pbi_start_tvusec) * 1e-6
+            cpu_samples.append((pid, cpu_s, start_ep if start_ep > 0.0 else None))
+
+        if not cpu_samples:
+            return None
+        tree_cpu_pct = self._compute_proc_tree_cpu_pct(cpu_samples, now_wall)
+        return {
+            "proc_rss_gb": float(root_rss_bytes) / (1024.0**3),
+            "tree_rss_gb": float(total_rss_bytes) / (1024.0**3),
+            "tree_cpu_pct": tree_cpu_pct,
+            "child_count": len(child_names),
+            "child_names": child_names,
+        }
+
+    def _sample_process_tree_linux(self) -> dict[str, Any] | None:
+        """Measure Studio + recursive child processes on Linux via ``/proc``."""
+        proc_root = Path("/proc")
+        if not proc_root.is_dir():
+            return None
+        try:
+            page_size = int(os.sysconf("SC_PAGE_SIZE"))
+            clk_tck = float(max(1, int(os.sysconf("SC_CLK_TCK"))))
+        except (ValueError, OSError):
+            return None
+
+        children_by_ppid: dict[int, list[int]] = {}
+        proc_stats: dict[int, tuple[str, float, int]] = {}
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_txt = (entry / "stat").read_text(encoding="ascii", errors="ignore")
+                lp = stat_txt.find("(")
+                rp = stat_txt.rfind(")")
+                if lp < 0 or rp <= lp:
+                    continue
+                comm = stat_txt[lp + 1 : rp]
+                rest = stat_txt[rp + 2 :].split()
+                if len(rest) <= 21:
+                    continue
+                ppid = int(rest[1])
+                utime = int(rest[11])
+                stime = int(rest[12])
+                rss_pages = int(rest[21])
+                children_by_ppid.setdefault(ppid, []).append(pid)
+                proc_stats[pid] = (comm, (utime + stime) / clk_tck, max(0, rss_pages) * page_size)
+            except OSError:
+                continue
+
+        root_pid = os.getpid()
+        if root_pid not in proc_stats:
+            return None
+
+        seen: set[int] = {root_pid}
+        queue: list[int] = [root_pid]
+        tree_pids: list[int] = []
+        while queue:
+            cur = queue.pop(0)
+            tree_pids.append(cur)
+            for ch in children_by_ppid.get(cur, ()):
+                if ch not in seen:
+                    seen.add(ch)
+                    queue.append(ch)
+
+        now_wall = time.monotonic()
+        total_rss = 0
+        root_rss = 0
+        cpu_samples: list[tuple[int, float, float | None]] = []
+        child_names: list[str] = []
+        for pid in tree_pids:
+            item = proc_stats.get(pid)
+            if item is None:
+                continue
+            comm, cpu_s, rss_b = item
+            total_rss += rss_b
+            if pid == root_pid:
+                root_rss = rss_b
+            else:
+                child_names.append(comm)
+            cpu_samples.append((pid, cpu_s, None))
+
+        return {
+            "proc_rss_gb": float(root_rss) / (1024.0**3),
+            "tree_rss_gb": float(total_rss) / (1024.0**3),
+            "tree_cpu_pct": self._compute_proc_tree_cpu_pct(cpu_samples, now_wall),
+            "child_count": len(child_names),
+            "child_names": child_names,
+        }
+
+    def _sample_process_tree_win32(self) -> dict[str, Any] | None:
+        """Measure Studio + recursive child processes on Windows via Win32 Toolhelp & PSAPI."""
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if snap in (0, -1):
+                return None
+            children_by_ppid: dict[int, list[int]] = {}
+            names_by_pid: dict[int, str] = {}
+            try:
+                entry = _WinProcessEntry32W()
+                entry.dwSize = ctypes.sizeof(entry)
+                ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+                while ok:
+                    pid = int(entry.th32ProcessID)
+                    ppid = int(entry.th32ParentProcessID)
+                    children_by_ppid.setdefault(ppid, []).append(pid)
+                    names_by_pid[pid] = str(entry.szExeFile)
+                    ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+            finally:
+                kernel32.CloseHandle(snap)
+
+            root_pid = os.getpid()
+            seen: set[int] = {root_pid}
+            queue: list[int] = [root_pid]
+            tree_pids: list[int] = []
+            while queue:
+                cur = queue.pop(0)
+                tree_pids.append(cur)
+                for ch in children_by_ppid.get(cur, ()):
+                    if ch not in seen:
+                        seen.add(ch)
+                        queue.append(ch)
+
+            now_wall = time.monotonic()
+            total_rss = 0
+            root_rss = 0
+            cpu_samples: list[tuple[int, float, float | None]] = []
+            child_names: list[str] = []
+            k32_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+            if k32_mem is None:
+                k32_mem = ctypes.windll.psapi.GetProcessMemoryInfo  # type: ignore[attr-defined]
+
+            for pid in tree_pids:
+                handle = kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    continue
+                try:
+                    pmc = _WinProcessMemoryCounters()
+                    pmc.cb = ctypes.sizeof(pmc)
+                    rss = int(pmc.WorkingSetSize) if k32_mem(handle, ctypes.byref(pmc), pmc.cb) else 0
+                    total_rss += rss
+                    if pid == root_pid:
+                        root_rss = rss
+                    else:
+                        child_names.append(names_by_pid.get(pid, str(pid)))
+                    c_ft, e_ft, k_ft, u_ft = _WinFileTime(), _WinFileTime(), _WinFileTime(), _WinFileTime()
+                    if kernel32.GetProcessTimes(
+                        handle, ctypes.byref(c_ft), ctypes.byref(e_ft), ctypes.byref(k_ft), ctypes.byref(u_ft)
+                    ):
+                        k_ticks = (k_ft.dwHighDateTime << 32) | k_ft.dwLowDateTime
+                        u_ticks = (u_ft.dwHighDateTime << 32) | u_ft.dwLowDateTime
+                        cpu_s = float(k_ticks + u_ticks) * 1e-7
+                        cpu_samples.append((pid, cpu_s, None))
+                finally:
+                    kernel32.CloseHandle(handle)
+
+            if not cpu_samples:
+                return None
+            return {
+                "proc_rss_gb": float(root_rss) / (1024.0**3),
+                "tree_rss_gb": float(total_rss) / (1024.0**3),
+                "tree_cpu_pct": self._compute_proc_tree_cpu_pct(cpu_samples, now_wall),
+                "child_count": len(child_names),
+                "child_names": child_names,
+            }
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _sample_process_tree(self) -> dict[str, Any]:
+        """Collect current process and all recursive child solver CPU/RAM usage without blocking."""
+        psutil_mod = self._get_psutil()
+        if psutil_mod is not None:
+            tree = self._sample_process_tree_psutil(psutil_mod)
+            if tree is not None:
+                return tree
+
+        if sys.platform == "darwin":
+            tree = self._sample_process_tree_darwin()
+            if tree is not None:
+                return tree
+        elif sys.platform.startswith("linux"):
+            tree = self._sample_process_tree_linux()
+            if tree is not None:
+                return tree
+        elif sys.platform.startswith("win"):
+            tree = self._sample_process_tree_win32()
+            if tree is not None:
+                return tree
+
+        rss_self = self._read_process_rss_gb()
+        return {
+            "proc_rss_gb": rss_self,
+            "tree_rss_gb": rss_self,
+            "tree_cpu_pct": None,
+            "child_count": 0,
+            "child_names": [],
+        }
 
     def _read_cpu_ticks(self) -> tuple[int, int] | None:
         """Return cumulative ``(busy_ticks, total_ticks)`` from native OS counters."""
@@ -375,11 +827,10 @@ class SystemTelemetrySampler:
             return None
 
     def sample(self) -> dict[str, Any]:
-        """Collect a non-blocking real-time CPU/RAM snapshot and formatted TopBar strings."""
+        """Collect a non-blocking real-time CPU/RAM snapshot across system and solver process tree."""
         cpu_pct: float | None = None
         ram_used_gb: float | None = None
         ram_total_gb: float | None = None
-        proc_rss_gb: float | None = None
 
         psutil_mod = self._get_psutil()
         if psutil_mod is not None:
@@ -388,9 +839,15 @@ class SystemTelemetrySampler:
                 vm = psutil_mod.virtual_memory()
                 ram_used_gb = float(vm.used) / (1024.0**3)
                 ram_total_gb = float(vm.total) / (1024.0**3)
-                proc_rss_gb = float(psutil_mod.Process().memory_info().rss) / (1024.0**3)
             except Exception:  # noqa: BLE001
                 pass
+
+        tree = self._sample_process_tree()
+        proc_rss_gb: float | None = tree.get("proc_rss_gb")
+        tree_rss_gb: float | None = tree.get("tree_rss_gb")
+        tree_cpu_pct: float | None = tree.get("tree_cpu_pct")
+        child_count: int = int(tree.get("child_count", 0))
+        child_names: list[str] = list(tree.get("child_names", []))
 
         if cpu_pct is None:
             ticks = self._read_cpu_ticks()
@@ -417,8 +874,22 @@ class SystemTelemetrySampler:
             ram_used_gb, ram_total_gb = self._read_system_memory_gb()
         if proc_rss_gb is None:
             proc_rss_gb = self._read_process_rss_gb()
+        if tree_rss_gb is None:
+            tree_rss_gb = proc_rss_gb
 
-        cpu_txt = f"CPU: {cpu_pct:.0f}%" if cpu_pct is not None and math.isfinite(cpu_pct) else "CPU: —"
+        if cpu_pct is not None and math.isfinite(cpu_pct):
+            if tree_cpu_pct is not None and math.isfinite(tree_cpu_pct):
+                if child_count > 0:
+                    cpu_txt = f"CPU: {cpu_pct:.0f}% (+{child_count}: {tree_cpu_pct:.0f}%)"
+                else:
+                    cpu_txt = f"CPU: {cpu_pct:.0f}% (App {tree_cpu_pct:.0f}%)"
+            else:
+                cpu_txt = f"CPU: {cpu_pct:.0f}%"
+        elif tree_cpu_pct is not None and math.isfinite(tree_cpu_pct):
+            cpu_txt = f"CPU: App {tree_cpu_pct:.0f}%"
+        else:
+            cpu_txt = "CPU: —"
+
         if (
             ram_used_gb is not None
             and ram_total_gb is not None
@@ -426,9 +897,12 @@ class SystemTelemetrySampler:
             and math.isfinite(ram_total_gb)
             and ram_total_gb > 0.0
         ):
-            ram_txt = f"RAM: {ram_used_gb:.1f}/{ram_total_gb:.0f}G"
-        elif proc_rss_gb is not None and math.isfinite(proc_rss_gb):
-            ram_txt = f"RAM: {proc_rss_gb:.2f}G"
+            if tree_rss_gb is not None and math.isfinite(tree_rss_gb):
+                ram_txt = f"RAM: {ram_used_gb:.1f}/{ram_total_gb:.0f}G (App {tree_rss_gb:.2f}G)"
+            else:
+                ram_txt = f"RAM: {ram_used_gb:.1f}/{ram_total_gb:.0f}G"
+        elif tree_rss_gb is not None and math.isfinite(tree_rss_gb):
+            ram_txt = f"RAM: {tree_rss_gb:.2f}G"
         else:
             ram_txt = "RAM: —"
 
@@ -437,8 +911,21 @@ class SystemTelemetrySampler:
             tooltip_parts.append(f"CPU système : {cpu_pct:.1f}%")
         if ram_used_gb is not None and ram_total_gb is not None:
             tooltip_parts.append(f"RAM système : {ram_used_gb:.2f} / {ram_total_gb:.1f} Go")
-        if proc_rss_gb is not None and math.isfinite(proc_rss_gb):
-            tooltip_parts.append(f"Processus Studio : {proc_rss_gb:.2f} Go")
+        if tree_rss_gb is not None and math.isfinite(tree_rss_gb):
+            tree_desc = f"Arborescence Studio (+{child_count} enfant(s))" if child_count > 0 else "Processus Studio"
+            if tree_cpu_pct is not None and math.isfinite(tree_cpu_pct):
+                tooltip_parts.append(f"{tree_desc} : CPU {tree_cpu_pct:.1f}% | RAM {tree_rss_gb:.2f} Go")
+            else:
+                tooltip_parts.append(f"{tree_desc} : RAM {tree_rss_gb:.2f} Go")
+        if child_names:
+            counts: dict[str, int] = {}
+            for cname in child_names:
+                counts[cname] = counts.get(cname, 0) + 1
+            summary = ", ".join(
+                f"{cname} (x{cnt})" if cnt > 1 else cname
+                for cname, cnt in sorted(counts.items())
+            )
+            tooltip_parts.append(f"Enfants actifs : {summary}")
         tooltip = " | ".join(tooltip_parts) if tooltip_parts else "Télémétrie système temps réel"
 
         return {
@@ -446,6 +933,10 @@ class SystemTelemetrySampler:
             "ram_used_gb": ram_used_gb,
             "ram_total_gb": ram_total_gb,
             "proc_rss_gb": proc_rss_gb,
+            "tree_cpu_pct": tree_cpu_pct,
+            "tree_rss_gb": tree_rss_gb,
+            "child_count": child_count,
+            "child_names": child_names,
             "text": f"{cpu_txt}  {ram_txt}",
             "tooltip": tooltip,
         }
@@ -882,13 +1373,18 @@ class ExportFabPanel(QFrame):
         try:
             design = decode(target.start(), target.param_mode)
             pf = planform(design)
-            mesh = build_fast_aircraft_preview_mesh(
-                design,
-                mission=target.mission,
-                winglets=target.winglets,
-                fins=target.fins,
-                propeller=target.propeller,
-            )
+            sig = inspect.signature(build_fast_aircraft_preview_mesh)
+            preview_kwargs: dict[str, Any] = {
+                "mission": target.mission,
+                "winglets": target.winglets,
+                "fins": target.fins,
+                "propeller": target.propeller if target.active_propulsion_mode == "propeller" else None,
+            }
+            if "tail" in sig.parameters:
+                preview_kwargs["tail"] = target.tail
+            if "jet" in sig.parameters:
+                preview_kwargs["jet"] = target.jet if target.active_propulsion_mode == "jet" else None
+            mesh = build_fast_aircraft_preview_mesh(design, **preview_kwargs)
             report = validate_mesh(mesh)
             te_mm = float(DEFAULT_MIN_TE_THICKNESS) * float(pf.c[0]) * 1e3
             vol = report.get("volume", float("nan"))
@@ -1411,7 +1907,7 @@ class StudioWorkspaceManager(QWidget):
         }
 
         self._telemetry_timer = QTimer(self)
-        self._telemetry_timer.setInterval(1500)
+        self._telemetry_timer.setInterval(1200)
         self._telemetry_timer.timeout.connect(self.top_bar.refresh_telemetry)
         self._telemetry_timer.start()
 
@@ -1671,7 +2167,13 @@ class StudioWorkspaceManager(QWidget):
             "wing_surfaces": getattr(self.viewport_studio, "main_surface_actor", None),
             "internal_structure": getattr(self.viewport_studio, "internal_spars_actor", None),
             "cg_markers": getattr(self.viewport_studio, "cg_actor", None),
-            "prop_blades": getattr(self.viewport_studio, "propeller_actor", None),
+            "winglets": getattr(self.viewport_studio, "winglets_actor", None),
+            "fins": getattr(self.viewport_studio, "fins_actor", None),
+            "tail_cone": getattr(self.viewport_studio, "tail_cone_actor", None),
+            "prop_hub": getattr(self.viewport_studio, "prop_hub_actor", None),
+            "prop_blades": getattr(self.viewport_studio, "prop_blades_actor", None)
+            or getattr(self.viewport_studio, "propeller_actor", None),
+            "jet_nacelle": getattr(self.viewport_studio, "jet_nacelle_actor", None),
         }
         actor = actor_map.get(item_key)
         if actor is not None and hasattr(actor, "SetVisibility"):
@@ -1681,6 +2183,10 @@ class StudioWorkspaceManager(QWidget):
                 plotter.render()
 
     def _on_outliner_wireframe_toggled(self, item_key: str, wireframe: bool) -> None:
+        wf_fn = getattr(self.viewport_studio, "set_actor_wireframe", None)
+        if callable(wf_fn):
+            wf_fn(item_key, bool(wireframe))
+            return
         main_actor = getattr(self.viewport_studio, "main_surface_actor", None)
         if item_key == "wing_surfaces" and main_actor is not None:
             prop = main_actor.GetProperty()

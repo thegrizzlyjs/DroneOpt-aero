@@ -69,6 +69,8 @@ class HudOverlayWidget(QFrame):
         self.lbl_ld = QLabel("L/D: —", self)
         self.lbl_probe_info = QLabel("", self)
         self.lbl_probe_info.setVisible(False)
+        self.lbl_probe_info.setWordWrap(True)
+        self.lbl_probe_info.setMaximumWidth(520)
         self.lbl_probe_info.setStyleSheet(
             "color: #E87D0D; font-family: 'JetBrains Mono', monospace; font-size: 10px;"
         )
@@ -141,6 +143,7 @@ class HudOverlayWidget(QFrame):
         clean = str(message).strip()
         self.lbl_probe_info.setText(clean)
         self.lbl_probe_info.setVisible(bool(clean))
+        self.lbl_probe_info.adjustSize()
         self.adjustSize()
 
     def to_text(self) -> str:

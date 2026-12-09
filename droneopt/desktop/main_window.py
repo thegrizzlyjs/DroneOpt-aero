@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtCore import Qt, QThreadPool, QTimer
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,8 +25,10 @@ import droneopt
 from droneopt.cfd_runner import SolverAvailability, detect_cfd_solvers
 from droneopt.config import (
     FinConfig,
+    JetConfig,
     JobConfig,
     PropellerConfig,
+    TailConfig,
     WingletConfig,
     decode,
     planform,
@@ -37,6 +39,7 @@ from .tabs import ExportTab, OptimizerTab, ParetoCfdTab, PostProc3DTab, ProjectT
 from .theme import apply_theme, badge_stylesheet
 from .viewport_3d import AerodynamicControlPanel, AerodynamicViewport3D, Viewport3DWidget
 from .workers import WorkerRunnable, WorkerSignals
+from .workspaces import SystemTelemetrySampler
 
 __all__ = [
     "AerodynamicControlPanel",
@@ -98,11 +101,28 @@ def _preset_pusher_twin_fins() -> JobConfig:
     return job
 
 
+def _preset_jet_tail_twin_fins() -> JobConfig:
+    """Build the 1.6 m micro-turbine jet + rear tail boom + twin vertical fins preset."""
+    job = JobConfig(
+        name="jet_tail_twin_fins",
+        tail=TailConfig(enabled=True, style="boom_pod", length_m=0.35, mount_fins_on_tail=True),
+        jet=JetConfig(enabled=True, subtype="micro_turbine", thrust_static_n=18.0),
+        fins=FinConfig(enabled=True, layout="twin", span_fraction=0.35, cant_deg=15.0),
+    )
+    job.set_propulsion_mode("jet")
+    lo_s, hi_s, _, fr_s = job.bounds_for("span")
+    lo_r, hi_r, _, fr_r = job.bounds_for("reflex")
+    job.bounds["span"] = [lo_s, hi_s, 1.6, fr_s]
+    job.bounds["reflex"] = [lo_r, hi_r, 1.4, fr_r]
+    return job
+
+
 DRONE_PRESETS: dict[str, Callable[[], JobConfig]] = {
     "Aile Standard Équilibrée (1.6 m)": _preset_standard,
     "Reconnaissance Compacte (1.2 m)": _preset_compact_recon,
     "Longue Endurance (2.0 m)": _preset_long_endurance,
     "Propulsion Arrière & Double Dérive (1.5 m)": _preset_pusher_twin_fins,
+    "Micro-Réacteur & Queue Double Dérive (1.6 m)": _preset_jet_tail_twin_fins,
 }
 
 
@@ -210,6 +230,13 @@ class DroneOptMainWindow(QMainWindow):
         apply_theme(app if app is not None else self, dark_mode=self._dark_mode)
 
         self._build_ui(preset_names)
+        self._telemetry_sampler = SystemTelemetrySampler()
+        self.last_telemetry_snapshot: dict[str, Any] = {}
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setInterval(1200)
+        self._telemetry_timer.timeout.connect(self.refresh_telemetry)
+        self.refresh_telemetry()
+        self._telemetry_timer.start()
         self.apply_solver_availability(solver_availability)
         self._apply_preset(preset_names[0])
 
@@ -318,6 +345,12 @@ class DroneOptMainWindow(QMainWindow):
         )
         for badge in self.kpi_badges:
             header_layout.addWidget(badge)
+
+        self.lbl_system_telemetry = QLabel("CPU: —  RAM: —", self.header_bar)
+        self.lbl_system_telemetry.setObjectName("MainHeaderSystemTelemetry")
+        self.lbl_system_telemetry.setProperty("muted", True)
+        self.lbl_system_telemetry.setStyleSheet("font-size: 11px; padding: 0px 4px;")
+        header_layout.addWidget(self.lbl_system_telemetry)
 
         self.theme_toggle_btn = QPushButton(self._theme_button_text(), self.header_bar)
         self.theme_toggle_btn.setObjectName("ThemeToggleButton")
@@ -452,17 +485,27 @@ class DroneOptMainWindow(QMainWindow):
         self.export_tab.set_context_data(mass_summary=summary)
 
     def _sync_propeller_camera_focus(self) -> None:
-        """Align the rear-propeller camera target with the active airframe trailing edge and prop plane."""
+        """Align rear propulsion camera target with trailing edge, tail boom, and propeller/jet plane."""
         try:
             pf = planform(decode(self.job.start(), self.job.param_mode))
             x_te_root = float(pf.x_le[0]) + float(pf.c[0])
         except Exception:  # noqa: BLE001
             _, _, c0, _ = self.job.bounds_for("c0")
             x_te_root = float(c0)
+        tail = getattr(self.job, "tail", None)
+        tail_ext = float(tail.length_m) if (tail is not None and tail.enabled) else 0.0
+        tail_z = float(tail.z_offset_m) if (tail is not None and tail.enabled) else 0.0
+        mode = getattr(self.job, "active_propulsion_mode", "none")
+        if mode == "jet":
+            jet = getattr(self.job, "jet", None)
+            x_off = float(jet.x_offset_m) if jet is not None else 0.0
+            z_off = float(jet.z_offset_m) if jet is not None else 0.0
+            self.viewport_3d.propeller_focus_xyz = (x_te_root + tail_ext + x_off, 0.0, tail_z + z_off)
+            return
         prop = getattr(self.job, "propeller", None)
         x_clear = float(prop.x_clearance_m) if prop is not None else 0.03
         z_off = float(prop.z_offset_m) if prop is not None else 0.0
-        self.viewport_3d.propeller_focus_xyz = (x_te_root + x_clear, 0.0, z_off)
+        self.viewport_3d.propeller_focus_xyz = (x_te_root + tail_ext + x_clear, 0.0, tail_z + z_off)
 
     def update_kpi_badges(
         self,
@@ -544,8 +587,19 @@ class DroneOptMainWindow(QMainWindow):
         if stacktrace:
             self.append_log(stacktrace.rstrip())
 
+    def refresh_telemetry(self) -> str:
+        """Refresh real-time system and process-tree CPU/RAM readout in the header bar."""
+        snapshot = self._telemetry_sampler.sample()
+        self.last_telemetry_snapshot = snapshot
+        text = str(snapshot["text"])
+        self.lbl_system_telemetry.setText(text)
+        self.lbl_system_telemetry.setToolTip(str(snapshot["tooltip"]))
+        return text
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        """Cleanly close the 3D viewports and await short worker teardown before exit."""
+        """Cleanly stop telemetry timers, close 3D viewports, and await short worker teardown before exit."""
+        if hasattr(self, "_telemetry_timer") and self._telemetry_timer.isActive():
+            self._telemetry_timer.stop()
         self.project_tab.close_resources()
         self.postproc_3d_tab.close_resources()
         self.viewport_3d.close_plotter()
