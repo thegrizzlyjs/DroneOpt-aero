@@ -355,7 +355,9 @@ class OutlinerEditor(QFrame):
         self.wireframeToggled.emit(key, bool(wireframe))
 
         for idx in range(item.childCount()):
-            self._apply_wireframe_to_item(item.child(idx), wireframe)
+            child = item.child(idx)
+            if child is not None:
+                self._apply_wireframe_to_item(child, wireframe)
 
     def toggle_item_wireframe(self, key_or_label: str) -> bool:
         """Toggle the local wireframe/X-Ray column state on an item."""
@@ -384,7 +386,9 @@ class OutlinerEditor(QFrame):
         self.visibilityChanged.emit(key, bool(visible))
 
         for idx in range(item.childCount()):
-            self._apply_visibility_to_item(item.child(idx), visible)
+            child = item.child(idx)
+            if child is not None:
+                self._apply_visibility_to_item(child, visible)
 
     def _on_item_clicked(self, item: QTreeWidgetItem, column: int) -> None:
         if column == 1:

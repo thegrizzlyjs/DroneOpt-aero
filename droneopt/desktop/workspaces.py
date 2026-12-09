@@ -2259,6 +2259,8 @@ class StudioWorkspaceManager(QWidget):
         # Avoid QStackedWidget inactive-page minimumSizeHint clamping narrow panes (e.g. 88% / 12%)
         for idx in range(self.right_stack.count()):
             page = self.right_stack.widget(idx)
+            if page is None:
+                continue
             if idx == self.right_stack.currentIndex():
                 page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
             else:
