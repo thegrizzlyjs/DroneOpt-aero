@@ -1,0 +1,8 @@
+{
+  "design_id": "#001",
+  "status": "FAILED",
+  "converged": false,
+  "cauchy_converged": false,
+  "error_message": "RuntimeError: Incohérence marqueurs SU2 (.cfg vs .su2) — marqueur(s) manquant(s) ou vide(s) : actdisk_rim (marqueurs présents dans le maillage : {'WALL': 2860, 'FARFIELD': 538, 'actdisk_inlet': 569, 'actdisk_outlet': 561}).",
+  "execution_time_sec": 15.8904287815094
+}

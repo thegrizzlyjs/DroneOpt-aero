@@ -1,0 +1,22 @@
+[
+  {
+    "candidate_index": 0,
+    "design_id": "design_actuel",
+    "folder_path": "runs/studio-cfd-20261209-153510/design_cfd_01",
+    "status": "SUCCESS",
+    "error_message": null,
+    "cl_vlm": 0.4413931806545832,
+    "cd_vlm": 0.026448808463211036,
+    "ld_vlm": 16.688584715207075,
+    "cl_cfd": 0.2291433541,
+    "cd_cfd": 0.009346816483,
+    "ld_cfd": 24.51565776612456,
+    "cmy_cfd": -0.03774540049,
+    "delta_cl_pct": -48.0863402193523,
+    "delta_cd_pct": -64.66072754846044,
+    "delta_ld_pct": 46.9007599175576,
+    "cauchy_converged": true,
+    "iterations_completed": 391,
+    "execution_time_sec": 30.132210969924927
+  }
+]

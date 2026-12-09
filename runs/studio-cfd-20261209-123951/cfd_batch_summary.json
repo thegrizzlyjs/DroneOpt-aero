@@ -1,0 +1,22 @@
+[
+  {
+    "candidate_index": 0,
+    "design_id": "design_actuel",
+    "folder_path": "runs/studio-cfd-20261209-123951/design_cfd_01",
+    "status": "FAILED",
+    "error_message": "RuntimeError: SU2_CFD s'est terminé avec le code d'erreur 1. (  Errorcode: 1 | NOTE: invoking MPI_ABORT causes Open MPI to kill all MPI processes. | You may or may not see output from other processes, depending on | exactly when Open MPI kills them. | --------------------------------------------------------------------------)",
+    "cl_vlm": 0.4413931806545832,
+    "cd_vlm": 0.026448808463211036,
+    "ld_vlm": 16.688584715207075,
+    "cl_cfd": null,
+    "cd_cfd": null,
+    "ld_cfd": null,
+    "cmy_cfd": null,
+    "delta_cl_pct": null,
+    "delta_cd_pct": null,
+    "delta_ld_pct": null,
+    "cauchy_converged": false,
+    "iterations_completed": 0,
+    "execution_time_sec": 29.17080593109131
+  }
+]

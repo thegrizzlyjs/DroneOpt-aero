@@ -1,0 +1,357 @@
+
+-------------------------------------------------------------------------
+|    ___ _   _ ___                                                      |
+|   / __| | | |_  )   Release 8.6.0 "Harrier"                           |
+|   \__ \ |_| |/ /                                                      |
+|   |___/\___//___|   Suite (Computational Fluid Dynamics Code)         |
+|                                                                       |
+-------------------------------------------------------------------------
+| SU2 Project Website: https://su2code.github.io                        |
+|                                                                       |
+| The SU2 Project is maintained by the SU2 Foundation                   |
+| (http://su2foundation.org)                                            |
+-------------------------------------------------------------------------
+| Copyright 2012-2026, SU2 Contributors                                 |
+|                                                                       |
+| SU2 is free software; you can redistribute it and/or                  |
+| modify it under the terms of the GNU Lesser General Public            |
+| License as published by the Free Software Foundation; either          |
+| version 2.1 of the License, or (at your option) any later version.    |
+|                                                                       |
+| SU2 is distributed in the hope that it will be useful,                |
+| but WITHOUT ANY WARRANTY; without even the implied warranty of        |
+| MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU      |
+| Lesser General Public License for more details.                       |
+|                                                                       |
+| You should have received a copy of the GNU Lesser General Public      |
+| License along with SU2. If not, see <http://www.gnu.org/licenses/>.   |
+-------------------------------------------------------------------------
+
+Parsing config file for zone 0
+
+----------------- Physical Case Definition ( Zone 0 ) -------------------
+Compressible RANS equations.
+Turbulence model: Menter's k-omega SST-2003m with no production modification
+using default hard coded lower limit clipping.
+Hybrid RANS/LES: No Hybrid RANS/LES
+Mach number: 0.047071.
+Angle of attack (AoA): 3 deg, and angle of sideslip (AoS): 0 deg.
+Reynolds number: 289621. Reference length 0.266495.
+No restart solution, use the values at infinity (freestream).
+Dimensional simulation.
+The reference area is 0.400841 m^2.
+The semi-span will be computed using the max y(3D) value.
+The reference length is 0.266495 m.
+Reference origin for moment evaluation is (0.182476, 0, 0).
+Surface(s) where the force coefficients are evaluated: WALL.
+
+Surface(s) plotted in the output file: WALL.
+Input mesh file name: geometry/volume_mesh.su2
+
+--------------- Space Numerical Integration ( Zone 0 ) ------------------
+Roe (with entropy fix = 0.001) solver for the flow inviscid terms.
+Roe with DDES's FD low-dissipation function.
+Second order integration in space, with slope limiter.
+Venkatakrishnan slope-limiting method, with constant: 0.05.
+The reference element size is: 1. 
+Scalar upwind solver for the turbulence model.
+First order integration in space.
+Average of gradients with correction (viscous flow terms).
+Average of gradients with correction (viscous turbulence terms).
+Gradient for upwind reconstruction: inverse-distance weighted Least-Squares.
+Gradient for viscous and source terms: inverse-distance weighted Least-Squares.
+
+--------------- Time Numerical Integration  ( Zone 0 ) ------------------
+Local time stepping (steady state simulation).
+Euler implicit method for the flow equations.
+FGMRES is used for solving the linear system.
+Using ILU(0) preconditioning.
+Convergence criteria of the linear solver: 1e-06.
+Max number of linear iterations: 10.
+CFL adaptation. Factor down: 0.5, factor up: 1.1,
+                lower limit: 0.5, upper limit: 10,
+                acceptable linear residual: 0.001'
+                starting iteration: 0.
+Courant-Friedrichs-Lewy number:        2
+Euler implicit time integration for the turbulence model.
+
+------------------ Convergence Criteria  ( Zone 0 ) ---------------------
+Maximum number of solver subiterations: 800.
+Begin convergence monitoring at iteration 10.
+Residual minimum value: 1e-14.
+Cauchy series min. value: 0.0001.
+Number of Cauchy elements: 100.
+Begin windowed time average at iteration 0.
+
+-------------------- Output Information ( Zone 0 ) ----------------------
+File writing frequency: 
++------------------------------------+
+|                     File| Frequency|
++------------------------------------+
+|                  RESTART|       250|
+|                 PARAVIEW|       250|
+|         SURFACE_PARAVIEW|       250|
++------------------------------------+
+Writing the convergence history file every 1 inner iterations.
+Writing the screen convergence history every 1 inner iterations.
+The tabular file format is CSV (.csv).
+Convergence history file name: results/history.
+Forces breakdown file name: forces_breakdown.dat.
+Surface file name: results/surface_flow.
+Volume file name: results/flow.
+Restart file name: restart.
+
+------------- Config File Boundary Information ( Zone 0 ) ---------------
++-----------------------------------------------------------------------+
+|                        Marker Type|                        Marker Name|
++-----------------------------------------------------------------------+
+|                         Euler wall|                        actdisk_rim|
++-----------------------------------------------------------------------+
+|                          Far-field|                           FARFIELD|
++-----------------------------------------------------------------------+
+|                     Heat flux wall|                               WALL|
++-----------------------------------------------------------------------+
+|     Actuator disk (inlet) boundary|                      actdisk_inlet|
++-----------------------------------------------------------------------+
+|    Actuator disk (outlet) boundary|                     actdisk_outlet|
++-----------------------------------------------------------------------+
+
+-------------------- Output Preprocessing ( Zone 0 ) --------------------
+
+WARNING: SURFACE_PRESSURE_DROP can only be computed for at least 2 surfaces (outlet, inlet, ...)
+
+Screen output fields: INNER_ITER, RMS_DENSITY, RMS_TKE, LIFT, DRAG, MOMENT_Y
+History output group(s): ITER, RMS_RES, AERO_COEFF, CAUCHY
+Convergence field(s): DRAG
+Warning: No (valid) fields chosen for time convergence monitoring. Time convergence monitoring inactive.
+Volume output fields: COORDINATES, SOLUTION, PRIMITIVE
+
+------------------- Geometry Preprocessing ( Zone 0 ) -------------------
+Three dimensional problem.
+15550 grid points.
+90709 volume elements.
+5 surface markers.
+2188 boundary elements in index 0 (Marker = WALL).
+540 boundary elements in index 1 (Marker = FARFIELD).
+535 boundary elements in index 2 (Marker = actdisk_inlet).
+535 boundary elements in index 3 (Marker = actdisk_outlet).
+106 boundary elements in index 4 (Marker = actdisk_rim).
+90709 tetrahedra.
+Setting point connectivity.
+Renumbering points (Reverse Cuthill McKee Ordering).
+Recomputing point connectivity.
+Setting element connectivity.
+Checking the numerical grid orientation.
+All volume elements are correctly oriented.
+All surface elements are correctly oriented.
+Identifying edges and vertices.
+Setting the control volume structure.
+Volume of the computational grid: 30464.5.
+Searching for the closest normal neighbors to the surfaces.
+Storing a mapping from global to local point index.
+Compute the surface curvature.
+Max K: 34455.3. Mean K: 258. Standard deviation K: 1438.03.
+Computing mesh quality statistics for the dual control volumes.
++--------------------------------------------------------------+
+|           Mesh Quality Metric|        Minimum|        Maximum|
++--------------------------------------------------------------+
+|    Orthogonality Angle (deg.)|        5.69459|        83.8489|
+|     CV Face Area Aspect Ratio|        1.34881|        49286.8|
+|           CV Sub-Volume Ratio|              1|         622177|
+|                     CV Volume|    1.55683e-11|        384.866|
++--------------------------------------------------------------+
+Finding max control volume width.
+Semi-span length = 0.780792 m.
+Wetted area = 0.852754 m^2.
+Area projection in the x-plane = 0.0442559 m^2, y-plane = 0.0594493 m^2, z-plane = 0.384453 m^2.
+Max. coordinate in the x-direction = 0.684458 m, y-direction = 0.780792 m, z-direction = 0.165055 m.
+Min. coordinate in the x-direction = 0 m, y-direction = -0.780792 m, z-direction = -0.0191549 m.
+Set Actuator Disk inlet boundary conditions.
+The max distance between points is: 0.005.
+Set Actuator Disk outlet boundary conditions.
+The max distance between points is: 0.005.
+Computing wall distances.
+
+-------------------- Solver Preprocessing ( Zone 0 ) --------------------
+Viscous flow: Computing pressure using the ideal gas law
+based on the free-stream temperature and a density computed
+from the Reynolds number.
+Force coefficients computed using free-stream values.
+
+-- Models:
++------------------------------------------------------------------------------+
+|          Viscosity Model|        Conductivity Model|              Fluid Model|
++------------------------------------------------------------------------------+
+|               SUTHERLAND|          CONSTANT_PRANDTL|             STANDARD_AIR|
++------------------------------------------------------------------------------+
+-- Fluid properties:
++------------------------------------------------------------------------------+
+|                  Name|    Dim. value|    Ref. value|      Unit|Non-dim. value|
++------------------------------------------------------------------------------+
+|        Ref. Viscosity|     1.716e-05|             1|   N.s/m^2|     1.716e-05|
+|      Sutherland Temp.|        273.15|             1|         K|        273.15|
+|     Sutherland Const.|         110.4|             1|         K|         110.4|
++------------------------------------------------------------------------------+
+|        Prandtl (Lam.)|             -|             -|         -|          0.72|
+|       Prandtl (Turb.)|             -|             -|         -|           0.9|
++------------------------------------------------------------------------------+
+|          Gas Constant|       287.058|             1|  N.m/kg.K|       287.058|
+|      Spec. Heat Ratio|             -|             -|         -|           1.4|
++------------------------------------------------------------------------------+
+-- Initial and free-stream conditions:
++------------------------------------------------------------------------------+
+|                  Name|    Dim. value|    Ref. value|      Unit|Non-dim. value|
++------------------------------------------------------------------------------+
+|       Static Pressure|        100126|             1|        Pa|        100126|
+|               Density|       1.21322|             1|    kg/m^3|       1.21322|
+|           Temperature|         287.5|             1|         K|         287.5|
+|          Total Energy|        206451|             1|   m^2/s^2|        206451|
+|            Velocity-X|       15.9781|             1|       m/s|       15.9781|
+|            Velocity-Y|             0|             1|       m/s|             0|
+|            Velocity-Z|      0.837378|             1|       m/s|      0.837378|
+|    Velocity Magnitude|            16|             1|       m/s|            16|
++------------------------------------------------------------------------------+
+|             Viscosity|   1.78616e-05|             1|   N.s/m^2|   1.78616e-05|
+|          Conductivity|             -|             1|   W/m^2.K|             -|
+|     Turb. Kin. Energy|     0.0384002|             1|   m^2/s^2|     0.0384002|
+|     Spec. Dissipation|       2608.28|             1|       1/s|       2608.28|
++------------------------------------------------------------------------------+
+|           Mach Number|             -|             -|         -|      0.047071|
+|       Reynolds Number|             -|             -|         -|        289621|
++------------------------------------------------------------------------------+
+Initialize Jacobian structure (Navier-Stokes). MG level: 0.
+Initialize Jacobian structure (SST model).
+
+------------------- Numerics Preprocessing ( Zone 0 ) -------------------
+
+----------------- Integration Preprocessing ( Zone 0 ) ------------------
+
+------------------- Iteration Preprocessing ( Zone 0 ) ------------------
+Euler/Navier-Stokes/RANS fluid iteration.
+
+------------------------------ Begin Solver -----------------------------
+
+Simulation Run using the Single-zone Driver
+WARNING: SU2 was not compiled for an AVX-capable architecture. Performance could be better,
+         see https://su2code.github.io/docs_v7/Build-SU2-Linux-MacOS/#compiler-optimizations
++-----------------------------------------------------------------------------+
+|  Inner_Iter|    rms[Rho]|      rms[k]|          CL|          CD|         CMy|
++-----------------------------------------------------------------------------+
+|           0|   -3.179791|    2.262200|    1.712626|    0.509160|   -0.569091|
+
+------------------------ Actuator Disk properties -----------------------
+Actuator disk surfaces: actdisk_inlet, actdisk_outlet.
+CG (m): (0.34804, 0.00000, 0.00000). Area (m^2): 0.05055. Radius (m): 0.12685.
+
+Inlet Ave. P (Pa): 100048.07. Inlet Ave. Mach: 0.047.
+Outlet Ave. PT (Pa): 100279.49. Outlet Ave. TT (K): 287.63.
+Inlet min. PT/PTinf: 0.00. Inlet max. PT/PTinf: 1.00. Inlet Ave. PT/PTinf: 1.00
+Inlet mass flow (kg/s): 0.97. I/O diff.: -0.96%. MFR: 0.05.
+PT in/out ratio: 1.001. TT in/out ratio: 1.000.
+P in/out jump (Pa): 76.162. T in/out jump (K): 0.062.
+
+Prop. eff. (D-T.V/Shaft P): 18.2%. By-pass prop. eff. (NetT.V/Shaft P): 0.1%.
+Fan adiabatic eff.: 100.6%. Fan poly. eff.: 100.6%. Poly coeff. (n): 1.3966.
+
+Ram Drag (N): 15.5. Gross Thrust (N): -15.7.
+Open surfaces Thurst (N): -4.3. Open surfaces CT: 0.06839.
+Solid surfaces Drag (N): 36.0. Solid surfaces CD: 0.57755.
+Net Thrust (N): -0.14451. Net CT: 0.00232. Power (W): 2783.7.
+-------------------------------------------------------------------------
+
+|           1|   -2.845577|    1.869874|    2.536241|    1.006789|   -0.859276|
+|           2|   -2.897824|    1.529425|    3.163558|    1.393213|   -1.080197|
+|           3|   -2.984284|    1.233732|    3.587233|    1.604627|   -1.234740|
+|           4|   -3.083007|    0.974281|    3.796203|    1.637757|   -1.326388|
+|           5|   -3.126606|    0.743323|    3.771232|    1.522950|   -1.323142|
+|           6|   -3.107836|    0.534598|    3.574516|    1.308583|   -1.286911|
+|           7|   -3.092883|    0.343324|    3.228785|    1.046968|   -1.218801|
+|           8|   -3.073784|    0.165947|    2.733454|    0.777359|   -1.077233|
+|           9|   -3.020884|   -0.000169|    2.148816|    0.517709|   -0.890359|
+|          10|   -2.931951|   -0.157026|    1.491510|    0.275692|   -0.646835|
+|          11|   -2.798076|   -0.306229|    0.837368|    0.059405|   -0.402208|
+|          12|   -2.670239|   -0.449136|    0.227486|   -0.113036|   -0.166690|
+|          13|   -2.552699|   -0.586917|   -0.259579|   -0.228365|    0.021016|
+|          14|   -2.383315|   -0.720545|   -0.579768|   -0.279173|    0.150659|
+|          15|   -2.177761|   -0.850785|   -0.672069|   -0.276501|    0.213122|
+|          16|   -2.109764|   -0.978228|   -0.531986|   -0.232269|    0.194635|
+|          17|   -2.110952|   -1.103339|   -0.250990|   -0.170261|    0.107721|
+|          18|   -2.011197|   -1.225380|   -0.003086|   -0.115111|    0.001046|
+|          19|   -1.897306|   -1.336782|    0.162941|   -0.078615|   -0.086640|
+|          20|   -1.890941|   -1.439308|    0.189693|   -0.061707|   -0.131398|
+|          21|   -1.997408|   -1.534347|    0.115933|   -0.066622|   -0.116220|
+|          22|   -1.978483|   -1.622959|    0.001502|   -0.079949|   -0.075570|
+|          23|   -1.995937|   -1.706047|   -0.103210|   -0.095420|   -0.023512|
+|          24|   -1.995651|   -1.784417|   -0.157127|   -0.106812|    0.018419|
+|          25|   -2.105065|   -1.858765|   -0.123990|   -0.113171|    0.022789|
+|          26|   -2.162146|   -1.929507|   -0.057672|   -0.116942|    0.016018|
+|          27|   -2.148405|   -1.997022|    0.054090|   -0.120314|   -0.018424|
+|          28|   -2.198611|   -2.061603|    0.150825|   -0.124968|   -0.042490|
+|          29|   -2.253106|   -2.123656|    0.273711|   -0.139347|   -0.082768|
+|          30|   -2.272391|   -2.183511|    0.367400|   -0.161816|   -0.108558|
+|          31|   -2.271621|   -2.241373|    0.494251|   -0.195264|   -0.150661|
+|          32|   -2.268421|   -2.297375|    0.733151|   -0.230511|   -0.210307|
+|          33|   -2.343128|   -2.351682|    1.038746|   -0.240437|   -0.257713|
+|          34|   -2.373902|   -2.404408|    1.170378|   -0.203843|   -0.190753|
+|          35|   -2.373373|   -2.455574|    1.212797|   -0.142891|   -0.071136|
+|          36|   -2.316374|   -2.505015|    1.574519|   -0.119477|   -0.035785|
+|          37|   -2.236858|   -2.551837|    2.241891|   -0.136500|   -0.086302|
+|          38|   -2.209192|   -2.593664|    3.159429|   -0.205730|   -0.190014|
+|          39|   -2.212709|   -2.624476|    4.456274|   -0.356786|   -0.475221|
+
+------------------------ Actuator Disk properties -----------------------
+Actuator disk surfaces: actdisk_inlet, actdisk_outlet.
+CG (m): (0.34804, 0.00000, 0.00000). Area (m^2): 0.05055. Radius (m): 0.12685.
+
+Inlet Ave. P (Pa): 101383.27. Inlet Ave. Mach: 3.083.
+Outlet Ave. PT (Pa): -455828.01. Outlet Ave. TT (K): 216.98.
+Inlet min. PT/PTinf: 0.00. Inlet max. PT/PTinf: 643.43. Inlet Ave. PT/PTinf: 158.18
+Inlet mass flow (kg/s): 3.78. I/O diff.: 53.45%. MFR: 0.19.
+PT in/out ratio: -0.029. TT in/out ratio: 0.398.
+P in/out jump (Pa): 1362.448. T in/out jump (K): 41.474.
+
+Prop. eff. (D-T.V/Shaft P): 0.0%. By-pass prop. eff. (NetT.V/Shaft P): 0.1%.
+Fan adiabatic eff.: 0.0%. Fan poly. eff.: nan%. Poly coeff. (n): nan.
+
+Ram Drag (N): -60.5. Gross Thrust (N): -167.0.
+Open surfaces Thurst (N): 1522.9. Open surfaces CT: -24.46448.
+Solid surfaces Drag (N): -1545.1. Solid surfaces CD: -24.82127.
+Net Thrust (N): -227.45779. Net CT: 3.65406. Power (W): 2455053.0.
+-------------------------------------------------------------------------
+
+|          40|   -2.117652|   -2.635427|    5.535948|   -0.545804|   -0.853792|
+|          41|   -2.088415|   -2.608808|    6.616054|   -0.870849|   -1.404127|
+|          42|   -2.012388|   -2.548667|    7.611774|   -1.381914|   -2.211766|
+|          43|   -1.918818|   -2.444775|    7.937025|   -2.165444|   -3.361952|
+|          44|   -1.830420|   -2.267783|    7.771947|   -3.279716|   -5.109783|
+|          45|   -1.714672|   -2.047544|    7.309663|   -4.594349|   -7.142332|
+|          46|   -1.564817|   -1.843132|    8.260192|   -5.979743|   -9.036089|
+|          47|   -1.458497|   -1.653338|    8.913394|   -6.666629|   -9.722685|
+|          48|   -1.362252|   -1.524858|    9.589409|   -7.457073|  -10.004975|
+|          49|   -1.240479|   -1.373595|   10.114870|   -8.408295|   -9.801524|
+|          50|   -1.110068|   -1.244596|   10.123605|   -9.680723|   -9.154745|
+|          51|   -1.015446|   -1.138369|   10.363951|  -11.147125|   -8.519252|
+|          52|   -0.910162|   -1.008815|    8.574535|  -13.053031|   -8.391318|
+|          53|   -0.829498|   -0.860384|    7.353072|  -15.713573|  -10.345287|
+|          54|   -0.757466|   -0.684099|    7.701541|  -18.982967|  -13.534503|
+|          55|   -0.629007|   -0.455841|   12.653619|  -22.772374|  -16.809551|
+|          56|   -0.504503|   -0.191445|   18.724785|  -26.775357|  -17.765819|
+|          57|   -0.416511|    0.088116|   22.760756|  -31.519836|  -16.651239|
+|          58|   -0.335201|    0.347621|   23.331882|  -37.405801|  -15.853674|
+|          59|   -0.256938|    0.652036|   19.864354|  -41.157840|  -15.327977|
+|          60|   -0.142362|    0.938603|   15.157014|  -46.060918|  -15.784927|
+|          61|   -0.014111|    1.154048|   12.913029|  -52.215165|  -18.055613|
+|          62|    0.028196|    1.320091|   15.960389|  -59.058127|  -22.091813|
+|          63|    0.120500|    1.476968|   25.534858|  -66.235821|  -29.102578|
+|          64|    0.141140|    1.638382|   36.456682|  -73.575246|  -37.457703|
+|          65|    0.157572|    1.820996|   41.020024|  -82.345185|  -44.850510|
+|          66|    0.219793|    1.920644|   43.998026|  -93.737651|  -52.943904|
+|          67|    0.312929|    1.937375|   45.912559| -106.060876|  -60.847460|
+
+
+Error in "void CSolver::SetResidual_RMS(const CGeometry *, const CConfig *, bool)": 
+-------------------------------------------------------------------------
+SU2 has diverged (NaN detected).
+------------------------------ Error Exit -------------------------------
+
+

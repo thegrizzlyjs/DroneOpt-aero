@@ -1,0 +1,97 @@
+{
+  "config": {
+    "design_id": "design_cfd_03",
+    "v_inf_ms": 16.0,
+    "alpha_deg": 3.0,
+    "beta_deg": 0.0,
+    "altitude_m": 100.0,
+    "turbulence_intensity": 0.01,
+    "turbulent_viscosity_ratio": 1.0,
+    "max_iterations": 800,
+    "minimum_te_thickness": 0.002,
+    "dihedral_deg": 0.0,
+    "farfield_radius": 10.0,
+    "preferred_solver": "su2",
+    "n_procs": 1
+  },
+  "boundary_conditions": {
+    "u_inf_ms": 16.0,
+    "ux_ms": 15.978072556073181,
+    "uy_ms": -0.0,
+    "uz_ms": 0.8373752998871014,
+    "p_inf_pa": 100129.43769645515,
+    "t_inf_k": 287.5,
+    "rho_inf_kg_m3": 1.2132822337030038,
+    "mu_inf_pa_s": 1.786242253503729e-05,
+    "nu_inf_m2_s": 1.4722396849511426e-05,
+    "a_inf_ms": 339.9100358918518,
+    "mach": 0.047071278604703136,
+    "reynolds": 316228.776413518,
+    "k_inf_m2_s2": 0.038400000000000004,
+    "omega_inf_1_s": 2608.2709488485457,
+    "nut_inf_m2_s": 1.4722396849511426e-05,
+    "y_plus_1_m": 1.9171658187727577e-05
+  },
+  "reference": {
+    "s_ref_m2": 0.34509105579039506,
+    "c_ref_m": 0.2909778463497019,
+    "span_m": 1.2748819554253907,
+    "x_cg_m": 0.14601018082800765,
+    "x_te_root_m": 0.39498977863470325,
+    "thickness_ratio": 0.1008
+  },
+  "design": {
+    "span": 1.2748819554253907,
+    "chords": [
+      0.39498977863470325,
+      0.3214177062125786,
+      0.2957004891964633,
+      0.2023190856238431,
+      0.13161336064638315
+    ],
+    "sweeps": [
+      12.502706706661357,
+      24.174577787077062,
+      35.84644886749277,
+      47.51831994790848
+    ],
+    "twists": [
+      -0.0,
+      -0.257937752943527,
+      -0.7295581369215532,
+      -1.3402838798650125,
+      -2.063502023548216
+    ],
+    "camber": 0.010353128919522092,
+    "reflex": 0.024583416552193215,
+    "dihedral_deg": 0.0,
+    "thickness_ratio": 0.1008
+  },
+  "winglets": {
+    "enabled": true,
+    "height_m": 0.08,
+    "cant_angle_deg": 80.0,
+    "taper_ratio": 0.75,
+    "toe_in_deg": 10.0,
+    "surface_density_kg_m2": 0.12,
+    "root_reinforcement_mass_kg": 0.015,
+    "cnb_min": 0.001,
+    "source_is_provisional": true
+  },
+  "propeller": {
+    "enabled": true,
+    "diameter_m": 0.254,
+    "pitch_m": 0.1524,
+    "num_blades": 2,
+    "hub_diameter_m": 0.035,
+    "spinner_length_m": 0.045,
+    "x_clearance_m": 0.03,
+    "z_offset_m": 0.0,
+    "thrust_tilt_deg": 0.0,
+    "motor_mass_kg": 0.12,
+    "prop_mass_kg": 0.025,
+    "esc_mass_kg": 0.035,
+    "ground_clearance_min_m": 0.04
+  },
+  "mode": "su2"
+}

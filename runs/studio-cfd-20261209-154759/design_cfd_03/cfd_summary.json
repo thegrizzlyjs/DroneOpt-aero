@@ -1,0 +1,21 @@
+{
+  "design_id": "#003",
+  "status": "SUCCESS",
+  "converged": true,
+  "cauchy_converged": true,
+  "iterations_completed": 383,
+  "execution_time_sec": 38.07227301597595,
+  "cl": 0.2185167478,
+  "cd": 0.01225859616,
+  "ld": 17.825593155032198,
+  "cmy": -0.06124455979,
+  "CL": 0.2185167478,
+  "CD": 0.01225859616,
+  "Cm": -0.06124455979,
+  "finesse": 17.825593155032198,
+  "alpha_deg": 3.0,
+  "beta_deg": 0.0,
+  "v_inf_ms": 16.0,
+  "mode": "su2",
+  "is_fallback": false
+}
