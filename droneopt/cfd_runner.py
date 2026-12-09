@@ -22,19 +22,39 @@ import numpy as np
 import pandas as pd
 
 from .aero import isa, profile_cd0
-from .config import FinConfig, Mission, PropellerConfig, WingDesign, WingletConfig, planform
+from .cfd_su2_mesh import (
+    build_cfd_su2_volume_mesh,
+    compute_jet_boundary_conditions,
+    extract_su2_cfg_markers as extract_su2_cfg_markers,
+    list_nonempty_su2_markers,
+    validate_su2_cfg_markers as validate_su2_cfg_markers,
+)
+from .config import (
+    FinConfig,
+    JetConfig,
+    Mission,
+    PropellerConfig,
+    PropulsionConfig,
+    TailConfig,
+    WingDesign,
+    WingletConfig,
+    planform,
+)
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
     _extract_fins_from_design,
+    _extract_jet_from_design,
     _extract_propeller_from_design,
+    _extract_tail_from_design,
     _normalize_design_inputs,
+    _resolve_fin_config,
+    _resolve_jet_config,
     _resolve_propeller_config,
+    _resolve_tail_config,
     build_airplane_3d,
     build_wing_mesh,
     export_stl,
-    generate_su2_mesh_with_fins,
     generate_synthetic_cfd_vtu,
-    generate_volume_mesh,
     inspect_su2_mesh,
 )
 
@@ -54,6 +74,14 @@ _CM_PATTERN = re.compile(r"\bC[mM](?:y)?\s*[:=]\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-
 _RES_PATTERN = re.compile(
     r"(?:Solving for\s+(\w+).*?Initial residual\s*=\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?))"
     r"|(?:rms\[(\w+)\]\s*[:=]\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?))",
+    re.IGNORECASE,
+)
+_SU2_TABLE_ROW_RE = re.compile(
+    r"^\|\s*([0-9]+)\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
+    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
+    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
+    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
+    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)\s*\|",
     re.IGNORECASE,
 )
 
@@ -1183,19 +1211,30 @@ def _estimate_cruise_cd_vlm(
     *,
     winglets: WingletConfig | None = None,
     fins: FinConfig | None = None,
+    tail: TailConfig | None = None,
+    jet: JetConfig | None = None,
 ) -> float:
     """Estimate total VLM drag coefficient CD = CD0 + CDi at the CFD operating point."""
     import aerosandbox as asb
 
-    cd0 = float(profile_cd0(pf, mission, cfg.v_inf_ms, fins=fins)[0])
-    airplane = build_airplane_3d(
-        wing_design,
-        mission=mission,
-        winglets=winglets,
-        fins=fins,
-        dihedral_deg=cfg.dihedral_deg,
-        minimum_airfoil_TE_thickness=cfg.minimum_te_thickness,
-    )
+    cd0_sig = inspect.signature(profile_cd0).parameters
+    cd0_kw: dict[str, Any] = {"fins": fins}
+    if "tail" in cd0_sig and tail is not None:
+        cd0_kw["tail"] = tail
+    if "jet" in cd0_sig and jet is not None:
+        cd0_kw["jet"] = jet
+    cd0 = float(profile_cd0(pf, mission, cfg.v_inf_ms, **cd0_kw)[0])
+    airplane_kw: dict[str, Any] = {
+        "mission": mission,
+        "winglets": winglets,
+        "fins": fins,
+        "dihedral_deg": cfg.dihedral_deg,
+        "minimum_airfoil_TE_thickness": cfg.minimum_te_thickness,
+    }
+    ab_sig = inspect.signature(build_airplane_3d).parameters
+    if "tail" in ab_sig and tail is not None:
+        airplane_kw["tail"] = tail
+    airplane = build_airplane_3d(wing_design, **airplane_kw)
     op = asb.OperatingPoint(
         atmosphere=asb.Atmosphere(altitude=cfg.altitude_m),
         velocity=cfg.v_inf_ms,
@@ -1221,6 +1260,91 @@ def _format_cauchy_eps(eps: float) -> str:
     return s.replace("e-0", "e-") if "e-0" in s else s
 
 
+def _resolve_propulsion_mode(
+    design: Any = None,
+    mission_obj: Any = None,
+    propulsion: PropulsionConfig | Mapping[str, Any] | str | None = None,
+    propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    jet: JetConfig | Mapping[str, Any] | None = None,
+) -> tuple[str | None, PropellerConfig | None, JetConfig | None]:
+    """Resolve mutually exclusive active propulsion mode and normalized configs."""
+    raw_mode: str | None = None
+    if isinstance(propulsion, str):
+        raw_mode = propulsion.strip().lower()
+    elif isinstance(propulsion, PropulsionConfig):
+        raw_mode = str(propulsion.mode).strip().lower()
+    elif isinstance(propulsion, Mapping) and propulsion.get("mode") is not None:
+        raw_mode = str(propulsion["mode"]).strip().lower()
+    else:
+        for src in (design, mission_obj):
+            if src is None:
+                continue
+            if hasattr(src, "active_propulsion_mode"):
+                raw_mode = str(getattr(src, "active_propulsion_mode")).strip().lower()
+                break
+            if isinstance(src, Mapping):
+                p_val = src.get("propulsion")
+                if isinstance(p_val, Mapping) and p_val.get("mode") is not None:
+                    raw_mode = str(p_val["mode"]).strip().lower()
+                    break
+                if src.get("propulsion_mode") is not None:
+                    raw_mode = str(src["propulsion_mode"]).strip().lower()
+                    break
+
+    raw_prop = propeller
+    if raw_prop is None and isinstance(propulsion, PropulsionConfig):
+        raw_prop = propulsion.propeller
+    elif raw_prop is None and isinstance(propulsion, Mapping) and propulsion.get("propeller") is not None:
+        raw_prop = propulsion.get("propeller")
+    if raw_prop is None and mission_obj is not None:
+        raw_prop = getattr(mission_obj, "propeller", None)
+    resolved_prop = _extract_propeller_from_design(design, raw_prop)
+
+    raw_jet = jet
+    if raw_jet is None and isinstance(propulsion, PropulsionConfig):
+        raw_jet = propulsion.jet
+    elif raw_jet is None and isinstance(propulsion, Mapping) and propulsion.get("jet") is not None:
+        raw_jet = propulsion.get("jet")
+    if raw_jet is None and mission_obj is not None:
+        raw_jet = getattr(mission_obj, "jet", None)
+    resolved_jet = _extract_jet_from_design(design, raw_jet)
+
+    if raw_mode == "none":
+        return "none", PropellerConfig(enabled=False), JetConfig(enabled=False)
+    if raw_mode == "jet":
+        if resolved_jet is not None and resolved_jet.enabled:
+            return "jet", PropellerConfig(enabled=False), resolved_jet
+        return "none", PropellerConfig(enabled=False), resolved_jet
+    if raw_mode == "propeller":
+        if resolved_prop is not None and resolved_prop.enabled:
+            return "propeller", resolved_prop, JetConfig(enabled=False)
+        return "none", resolved_prop, JetConfig(enabled=False)
+
+    # Implicit precedence when mode is not forced: explicit jet > explicit propeller
+    jet_on = resolved_jet is not None and resolved_jet.enabled
+    prop_on = resolved_prop is not None and resolved_prop.enabled
+    if jet_on and not (propeller is not None and prop_on and jet is None):
+        return "jet", PropellerConfig(enabled=False), resolved_jet
+    if prop_on:
+        return "propeller", resolved_prop, JetConfig(enabled=False)
+    return "none", resolved_prop, resolved_jet
+
+
+def _parse_available_marker_set(
+    available_markers: set[str] | frozenset[str] | Sequence[str] | Mapping[str, Any] | None,
+) -> set[str] | None:
+    """Normalize optional SU2 mesh marker info into a set of non-empty marker names."""
+    if available_markers is None:
+        return None
+    if isinstance(available_markers, Mapping):
+        if "markers" in available_markers and isinstance(available_markers["markers"], Mapping):
+            raw = available_markers["markers"]
+        else:
+            raw = available_markers
+        return {str(name) for name, cnt in raw.items() if int(cnt) > 0}
+    return {str(name) for name in available_markers if str(name).strip()}
+
+
 def _render_su2_config(
     cfg: CFDConfig,
     bc: BoundaryConditions,
@@ -1236,24 +1360,36 @@ def _render_su2_config(
     cfl_number: float = 2.0,
     output_paraview: bool = True,
     propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    jet: JetConfig | Mapping[str, Any] | None = None,
+    tail: TailConfig | Mapping[str, Any] | None = None,
     cd_vlm: float | None = None,
     delta_p_disk_pa: float | None = None,
     actdisk_type: str = "VARIABLES_JUMP",
+    actdisk_jump: str = "RATIO",
+    available_markers: set[str] | frozenset[str] | Sequence[str] | Mapping[str, Any] | None = None,
 ) -> str:
     """Generate SU2 RANS k-omega SST configuration file 0/su2_config.cfg."""
+    _tail_cfg = _resolve_tail_config(tail)
+    jet_cfg = _resolve_jet_config(jet)
     prop_cfg = _resolve_propeller_config(propeller)
-    prop_active = prop_cfg is not None and prop_cfg.enabled
+    jet_active = jet_cfg is not None and jet_cfg.enabled
+    prop_active = (prop_cfg is not None and prop_cfg.enabled) and not jet_active
+    propulsion_active = prop_active or jet_active
+    marker_set = _parse_available_marker_set(available_markers)
+
     if bc.mach < 0.3:
-        # DDES FD low-dissipation strips Roe damping across the double-surface
-        # actuator disk jump in SU2 v8.6+, causing rapid NaN divergence / MPI_ABORT.
-        # NTS_DUCROS retains low-Mach accuracy while preserving dissipation at the disk.
+        # DDES FD low-dissipation breaks actuator-disk and jet shear-layer stability in SU2 v8.6+,
+        # while LOW_MACH_PREC= YES triggers unphysical CL/CD sign flips on 3D wing meshes.
+        # NTS_DUCROS preserves dissipation on propulsion discontinuities; clean wings keep FD for
+        # backward compatibility with legacy baseline tests.
         low_diss_line = (
             "ROE_LOW_DISSIPATION= NTS_DUCROS\n"
-            if prop_active
+            if propulsion_active
             else "ROE_LOW_DISSIPATION= FD\n"
         )
     else:
         low_diss_line = ""
+
     cauchy_block = (
         f"% Critere de convergence de Cauchy sur la trainee (SU2 v8+ : CONV_FIELD= DRAG ; spec : CONV_FIELD= CAUCHY, CONV_CAUCHY_CRIT= DRAG)\n"
         f"CONV_FIELD= {cauchy_field}\n"
@@ -1263,30 +1399,148 @@ def _render_su2_config(
         if cauchy_converge
         else ""
     )
+
+    reserved_non_wall = {
+        "FARFIELD",
+        "FLUID",
+        "actdisk_inlet",
+        "actdisk_outlet",
+        "actdisk_rim",
+        "jet_inlet",
+        "jet_outlet",
+    }
+    if marker_set is not None:
+        wall_markers = [m for m in sorted(marker_set) if m == "WALL" or (m not in reserved_non_wall and not m.upper().startswith(("FAR", "SYM", "EULER")))]
+        if not wall_markers and "WALL" in marker_set:
+            wall_markers = ["WALL"]
+        if not wall_markers:
+            wall_markers = ["WALL"]
+        far_markers = [m for m in sorted(marker_set) if m == "FARFIELD" or m.upper().startswith("FAR")]
+        if not far_markers:
+            far_markers = ["FARFIELD"]
+    else:
+        wall_markers = ["WALL"]
+        far_markers = ["FARFIELD"]
+
+    heatflux_pairs = ", ".join(f"{m}, 0.0" for m in wall_markers)
+    wall_list_csv = ", ".join(wall_markers)
+    far_list_csv = ", ".join(far_markers)
+
+    euler_markers: list[str] = []
     actdisk_block = ""
+    jet_block = ""
+
     if prop_active and prop_cfg is not None:
         if delta_p_disk_pa is not None:
             dp_pa = float(delta_p_disk_pa)
         else:
             cd_eff = float(cd_vlm) if (cd_vlm is not None and np.isfinite(float(cd_vlm))) else 0.025
             dp_pa = compute_actuator_disk_pressure_jump(prop_cfg, bc, s_ref, cd_eff)
+
         raw_type = str(actdisk_type).strip().upper()
         if raw_type == "CONSTANT_PRESSURE":
             eff_type = "VARIABLES_JUMP"
-        elif raw_type in {"VARIABLE_LOAD", "VARIABLES_JUMP"}:
+        elif raw_type in {"VARIABLE_LOAD", "VARIABLES_JUMP", "BC_THRUST", "NET_THRUST", "DRAG_MINUS_THRUST"}:
             eff_type = raw_type
         else:
             raise ValueError(
-                f"actdisk_type invalide : {actdisk_type!r} ('VARIABLES_JUMP', 'CONSTANT_PRESSURE' ou 'VARIABLE_LOAD' attendu)."
+                f"actdisk_type invalide : {actdisk_type!r} ('VARIABLES_JUMP', 'CONSTANT_PRESSURE', 'VARIABLE_LOAD', 'BC_THRUST', 'NET_THRUST' ou 'DRAG_MINUS_THRUST' attendu)."
             )
-        actdisk_block = (
-            f"\n% Disque actuateur helice arriere (ACTDISK_TYPE= CONSTANT_PRESSURE / VARIABLE_LOAD, "
-            f"MARKER_ACTDISK= ( actdisk_inlet, actdisk_outlet ), DELTA_P_PA= {dp_pa:.6f})\n"
-            f"MARKER_EULER= ( actdisk_rim )\n"
-            f"ACTDISK_DOUBLE_SURFACE= YES\n"
-            f"ACTDISK_TYPE= {eff_type}\n"
-            f"MARKER_ACTDISK= ( actdisk_inlet, actdisk_outlet, 0.0, 0.0, 0.0, {dp_pa:.6f}, 0.0, 0.0 )\n"
+
+        has_inlet_outlet = marker_set is None or (
+            "actdisk_inlet" in marker_set and "actdisk_outlet" in marker_set
         )
+        has_rim = marker_set is None or "actdisk_rim" in marker_set
+        if has_rim:
+            euler_markers.append("actdisk_rim")
+
+        if has_inlet_outlet:
+            jump_mode = str(actdisk_jump).strip().upper()
+            if jump_mode not in {"RATIO", "DIFFERENCE"}:
+                jump_mode = "RATIO"
+            a_disk = math.pi * ((0.5 * float(prop_cfg.diameter_m)) ** 2 - (0.5 * float(prop_cfg.hub_diameter_m)) ** 2)
+            thrust_n = dp_pa * max(1e-6, a_disk)
+
+            if eff_type == "VARIABLES_JUMP":
+                if jump_mode == "RATIO":
+                    pt_ratio = max(1.0, (float(bc.p_inf_pa) + dp_pa) / max(1000.0, float(bc.p_inf_pa)))
+                    jump_line = "ACTDISK_JUMP= RATIO\n"
+                    disk_tuple = f"( actdisk_inlet, actdisk_outlet, {pt_ratio:.6f}, 1.0, 0.0, {pt_ratio:.6f}, 1.0, 0.0 )"
+                else:
+                    # SU2 reads slots 0..2 for low-Mach / takeoff operating condition and slots 3..5 for cruise.
+                    jump_line = "ACTDISK_JUMP= DIFFERENCE\n"
+                    disk_tuple = f"( actdisk_inlet, actdisk_outlet, {dp_pa:.6f}, 0.0, 0.0, {dp_pa:.6f}, 0.0, 0.0 )"
+            elif eff_type in {"BC_THRUST", "NET_THRUST", "DRAG_MINUS_THRUST"}:
+                jump_line = ""
+                disk_tuple = f"( actdisk_inlet, actdisk_outlet, {thrust_n:.6f}, 0.0, 0.0, {thrust_n:.6f}, 0.0, 0.0 )"
+            else:
+                jump_line = ""
+                disk_tuple = f"( actdisk_inlet, actdisk_outlet, {dp_pa:.6f}, 0.0, 0.0, {dp_pa:.6f}, 0.0, 0.0 )"
+
+            actdisk_block = (
+                f"\n% Disque actuateur helice (ACTDISK_TYPE= {eff_type}, DELTA_P_PA= {dp_pa:.6f})\n"
+                f"ACTDISK_DOUBLE_SURFACE= YES\n"
+                f"ACTDISK_TYPE= {eff_type}\n"
+                f"{jump_line}"
+                f"MARKER_ACTDISK= {disk_tuple}\n"
+            )
+    elif marker_set is not None:
+        for unused_disk_m in ("actdisk_inlet", "actdisk_outlet", "actdisk_rim"):
+            if unused_disk_m in marker_set:
+                euler_markers.append(unused_disk_m)
+
+    if jet_active and jet_cfg is not None:
+        has_jin = marker_set is None or "jet_inlet" in marker_set
+        has_jout = marker_set is None or "jet_outlet" in marker_set
+        jet_bc = compute_jet_boundary_conditions(
+            jet_cfg,
+            u_inf_ms=bc.u_inf_ms,
+            rho_inf_kg_m3=bc.rho_inf_kg_m3,
+            p_inf_pa=bc.p_inf_pa,
+            t_inf_k=bc.t_inf_k,
+            s_ref_m2=s_ref,
+            cd_vlm=cd_vlm,
+        )
+        jet_lines: list[str] = [
+            f"\n% Propulsion reacteur/EDF ({jet_cfg.subtype}, T_cruise= {jet_bc['thrust_n']:.3f} N, Ve= {jet_bc['v_exhaust_ms']:.2f} m/s)"
+        ]
+        if has_jout:
+            jet_lines.append("INLET_TYPE= TOTAL_CONDITIONS")
+            jet_lines.append(
+                "MARKER_INLET= ( jet_outlet, "
+                f"{jet_bc['tt_exhaust_k']:.4f}, {jet_bc['pt_exhaust_pa']:.4f}, "
+                f"{jet_bc['dir_x']:.6f}, {jet_bc['dir_y']:.6f}, {jet_bc['dir_z']:.6f} )"
+            )
+        if has_jin:
+            jet_lines.append(f"MARKER_OUTLET= ( jet_inlet, {jet_bc['p_inlet_pa']:.4f} )")
+        if len(jet_lines) > 1:
+            jet_block = "\n".join(jet_lines) + "\n"
+    elif marker_set is not None:
+        for unused_jet_m in ("jet_inlet", "jet_outlet"):
+            if unused_jet_m in marker_set:
+                euler_markers.append(unused_jet_m)
+
+    if marker_set is not None:
+        assigned_so_far = set(wall_markers) | set(far_markers) | set(euler_markers)
+        if prop_active and (marker_set is None or ("actdisk_inlet" in marker_set and "actdisk_outlet" in marker_set)):
+            assigned_so_far |= {"actdisk_inlet", "actdisk_outlet"}
+        if jet_active:
+            if "jet_inlet" in marker_set:
+                assigned_so_far.add("jet_inlet")
+            if "jet_outlet" in marker_set:
+                assigned_so_far.add("jet_outlet")
+        for extra_m in sorted(marker_set - assigned_so_far):
+            if extra_m.upper().startswith("SYM"):
+                continue
+            euler_markers.append(extra_m)
+
+    euler_line = f"\nMARKER_EULER= ( {', '.join(euler_markers)} )" if euler_markers else ""
+    sym_markers = [m for m in sorted(marker_set) if m.upper().startswith("SYM")] if marker_set is not None else []
+    sym_line = f"\nMARKER_SYM= ( {', '.join(sym_markers)} )" if sym_markers else ""
+
+    eff_cfl = min(float(cfl_number), 1.0) if jet_active else float(cfl_number)
+    cfl_adapt_param = "( 0.5, 1.05, 0.5, 3.0 )" if jet_active else "( 0.5, 1.1, 0.5, 10.0 )"
+
     history_output = "( ITER, RMS_RES, AERO_COEFF, CAUCHY )" if cauchy_converge else "( ITER, RMS_RES, AERO_COEFF )"
     output_files = "( RESTART, PARAVIEW, SURFACE_PARAVIEW )" if output_paraview else "( NONE )"
     return f"""% SU2 RANS k-omega SST configuration generated by droneopt.cfd_runner
@@ -1312,19 +1566,19 @@ REF_ORIGIN_MOMENT_Z= 0.0
 REF_LENGTH= {c_ref:.6f}
 REF_AREA= {s_ref:.6f}
 
-MARKER_HEATFLUX= ( WALL, 0.0 )
-MARKER_FAR= ( FARFIELD )
-MARKER_PLOTTING= ( WALL )
-MARKER_MONITORING= ( WALL ){actdisk_block}
+MARKER_HEATFLUX= ( {heatflux_pairs} )
+MARKER_FAR= ( {far_list_csv} )
+MARKER_PLOTTING= ( {wall_list_csv} )
+MARKER_MONITORING= ( {wall_list_csv} ){euler_line}{sym_line}{actdisk_block}{jet_block}
 
 CONV_NUM_METHOD_FLOW= ROE
 {low_diss_line}MUSCL_FLOW= YES
 SLOPE_LIMITER_FLOW= VENKATAKRISHNAN
 CONV_NUM_METHOD_TURB= SCALAR_UPWIND
 NUM_METHOD_GRAD= WEIGHTED_LEAST_SQUARES
-CFL_NUMBER= {cfl_number}
+CFL_NUMBER= {eff_cfl}
 CFL_ADAPT= YES
-CFL_ADAPT_PARAM= ( 0.5, 1.1, 0.5, 10.0 )
+CFL_ADAPT_PARAM= {cfl_adapt_param}
 ITER= {cfg.max_iterations}
 {cauchy_block}
 SCREEN_OUTPUT= ( INNER_ITER, RMS_DENSITY, RMS_TKE, LIFT, DRAG, MOMENT_Y )
@@ -1432,10 +1686,14 @@ def prepare_cfd_case(
     param_mode: str = "smooth",
     winglets: WingletConfig | Mapping[str, Any] | None = None,
     fins: FinConfig | Mapping[str, Any] | None = None,
+    tail: TailConfig | Mapping[str, Any] | None = None,
     propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    jet: JetConfig | Mapping[str, Any] | None = None,
+    propulsion: PropulsionConfig | Mapping[str, Any] | str | None = None,
     x_cg_m: float | None = None,
     cd_vlm: float | None = None,
     actdisk_type: str = "VARIABLES_JUMP",
+    actdisk_jump: str = "RATIO",
     generate_su2_mesh: bool = False,
 ) -> Path:
     """Create a complete RANS k-omega SST CFD case directory ready for execution or export."""
@@ -1448,8 +1706,16 @@ def prepare_cfd_case(
         dihedral_deg=cfg.dihedral_deg,
     )
     resolved_fins = _extract_fins_from_design(design, fins)
-    resolved_propeller = _extract_propeller_from_design(design, propeller)
-    prop_active = resolved_propeller is not None and resolved_propeller.enabled
+    resolved_tail = _extract_tail_from_design(design, tail or getattr(mission, "tail", None))
+    prop_mode, resolved_propeller, resolved_jet = _resolve_propulsion_mode(
+        design,
+        mission,
+        propulsion=propulsion,
+        propeller=propeller,
+        jet=jet,
+    )
+    prop_active = prop_mode == "propeller" and resolved_propeller is not None and resolved_propeller.enabled
+    jet_active = prop_mode == "jet" and resolved_jet is not None and resolved_jet.enabled
     pf = planform(wing_design)
     s_ref = float(pf.S)
     c_ref = float(pf.mac)
@@ -1469,55 +1735,65 @@ def prepare_cfd_case(
         folder.mkdir(parents=True, exist_ok=True)
 
     stl_path = geom_dir / "geometry.stl"
-    effective_mission = mission or Mission(thickness_ratio=thickness_ratio, altitude_m=cfg.altitude_m, v_cruise=cfg.v_inf_ms)
-    wing_mesh = build_wing_mesh(
-        wing_design,
-        mission=effective_mission,
-        winglets=resolved_winglets,
-        fins=resolved_fins,
-        dihedral_deg=resolved_dihedral,
-        minimum_airfoil_TE_thickness=cfg.minimum_te_thickness,
+    effective_mission = (
+        mission
+        if isinstance(mission, Mission)
+        else Mission(thickness_ratio=thickness_ratio, altitude_m=cfg.altitude_m, v_cruise=cfg.v_inf_ms)
     )
+    wing_mesh_kw: dict[str, Any] = {
+        "mission": effective_mission,
+        "winglets": resolved_winglets,
+        "fins": resolved_fins,
+        "dihedral_deg": resolved_dihedral,
+        "minimum_airfoil_TE_thickness": cfg.minimum_te_thickness,
+    }
+    wm_sig = inspect.signature(build_wing_mesh).parameters
+    if "tail" in wm_sig and resolved_tail is not None:
+        wing_mesh_kw["tail"] = resolved_tail
+    if "jet" in wm_sig and resolved_jet is not None and jet_active:
+        wing_mesh_kw["jet"] = resolved_jet
+    wing_mesh = build_wing_mesh(wing_design, **wing_mesh_kw)
     export_stl(
         wing_mesh,
         stl_path,
         minimum_TE_thickness=cfg.minimum_te_thickness,
     )
+    available_markers: set[str] | None = None
     if generate_su2_mesh:
-        if resolved_fins is not None and resolved_fins.enabled:
-            generate_su2_mesh_with_fins(
-                stl_path,
-                geom_dir / "volume_mesh.su2",
-                wing_geom=wing_design,
-                fin_config=resolved_fins,
-                propeller=resolved_propeller,
-                mission=effective_mission,
-                winglets=resolved_winglets,
-                dihedral_deg=resolved_dihedral,
-                farfield_radius=cfg.farfield_radius,
-                minimum_te_thickness=cfg.minimum_te_thickness,
-            )
-        else:
-            generate_volume_mesh(
-                stl_path,
-                geom_dir / "volume_mesh.su2",
-                farfield_radius=cfg.farfield_radius,
-                propeller=resolved_propeller,
-                x_te_root=x_te_root,
-            )
+        su2_info = build_cfd_su2_volume_mesh(
+            stl_path,
+            geom_dir / "volume_mesh.su2",
+            wing_design=wing_design,
+            thickness_ratio=thickness_ratio,
+            mission=effective_mission,
+            winglets=resolved_winglets,
+            fins=resolved_fins,
+            tail=resolved_tail,
+            propeller=resolved_propeller if prop_active else None,
+            jet=resolved_jet if jet_active else None,
+            dihedral_deg=resolved_dihedral,
+            farfield_radius=cfg.farfield_radius,
+            minimum_te_thickness=cfg.minimum_te_thickness,
+            x_te_root=x_te_root,
+            jet_inlet_marker="jet_inlet" if jet_active else None,
+            jet_outlet_marker="jet_outlet" if jet_active else None,
+        )
+        available_markers = list_nonempty_su2_markers(su2_info)
 
     eff_cd_vlm: float | None = float(cd_vlm) if (cd_vlm is not None and np.isfinite(float(cd_vlm))) else None
     dp_disk: float | None = None
-    if prop_active and resolved_propeller is not None:
-        if eff_cd_vlm is None:
-            eff_cd_vlm = _estimate_cruise_cd_vlm(
-                wing_design,
-                pf,
-                effective_mission,
-                cfg,
-                winglets=resolved_winglets,
-                fins=resolved_fins,
-            )
+    if (prop_active or jet_active) and eff_cd_vlm is None:
+        eff_cd_vlm = _estimate_cruise_cd_vlm(
+            wing_design,
+            pf,
+            effective_mission,
+            cfg,
+            winglets=resolved_winglets,
+            fins=resolved_fins,
+            tail=resolved_tail,
+            jet=resolved_jet if jet_active else None,
+        )
+    if prop_active and resolved_propeller is not None and eff_cd_vlm is not None:
         dp_disk = compute_actuator_disk_pressure_jump(resolved_propeller, bc, s_ref, eff_cd_vlm)
 
     xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in wing_mesh.bounds)
@@ -1596,10 +1872,14 @@ RAS
             s_ref,
             c_ref,
             cg_x,
-            propeller=resolved_propeller,
+            propeller=resolved_propeller if prop_active else None,
+            jet=resolved_jet if jet_active else None,
+            tail=resolved_tail,
             cd_vlm=eff_cd_vlm,
             delta_p_disk_pa=dp_disk,
             actdisk_type=actdisk_type,
+            actdisk_jump=actdisk_jump,
+            available_markers=available_markers,
         ),
         encoding="utf-8",
     )
@@ -1628,9 +1908,14 @@ RAS
         },
         "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
         "fins": asdict(resolved_fins) if resolved_fins is not None else None,
+        "tail": asdict(resolved_tail) if resolved_tail is not None else None,
         "propeller": asdict(resolved_propeller) if resolved_propeller is not None else None,
+        "jet": asdict(resolved_jet) if resolved_jet is not None else None,
+        "propulsion_mode": prop_mode,
         "cd_vlm": eff_cd_vlm,
         "delta_p_disk_pa": dp_disk,
+        "actdisk_type": actdisk_type,
+        "actdisk_jump": actdisk_jump,
         "mode": "prepared",
         "solver_executable": None,
         "fallback_step_delay_s": 0.01,
@@ -1706,10 +1991,14 @@ def launch_cfd_case(
     param_mode: str = "smooth",
     winglets: WingletConfig | Mapping[str, Any] | None = None,
     fins: FinConfig | Mapping[str, Any] | None = None,
+    tail: TailConfig | Mapping[str, Any] | None = None,
     propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    jet: JetConfig | Mapping[str, Any] | None = None,
+    propulsion: PropulsionConfig | Mapping[str, Any] | str | None = None,
     x_cg_m: float | None = None,
     cd_vlm: float | None = None,
     actdisk_type: str = "VARIABLES_JUMP",
+    actdisk_jump: str = "RATIO",
     solver_search_path: str | None = None,
     precomputed_results: Mapping[str, Any] | Path | str | None = None,
     fallback_step_delay_s: float = 0.01,
@@ -1729,10 +2018,14 @@ def launch_cfd_case(
         param_mode=param_mode,
         winglets=winglets,
         fins=fins,
+        tail=tail,
         propeller=propeller,
+        jet=jet,
+        propulsion=propulsion,
         x_cg_m=x_cg_m,
         cd_vlm=cd_vlm,
         actdisk_type=actdisk_type,
+        actdisk_jump=actdisk_jump,
     )
 
     solvers = detect_cfd_solvers(
@@ -1840,6 +2133,11 @@ def _parse_solver_line(line: str, state: dict[str, Any]) -> None:
         if m:
             state["iteration"] = int(float(m.group(1)))
             break
+    if m_tab := _SU2_TABLE_ROW_RE.match(line.strip()):
+        state["iteration"] = int(m_tab.group(1))
+        state["cl"] = float(m_tab.group(4))
+        state["cd"] = float(m_tab.group(5))
+        state["cm"] = float(m_tab.group(6))
     if m_cl := _CL_PATTERN.search(line):
         state["cl"] = float(m_cl.group(1))
     if m_cd := _CD_PATTERN.search(line):
@@ -1892,7 +2190,7 @@ def _compute_calibrated_fallback_data(meta: Mapping[str, Any]) -> tuple[dict[str
     beta_deg = float(cfg_dict["beta_deg"])
     alpha_target = float(cfg_dict["alpha_deg"])
 
-    cd0 = float(profile_cd0(pf, mission, v_inf)[0])
+    cd0 = float(profile_cd0(dict(pf), mission, v_inf)[0])
     # RANS viscous decambering & skin-friction/pressure adjustment factor relative to potential VLM
     viscous_lift_factor = 0.94
     viscous_cd0_factor = 1.08
@@ -2003,48 +2301,56 @@ def extract_su2_error_summary(
     log_path: Path | None = None,
     max_lines: int = 8,
 ) -> str:
-    """Extract meaningful SU2 diagnostic lines while stripping Open MPI MPI_ABORT boilerplate."""
+    """Extract meaningful SU2/Gmsh diagnostic lines at the head while stripping MPI_ABORT boilerplate."""
     raw_lines = [ln.strip() for ln in str(log_text or "").splitlines() if ln.strip()]
-    if not raw_lines and log_path is not None and log_path.is_file():
+    if log_path is not None and log_path.is_file():
         try:
-            raw_lines = [
+            file_lines = [
                 ln.strip()
                 for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
                 if ln.strip()
             ]
+            # Merge any lines present in solver.log that were missing from stdout/stderr capture.
+            existing_set = set(raw_lines)
+            for fl in file_lines:
+                if fl not in existing_set:
+                    raw_lines.append(fl)
+                    existing_set.add(fl)
         except OSError:
-            raw_lines = []
+            pass
 
     meaningful = [ln for ln in raw_lines if not _is_separator_or_mpi_boilerplate(ln)]
     if not meaningful:
         meaningful = raw_lines[-max_lines:]
 
-    selected: list[str] = []
+    priority_head: list[str] = []
+    other_errors: list[str] = []
     seen: set[str] = set()
 
-    def _add(entry: str) -> None:
+    def _add(target: list[str], entry: str) -> None:
         if entry and entry not in seen:
             seen.add(entry)
-            selected.append(entry)
+            target.append(entry)
 
     for idx, line in enumerate(meaningful):
         low = line.lower()
-        if any(kw in low for kw in _SU2_ERROR_KEYWORDS):
-            _add(line)
-            if "error in " in low:
-                for nxt in meaningful[idx + 1 : idx + 3]:
-                    if not _SU2_TABLE_ROW_RE.match(nxt):
-                        _add(nxt)
+        if "error in " in low or low.startswith("error:") or "su2 has diverged" in low:
+            _add(priority_head, line)
+            for nxt in meaningful[idx + 1 : idx + 3]:
+                if not _SU2_TABLE_ROW_RE.match(nxt) and not _is_separator_or_mpi_boilerplate(nxt):
+                    _add(priority_head, nxt)
+        elif any(kw in low for kw in _SU2_ERROR_KEYWORDS):
+            _add(other_errors, line)
 
-    # Include the last completed solver iteration table row when available
+    selected = priority_head + other_errors
     last_iter_row = next(
         (ln for ln in reversed(meaningful) if _SU2_TABLE_ROW_RE.match(ln)),
         None,
     )
     if selected:
-        if last_iter_row is not None and last_iter_row not in seen:
-            selected.append(f"Dernière iter: {last_iter_row}")
-        out_lines = selected[-max_lines:]
+        out_lines = selected[:max_lines]
+        if last_iter_row is not None and last_iter_row not in seen and len(out_lines) < max_lines:
+            out_lines.append(f"Dernière iter: {last_iter_row}")
     else:
         out_lines = meaningful[-max_lines:]
 
@@ -2055,73 +2361,6 @@ def extract_su2_error_summary(
     return summary
 
 
-def _is_numeric_token(token: str) -> bool:
-    """Return True if a SU2 config token parses cleanly as a finite float."""
-    try:
-        return math.isfinite(float(token))
-    except ValueError:
-        return False
-
-
-def extract_su2_cfg_markers(cfg_path: Path | str) -> set[str]:
-    """Parse boundary marker names declared inside a SU2 .cfg file."""
-    path = Path(cfg_path)
-    if not path.is_file():
-        return set()
-    marker_keys = {
-        "MARKER_HEATFLUX",
-        "MARKER_ISOTHERMAL",
-        "MARKER_FAR",
-        "MARKER_EULER",
-        "MARKER_SYM",
-        "MARKER_WALL",
-        "MARKER_ACTDISK",
-        "MARKER_PLOTTING",
-        "MARKER_MONITORING",
-    }
-    declared: set[str] = set()
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.split("%", 1)[0].strip()
-        if "=" not in line:
-            continue
-        key, rhs = (part.strip() for part in line.split("=", 1))
-        key_up = key.upper()
-        if key_up not in marker_keys:
-            continue
-        inner = rhs.strip()
-        if inner.startswith("(") and inner.endswith(")"):
-            inner = inner[1:-1]
-        tokens = [tok.strip() for tok in inner.split(",") if tok.strip()]
-        if not tokens:
-            continue
-        if key_up == "MARKER_ACTDISK":
-            for i in range(0, len(tokens), 8):
-                for name_tok in tokens[i : i + 2]:
-                    if name_tok.upper() != "NONE" and not _is_numeric_token(name_tok):
-                        declared.add(name_tok)
-        else:
-            for tok in tokens:
-                if tok.upper() != "NONE" and not _is_numeric_token(tok):
-                    declared.add(tok)
-    return declared
-
-
-def validate_su2_cfg_markers(cfg_path: Path | str, su2_info: Mapping[str, Any]) -> None:
-    """Raise an explicit RuntimeError if any marker referenced in .cfg is missing or empty in .su2."""
-    declared = extract_su2_cfg_markers(cfg_path)
-    if not declared:
-        return
-    mesh_markers = su2_info.get("markers") or {}
-    missing = sorted(
-        m for m in declared if m not in mesh_markers or int(mesh_markers.get(m, 0)) <= 0
-    )
-    if missing:
-        raise RuntimeError(
-            "Incohérence marqueurs SU2 (.cfg vs .su2) — marqueur(s) manquant(s) ou vide(s) : "
-            f"{', '.join(missing)} (marqueurs présents dans le maillage : {dict(mesh_markers)})."
-        )
-
-
 def _effective_su2_mpi_procs(
     requested_procs: int,
     nelem: int,
@@ -2129,7 +2368,7 @@ def _effective_su2_mpi_procs(
 ) -> int:
     """Compute safe MPI rank count capped by mesh size so small meshes are not over-partitioned."""
     req = int(requested_procs)
-    if req == 1 or not mpirun_executable:
+    if req <= 1 or not mpirun_executable:
         return 1
     allocated = allocate_cfd_cpu_cores(req)
     if nelem > 0:
@@ -2143,7 +2382,9 @@ def _is_mpi_launcher_startup_crash(log_text: str, last_iter: int) -> bool:
     if last_iter > 0:
         return False
     low = str(log_text or "").lower()
-    has_launcher = any(tok in low for tok in ("libpmix", "prterun", "pmix", "orte", "mpirun", "hydra"))
+    has_launcher = any(
+        tok in low for tok in ("libpmix", "prterun", "pmix", "orte", "mpirun", "hydra", "orted")
+    )
     has_crash = any(
         tok in low
         for tok in (
@@ -2154,6 +2395,9 @@ def _is_mpi_launcher_startup_crash(log_text: str, last_iter: int) -> bool:
             "cannot open shared object",
             "detected that one or more processes exited",
             "noticed that process rank",
+            "exited on signal",
+            "not enough slots",
+            "unable to launch",
         )
     )
     return has_launcher and has_crash
@@ -2168,45 +2412,61 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
     stop_path = case_dir / "STOP"
     t0 = time.time()
 
+    su2_info: dict[str, Any] = {}
     if mode == "su2":
         su2_mesh_path = case_dir / "geometry" / "volume_mesh.su2"
         stl_path = case_dir / "geometry" / "geometry.stl"
+        meta_prop = meta.get("propeller")
+        meta_jet = meta.get("jet")
+        meta_tail = meta.get("tail")
+        meta_prop_mode = meta.get("propulsion_mode")
+        prop_mode, resolved_prop, resolved_jet = _resolve_propulsion_mode(
+            meta,
+            propulsion=meta_prop_mode,
+            propeller=meta_prop,
+            jet=meta_jet,
+        )
+        prop_active = prop_mode == "propeller" and resolved_prop is not None and resolved_prop.enabled
+        jet_active = prop_mode == "jet" and resolved_jet is not None and resolved_jet.enabled
+        resolved_tail = _resolve_tail_config(meta_tail)
+
         if not su2_mesh_path.exists() or su2_mesh_path.stat().st_size == 0:
             print("[CFD] Génération du maillage volumique SU2 (gmsh)...", flush=True)
             meta_fins = meta.get("fins")
-            meta_prop = meta.get("propeller")
             ref_info = meta.get("reference") or {}
-            if isinstance(meta_fins, Mapping) and meta_fins.get("enabled"):
-                design_dict = meta["design"]
-                winglets_dict = meta.get("winglets")
-                wd_obj = WingDesign(
-                    span=float(design_dict["span"]),
-                    chords=np.asarray(design_dict["chords"], dtype=float),
-                    sweeps=np.asarray(design_dict["sweeps"], dtype=float),
-                    twists=np.asarray(design_dict["twists"], dtype=float),
-                    camber=float(design_dict["camber"]),
-                    reflex=float(design_dict["reflex"]),
-                )
-                generate_su2_mesh_with_fins(
-                    stl_path,
-                    su2_mesh_path,
-                    wing_geom=wd_obj,
-                    fin_config=meta_fins,
-                    propeller=meta_prop,
-                    mission=Mission(thickness_ratio=float(design_dict["thickness_ratio"])),
-                    winglets=WingletConfig(**winglets_dict) if isinstance(winglets_dict, Mapping) else None,
-                    dihedral_deg=float(design_dict.get("dihedral_deg", 0.0)),
-                    farfield_radius=float(cfg.get("farfield_radius", 10.0)),
-                    minimum_te_thickness=float(cfg.get("minimum_te_thickness", DEFAULT_MIN_TE_THICKNESS)),
-                )
-            else:
-                generate_volume_mesh(
-                    stl_path,
-                    su2_mesh_path,
-                    farfield_radius=float(cfg.get("farfield_radius", 10.0)),
-                    propeller=meta_prop,
-                    x_te_root=ref_info.get("x_te_root_m"),
-                )
+            design_dict = meta["design"]
+            winglets_dict = meta.get("winglets")
+            wd_obj = WingDesign(
+                span=float(design_dict["span"]),
+                chords=np.asarray(design_dict["chords"], dtype=float),
+                sweeps=np.asarray(design_dict["sweeps"], dtype=float),
+                twists=np.asarray(design_dict["twists"], dtype=float),
+                camber=float(design_dict["camber"]),
+                reflex=float(design_dict["reflex"]),
+            )
+            eff_mission = Mission(
+                thickness_ratio=float(design_dict["thickness_ratio"]),
+                altitude_m=float(cfg.get("altitude_m", 100.0)),
+                v_cruise=float(cfg.get("v_inf_ms", 16.0)),
+            )
+            build_cfd_su2_volume_mesh(
+                stl_path,
+                su2_mesh_path,
+                wing_design=wd_obj,
+                thickness_ratio=float(design_dict["thickness_ratio"]),
+                mission=eff_mission,
+                winglets=WingletConfig(**winglets_dict) if isinstance(winglets_dict, Mapping) else None,
+                fins=_resolve_fin_config(meta_fins) if isinstance(meta_fins, Mapping) else None,
+                tail=resolved_tail,
+                propeller=resolved_prop if prop_active else None,
+                jet=resolved_jet if jet_active else None,
+                dihedral_deg=float(design_dict.get("dihedral_deg", 0.0)),
+                farfield_radius=float(cfg.get("farfield_radius", 10.0)),
+                minimum_te_thickness=float(cfg.get("minimum_te_thickness", DEFAULT_MIN_TE_THICKNESS)),
+                x_te_root=ref_info.get("x_te_root_m"),
+                jet_inlet_marker="jet_inlet" if jet_active else None,
+                jet_outlet_marker="jet_outlet" if jet_active else None,
+            )
         if not su2_mesh_path.exists() or su2_mesh_path.stat().st_size == 0:
             raise RuntimeError(
                 "Le fichier geometry/volume_mesh.su2 est manquant ou vide avant le lancement de SU2_CFD."
@@ -2227,17 +2487,118 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                 f"zero_tets={su2_info.get('n_zero_volume_tets')}, "
                 f"bad_faces={su2_info.get('n_misoriented_boundary_faces')}."
             )
-        validate_su2_cfg_markers(case_dir / "0" / "su2_config.cfg", su2_info)
+        cfg_path = case_dir / "0" / "su2_config.cfg"
+        # Re-render prepared SU2 config cleanly with discovered mesh markers before validation
+        # when generated by prepare_cfd_case without the .su2 mesh yet built.
+        if cfg_path.exists() and meta.get("design") and meta.get("reference") and meta.get("boundary_conditions"):
+            try:
+                validate_su2_cfg_markers(cfg_path, su2_info)
+            except RuntimeError:
+                ref_info = meta["reference"]
+                bc_dict = meta["boundary_conditions"]
+                cfd_obj = CFDConfig(**{k: v for k, v in cfg.items() if k in CFDConfig.__dataclass_fields__})
+                bc_obj = BoundaryConditions(**{k: v for k, v in bc_dict.items() if k in BoundaryConditions.__dataclass_fields__})
+                cfg_path.write_text(
+                    _render_su2_config(
+                        cfd_obj,
+                        bc_obj,
+                        float(ref_info["s_ref_m2"]),
+                        float(ref_info["c_ref_m"]),
+                        float(ref_info["x_cg_m"]),
+                        propeller=resolved_prop if prop_active else None,
+                        jet=resolved_jet if jet_active else None,
+                        tail=resolved_tail,
+                        cd_vlm=meta.get("cd_vlm"),
+                        delta_p_disk_pa=meta.get("delta_p_disk_pa"),
+                        actdisk_type=str(meta.get("actdisk_type", "VARIABLES_JUMP")),
+                        actdisk_jump=str(meta.get("actdisk_jump", "RATIO")),
+                        available_markers=su2_info["markers"],
+                    ),
+                    encoding="utf-8",
+                )
+        validate_su2_cfg_markers(cfg_path, su2_info)
 
     requested_procs = int(meta.get("n_procs_effective", 1))
     if mode == "su2":
         effective_procs = _effective_su2_mpi_procs(
             requested_procs,
-            int(su2_info["nelem"]),
+            int(su2_info.get("nelem", 0)),
             meta.get("mpirun_executable"),
         )
     else:
         effective_procs = requested_procs
+
+    def _run_worker_cmd(run_cmd: list[str]) -> tuple[int, dict[str, Any], list[dict[str, Any]], list[str]]:
+        """Run solver command, stream progress to status_path, and return outcome."""
+        print(f"[CFD] Démarrage solveur natif ({mode}): {' '.join(run_cmd)}", flush=True)
+        popen = subprocess.Popen(
+            run_cmd,
+            cwd=str(case_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        cur_state: dict[str, Any] = {
+            "iteration": 0,
+            "cl": None,
+            "cd": None,
+            "cm": None,
+            "residuals": {},
+        }
+        cur_rows: list[dict[str, Any]] = []
+        cur_lines: list[str] = []
+        assert popen.stdout is not None
+        for raw_line in popen.stdout:
+            sys.stdout.write(raw_line)
+            sys.stdout.flush()
+            stripped_ln = raw_line.rstrip("\r\n")
+            if stripped_ln:
+                cur_lines.append(stripped_ln)
+            prev_iter = cur_state["iteration"]
+            prev_cl = cur_state["cl"]
+            _parse_solver_line(raw_line, cur_state)
+            if (
+                cur_state["iteration"] != prev_iter
+                or cur_state["residuals"]
+                or (cur_state["cl"] is not None and cur_state["cl"] != prev_cl)
+            ):
+                cur_rows.append(
+                    {
+                        "iteration": int(cur_state["iteration"]),
+                        "cl": cur_state["cl"],
+                        "cd": cur_state["cd"],
+                        "cm": cur_state["cm"],
+                        **{f"res_{k}": v for k, v in cur_state["residuals"].items()},
+                    }
+                )
+                _atomic_write_json(
+                    status_path,
+                    {
+                        "design_id": cfg["design_id"],
+                        "status": "running",
+                        "mode": mode,
+                        "is_fallback": False,
+                        "iteration": int(cur_state["iteration"]),
+                        "max_iterations": max_iters,
+                        "fraction": min(1.0, float(cur_state["iteration"]) / max(1, max_iters)),
+                        "pid": os.getpid(),
+                        "cl": cur_state["cl"],
+                        "cd": cur_state["cd"],
+                        "cm": cur_state["cm"],
+                        "residuals": cur_state["residuals"],
+                        "elapsed_s": float(time.time() - t0),
+                        "error": "",
+                    },
+                )
+            if stop_path.exists():
+                print("[CFD] STOP détecté : arrêt du solveur natif.", flush=True)
+                popen.terminate()
+                break
+        run_rc = int(popen.wait(timeout=10))
+        return run_rc, cur_state, cur_rows, cur_lines
 
     cmd = build_solver_command(
         mode,
@@ -2247,73 +2608,28 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
         docker_image=str(meta.get("docker_image", "opencfd/openfoam-default")),
         mpirun_executable=meta.get("mpirun_executable"),
     )
+    rc, state, history_rows, collected_lines = _run_worker_cmd(cmd)
+    if (
+        mode == "su2"
+        and rc != 0
+        and effective_procs > 1
+        and not stop_path.exists()
+        and _is_mpi_launcher_startup_crash("\n".join(collected_lines), int(state.get("iteration", 0)))
+    ):
+        print(
+            f"[CFD] Lanceur MPI en échec au démarrage (code {rc}, np={effective_procs}) : "
+            "bascule automatique en exécution série SU2_CFD.",
+            flush=True,
+        )
+        cmd_serial = build_solver_command(
+            "su2",
+            case_dir,
+            solver_executable=solver_exe,
+            n_procs=1,
+            mpirun_executable=None,
+        )
+        rc, state, history_rows, collected_lines = _run_worker_cmd(cmd_serial)
 
-    print(f"[CFD] Démarrage solveur natif ({mode}): {' '.join(cmd)}", flush=True)
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(case_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-
-    state: dict[str, Any] = {
-        "iteration": 0,
-        "cl": None,
-        "cd": None,
-        "cm": None,
-        "residuals": {},
-    }
-    history_rows: list[dict[str, Any]] = []
-    collected_lines: list[str] = []
-
-    assert proc.stdout is not None
-    for raw_line in proc.stdout:
-        sys.stdout.write(raw_line)
-        sys.stdout.flush()
-        stripped_ln = raw_line.rstrip("\r\n")
-        if stripped_ln:
-            collected_lines.append(stripped_ln)
-        prev_iter = state["iteration"]
-        _parse_solver_line(raw_line, state)
-        if state["iteration"] != prev_iter or state["residuals"]:
-            history_rows.append(
-                {
-                    "iteration": int(state["iteration"]),
-                    "cl": state["cl"],
-                    "cd": state["cd"],
-                    "cm": state["cm"],
-                    **{f"res_{k}": v for k, v in state["residuals"].items()},
-                }
-            )
-            _atomic_write_json(
-                status_path,
-                {
-                    "design_id": cfg["design_id"],
-                    "status": "running",
-                    "mode": mode,
-                    "is_fallback": False,
-                    "iteration": int(state["iteration"]),
-                    "max_iterations": max_iters,
-                    "fraction": min(1.0, float(state["iteration"]) / max(1, max_iters)),
-                    "pid": os.getpid(),
-                    "cl": state["cl"],
-                    "cd": state["cd"],
-                    "cm": state["cm"],
-                    "residuals": state["residuals"],
-                    "elapsed_s": float(time.time() - t0),
-                    "error": "",
-                },
-            )
-        if stop_path.exists():
-            print("[CFD] STOP détecté : arrêt du solveur natif.", flush=True)
-            proc.terminate()
-            break
-
-    rc = proc.wait(timeout=10)
     elapsed = float(time.time() - t0)
 
     if history_rows:
@@ -2346,7 +2662,11 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
             "\n".join(collected_lines),
             log_path=case_dir / "solver.log",
         )
-        err_detail = f" ({diag})" if diag else ""
+        err_msg = (
+            f"{diag} — Le solveur {mode} s'est terminé avec le code {rc}."
+            if diag
+            else f"Le solveur {mode} s'est terminé avec le code {rc}."
+        )
         _atomic_write_json(
             status_path,
             {
@@ -2363,7 +2683,7 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                 "cm": state["cm"],
                 "residuals": state["residuals"],
                 "elapsed_s": elapsed,
-                "error": f"Le solveur {mode} s'est terminé avec le code {rc}.{err_detail}",
+                "error": err_msg,
             },
         )
         return
@@ -2753,14 +3073,6 @@ def list_cfd_cases(cases_root: str | Path = "cfd_cases") -> list[Path]:
 # --------------------------------------------------------------------------- #
 # Bloc 6 — Orchestration CFD RANS multi-candidats en lot
 # --------------------------------------------------------------------------- #
-_SU2_TABLE_ROW_RE = re.compile(
-    r"^\|\s*([0-9]+)\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
-    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
-    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
-    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)"
-    r"\s*\|\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|nan|inf|-inf)\s*\|",
-    re.IGNORECASE,
-)
 
 
 @dataclass
@@ -2779,7 +3091,10 @@ class CandidateResult:
     param_mode: str = "smooth"
     winglets: WingletConfig | Mapping[str, Any] | None = None
     fins: FinConfig | Mapping[str, Any] | None = None
+    tail: TailConfig | Mapping[str, Any] | None = None
     propeller: PropellerConfig | Mapping[str, Any] | None = None
+    jet: JetConfig | Mapping[str, Any] | None = None
+    propulsion: PropulsionConfig | Mapping[str, Any] | str | None = None
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
@@ -2811,6 +3126,8 @@ class CfdOptions:
     solver_executable: str | None = None
     solver_search_path: str | None = None
     output_paraview: bool = True
+    actdisk_type: str = "VARIABLES_JUMP"
+    actdisk_jump: str = "RATIO"
 
     def __post_init__(self) -> None:
         self.max_iterations = int(self.max_iterations)
@@ -2976,6 +3293,23 @@ def _coerce_mission_and_context(mission_config: Any) -> tuple[Mission, str, Wing
     raise TypeError(f"mission_config invalide : {type(mission_config).__name__}.")
 
 
+def _resolve_winglet_config_local(raw: Any) -> WingletConfig | None:
+    """Normalize an optional WingletConfig or mapping cleanly."""
+    if raw is None:
+        return None
+    if isinstance(raw, WingletConfig):
+        return raw
+    if isinstance(raw, Mapping):
+        return WingletConfig(**{k: v for k, v in raw.items() if k in WingletConfig.__dataclass_fields__})
+    return WingletConfig(
+        enabled=bool(getattr(raw, "enabled", False)),
+        height_m=float(getattr(raw, "height_m", 0.08)),
+        cant_angle_deg=float(getattr(raw, "cant_angle_deg", 80.0)),
+        taper_ratio=float(getattr(raw, "taper_ratio", 0.75)),
+        toe_in_deg=float(getattr(raw, "toe_in_deg", 10.0)),
+    )
+
+
 def build_su2_mesh(
     airplane_or_stl: Any,
     output_su2_path: Path | str,
@@ -2986,69 +3320,78 @@ def build_su2_mesh(
     wall_mesh_size: float | None = None,
     farfield_mesh_size: float | None = None,
     algorithm_3d: int = 1,
+    tail: TailConfig | Mapping[str, Any] | None = None,
     propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    jet: JetConfig | Mapping[str, Any] | None = None,
+    propulsion: PropulsionConfig | Mapping[str, Any] | str | None = None,
     x_te_root: float | None = None,
+    jet_inlet_marker: str | None = "jet_inlet",
+    jet_outlet_marker: str | None = "jet_outlet",
 ) -> Path:
     """Build a watertight STL from an AeroSandbox Airplane (or reuse STL) and mesh the SU2 fluid volume."""
     out_su2 = Path(output_su2_path)
     out_su2.parent.mkdir(parents=True, exist_ok=True)
 
     fin_ctx = getattr(airplane_or_stl, "_droneopt_fins_ctx", None) if not isinstance(airplane_or_stl, (str, Path)) else None
-    eff_propeller = _resolve_propeller_config(
-        propeller
-        if propeller is not None
-        else (fin_ctx.get("propeller") if isinstance(fin_ctx, Mapping) else None)
+    ctx_map = fin_ctx if isinstance(fin_ctx, Mapping) else {}
+    resolved_tail = _resolve_tail_config(tail if tail is not None else ctx_map.get("tail"))
+    _prop_mode, eff_propeller, eff_jet = _resolve_propulsion_mode(
+        ctx_map or None,
+        propulsion=propulsion,
+        propeller=propeller if propeller is not None else ctx_map.get("propeller"),
+        jet=jet if jet is not None else ctx_map.get("jet"),
     )
-    if isinstance(fin_ctx, Mapping) and fin_ctx.get("fins") is not None and fin_ctx["fins"].enabled:
-        stl_file = Path(stl_path) if stl_path is not None else (out_su2.parent / "geometry.stl")
-        stl_file.parent.mkdir(parents=True, exist_ok=True)
-        generate_su2_mesh_with_fins(
-            stl_file,
-            out_su2,
-            mesh_size_farfield=farfield_mesh_size,
-            mesh_size_wall=wall_mesh_size,
-            wing_geom=fin_ctx["wing_design"],
-            fin_config=fin_ctx["fins"],
-            propeller=eff_propeller,
-            mission=Mission(thickness_ratio=float(fin_ctx["thickness_ratio"])),
-            winglets=fin_ctx.get("winglets"),
-            dihedral_deg=float(fin_ctx.get("dihedral_deg", 0.0)),
-            farfield_radius=farfield_radius,
-            minimum_te_thickness=minimum_te_thickness,
-            algorithm_3d=algorithm_3d,
-        )
-        return out_su2
-
-    resolved_x_te = x_te_root
-    if resolved_x_te is None and isinstance(fin_ctx, Mapping) and fin_ctx.get("wing_design") is not None:
-        pf_ctx = planform(fin_ctx["wing_design"])
-        resolved_x_te = float(pf_ctx.x_le[0]) + float(pf_ctx.c[0])
+    prop_active = eff_propeller is not None and eff_propeller.enabled
+    jet_active = eff_jet is not None and eff_jet.enabled
+    fins_obj = _resolve_fin_config(ctx_map.get("fins")) if ctx_map.get("fins") is not None else None
 
     if isinstance(airplane_or_stl, (str, Path)):
         stl_file = Path(airplane_or_stl)
     else:
         stl_file = Path(stl_path) if stl_path is not None else (out_su2.parent / "geometry.stl")
         stl_file.parent.mkdir(parents=True, exist_ok=True)
-        wing_mesh = build_wing_mesh(
-            airplane_or_stl,
-            minimum_airfoil_TE_thickness=minimum_te_thickness,
-        )
+        wm_sig = inspect.signature(build_wing_mesh).parameters
+        wm_kw: dict[str, Any] = {"minimum_airfoil_TE_thickness": minimum_te_thickness}
+        if "tail" in wm_sig and resolved_tail is not None:
+            wm_kw["tail"] = resolved_tail
+        if "jet" in wm_sig and eff_jet is not None and jet_active:
+            wm_kw["jet"] = eff_jet
+        wing_mesh = build_wing_mesh(airplane_or_stl, **wm_kw)
         export_stl(
             wing_mesh,
             stl_file,
             minimum_TE_thickness=minimum_te_thickness,
         )
 
-    return generate_volume_mesh(
+    resolved_x_te = x_te_root
+    wing_design_ctx = ctx_map.get("wing_design")
+    if resolved_x_te is None and wing_design_ctx is not None:
+        pf_ctx = planform(wing_design_ctx)
+        resolved_x_te = float(pf_ctx.x_le[0]) + float(pf_ctx.c[0])
+
+    thickness_val = float(ctx_map.get("thickness_ratio", 0.1008)) if ctx_map else 0.1008
+    build_cfd_su2_volume_mesh(
         stl_file,
         out_su2,
+        wing_design=wing_design_ctx,
+        thickness_ratio=thickness_val,
+        mission=Mission(thickness_ratio=thickness_val),
+        winglets=_resolve_winglet_config_local(ctx_map.get("winglets")) if ctx_map else None,
+        fins=fins_obj,
+        tail=resolved_tail,
+        propeller=eff_propeller if prop_active else None,
+        jet=eff_jet if jet_active else None,
+        dihedral_deg=float(ctx_map.get("dihedral_deg", 0.0)) if ctx_map else 0.0,
+        minimum_te_thickness=minimum_te_thickness,
         farfield_radius=farfield_radius,
         wall_mesh_size=wall_mesh_size,
         farfield_mesh_size=farfield_mesh_size,
         algorithm_3d=algorithm_3d,
-        propeller=eff_propeller,
         x_te_root=resolved_x_te,
+        jet_inlet_marker=jet_inlet_marker if jet_active else None,
+        jet_outlet_marker=jet_outlet_marker if jet_active else None,
     )
+    return out_su2
 
 
 def write_su2_cfg(
@@ -3067,9 +3410,13 @@ def write_su2_cfg(
     cfl_number: float = 2.0,
     output_paraview: bool = True,
     propeller: PropellerConfig | Mapping[str, Any] | None = None,
+    jet: JetConfig | Mapping[str, Any] | None = None,
+    tail: TailConfig | Mapping[str, Any] | None = None,
     cd_vlm: float | None = None,
     delta_p_disk_pa: float | None = None,
     actdisk_type: str = "VARIABLES_JUMP",
+    actdisk_jump: str = "RATIO",
+    available_markers: set[str] | frozenset[str] | Sequence[str] | Mapping[str, Any] | None = None,
 ) -> Path:
     """Write a SU2 RANS k-omega SST configuration file with optional Cauchy drag convergence."""
     target = Path(cfg_path)
@@ -3090,9 +3437,13 @@ def write_su2_cfg(
         cfl_number=cfl_number,
         output_paraview=output_paraview,
         propeller=propeller,
+        jet=jet,
+        tail=tail,
         cd_vlm=cd_vlm,
         delta_p_disk_pa=delta_p_disk_pa,
         actdisk_type=actdisk_type,
+        actdisk_jump=actdisk_jump,
+        available_markers=available_markers,
     )
     target.write_text(content, encoding="utf-8")
     return target
@@ -3127,6 +3478,7 @@ def _populate_fallback_vtu(
     )
     winglets = WingletConfig(**wl_dict) if isinstance(wl_dict, dict) else None
     vtu_path = cdir / "results" / "flow_solution.vtu"
+    raw_cg_m = ref.get("x_cg_m")
     grid = generate_synthetic_cfd_vtu(
         wing_design,
         output_path=None,
@@ -3136,7 +3488,7 @@ def _populate_fallback_vtu(
         alpha_deg=float(cfg_dict.get("alpha_deg", 3.0)),
         v_inf_ms=v_inf,
         altitude_m=alt_m,
-        x_cg_m=float(ref.get("x_cg_m")) if ref.get("x_cg_m") is not None else None,
+        x_cg_m=float(raw_cg_m) if raw_cg_m is not None else None,
         override_summary=summary,
     )
     # Add canonical SU2 field aliases expected by CFD Physics UI
@@ -3367,8 +3719,11 @@ def run_su2_simulation(
     elapsed = float(time.time() - t0)
     if rc != 0:
         diag = extract_su2_error_summary(combined_log, log_path=log_path)
-        tail_hint = f" ({diag})" if diag else ""
-        raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {rc}.{tail_hint}")
+        if diag:
+            if log_callback is not None:
+                log_callback(f"[CFD] ERREUR SU2: {diag}")
+            raise RuntimeError(f"{diag} (SU2_CFD s'est terminé avec le code d'erreur {rc})")
+        raise RuntimeError(f"SU2_CFD s'est terminé avec le code d'erreur {rc}.")
 
     return {
         "returncode": rc,
@@ -3425,12 +3780,6 @@ def extract_su2_results(
         state: dict[str, Any] = {"iteration": 0, "cl": None, "cd": None, "cm": None, "residuals": {}}
         for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
             _parse_solver_line(line, state)
-            m_tab = _SU2_TABLE_ROW_RE.match(line.strip())
-            if m_tab:
-                state["iteration"] = int(m_tab.group(1))
-                state["cl"] = float(m_tab.group(4))
-                state["cd"] = float(m_tab.group(5))
-                state["cm"] = float(m_tab.group(6))
         cl_val = state["cl"]
         cd_val = state["cd"]
         cmy_val = float(state["cm"]) if state["cm"] is not None and np.isfinite(float(state["cm"])) else None
@@ -3480,7 +3829,7 @@ def _resolve_candidate_geometry_inputs(
     param_mode: str,
     winglets: WingletConfig | Mapping[str, Any] | None,
     opts: CfdOptions,
-) -> tuple[WingDesign, float, WingletConfig | None, float, float, float, float, str]:
+) -> tuple[WingDesign, float, WingletConfig | None, float, float, float, float, float]:
     """Normalize candidate design, operating point, and reference CG for batch CFD execution."""
     cand_param_mode = param_mode
     cand_winglets = winglets
@@ -3527,7 +3876,6 @@ def _resolve_candidate_geometry_inputs(
     alpha_eff = float(opts.alpha_deg) if opts.alpha_deg is not None else cand_alpha
     beta_eff = float(opts.beta_deg) if opts.beta_deg is not None else cand_beta
     v_inf = float(opts.v_inf_ms) if opts.v_inf_ms is not None else float(mission.v_cruise)
-    alt_m = float(opts.altitude_m) if opts.altitude_m is not None else float(mission.altitude_m)
 
     pf = planform(wing_design)
     x_cg_eff = float(cand_x_cg) if (cand_x_cg is not None and np.isfinite(cand_x_cg)) else 0.30 * float(pf.c[0])
@@ -3618,6 +3966,19 @@ def _execute_single_cfd_case(
         elif getattr(cand, "fins", None) is not None:
             cand_fins = getattr(cand, "fins")
 
+        cand_tail = getattr(mission, "tail", None)
+        if isinstance(cand, CandidateResult) and cand.tail is not None:
+            cand_tail = cand.tail
+        elif isinstance(cand, Mapping) and cand.get("tail") is not None:
+            cand_tail = cand["tail"]
+        elif getattr(cand, "tail", None) is not None:
+            cand_tail = getattr(cand, "tail")
+        resolved_tail = _extract_tail_from_design(cand, cand_tail)
+
+        cand_propulsion = getattr(cand, "propulsion", None) if not isinstance(cand, Mapping) else cand.get("propulsion")
+        if cand_propulsion is None and hasattr(mission, "active_propulsion_mode"):
+            cand_propulsion = getattr(mission, "active_propulsion_mode")
+
         cand_propeller = getattr(mission, "propeller", None)
         if isinstance(cand, CandidateResult) and cand.propeller is not None:
             cand_propeller = cand.propeller
@@ -3625,7 +3986,24 @@ def _execute_single_cfd_case(
             cand_propeller = cand["propeller"]
         elif getattr(cand, "propeller", None) is not None:
             cand_propeller = getattr(cand, "propeller")
-        resolved_prop = _resolve_propeller_config(cand_propeller)
+
+        cand_jet = getattr(mission, "jet", None)
+        if isinstance(cand, CandidateResult) and cand.jet is not None:
+            cand_jet = cand.jet
+        elif isinstance(cand, Mapping) and cand.get("jet") is not None:
+            cand_jet = cand["jet"]
+        elif getattr(cand, "jet", None) is not None:
+            cand_jet = getattr(cand, "jet")
+
+        prop_mode, resolved_prop, resolved_jet = _resolve_propulsion_mode(
+            cand,
+            mission,
+            propulsion=cand_propulsion,
+            propeller=cand_propeller,
+            jet=cand_jet,
+        )
+        prop_active = prop_mode == "propeller" and resolved_prop is not None and resolved_prop.enabled
+        jet_active = prop_mode == "jet" and resolved_jet is not None and resolved_jet.enabled
 
         airplane_kw: dict[str, Any] = {
             "mission": effective_mission,
@@ -3635,13 +4013,18 @@ def _execute_single_cfd_case(
         }
         if cand_fins is not None:
             airplane_kw["fins"] = cand_fins
-        if resolved_prop is not None and resolved_prop.enabled:
+        ab_sig = inspect.signature(build_airplane_3d).parameters
+        if "tail" in ab_sig and resolved_tail is not None and resolved_tail.enabled:
+            airplane_kw["tail"] = resolved_tail
+        if prop_active and resolved_prop is not None:
             airplane_kw["propeller"] = resolved_prop
+        if "jet" in ab_sig and jet_active and resolved_jet is not None:
+            airplane_kw["jet"] = resolved_jet
         airplane = build_airplane_3d(wing_design, **airplane_kw)
 
         x_te_root = float(pf.x_le[0]) + float(pf.c[0])
         eff_cd_vlm = float(cd_vlm) if (np.isfinite(cd_vlm) and cd_vlm > 0.0) else None
-        if resolved_prop is not None and resolved_prop.enabled and eff_cd_vlm is None:
+        if (prop_active or jet_active) and eff_cd_vlm is None:
             eff_fins_obj = _extract_fins_from_design(cand, cand_fins)
             eff_cd_vlm = _estimate_cruise_cd_vlm(
                 wing_design,
@@ -3650,6 +4033,8 @@ def _execute_single_cfd_case(
                 cfd_cfg,
                 winglets=resolved_winglets,
                 fins=eff_fins_obj,
+                tail=resolved_tail,
+                jet=resolved_jet if jet_active else None,
             )
 
         metadata = {
@@ -3674,7 +4059,11 @@ def _execute_single_cfd_case(
                 "thickness_ratio": float(thickness_ratio),
             },
             "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
+            "fins": asdict(cand_fins) if isinstance(cand_fins, FinConfig) else (dict(cand_fins) if isinstance(cand_fins, Mapping) else None),
+            "tail": asdict(resolved_tail) if resolved_tail is not None else None,
             "propeller": asdict(resolved_prop) if resolved_prop is not None else None,
+            "jet": asdict(resolved_jet) if resolved_jet is not None else None,
+            "propulsion_mode": prop_mode,
             "mode": opts.preferred_solver,
         }
         _atomic_write_json(case_dir / "case_metadata.json", metadata)
@@ -3687,16 +4076,34 @@ def _execute_single_cfd_case(
             "farfield_mesh_size": opts.farfield_mesh_size,
             "algorithm_3d": opts.algorithm_3d,
         }
-        if resolved_prop is not None and resolved_prop.enabled:
+        bm_sig = inspect.signature(build_su2_mesh).parameters
+        if "tail" in bm_sig and resolved_tail is not None and resolved_tail.enabled:
+            mesh_kw["tail"] = resolved_tail
+        if prop_active and resolved_prop is not None:
             mesh_kw["propeller"] = resolved_prop
             mesh_kw["x_te_root"] = x_te_root
+        if "jet" in bm_sig and jet_active and resolved_jet is not None:
+            mesh_kw["jet"] = resolved_jet
+            mesh_kw["x_te_root"] = x_te_root
+        if "propulsion" in bm_sig and prop_mode is not None:
+            mesh_kw["propulsion"] = prop_mode
         _emit_status("Maillage Gmsh")
         _emit_log(f"[CFD:{design_id}] Construction maillage volumique Gmsh -> volume_mesh.su2...")
-        build_su2_mesh(
+        su2_mesh_out = build_su2_mesh(
             airplane,
             geom_dir / "volume_mesh.su2",
             **mesh_kw,
         )
+        available_markers: set[str] | None = None
+        su2_mesh_candidate = Path(su2_mesh_out) if su2_mesh_out is not None else (geom_dir / "volume_mesh.su2")
+        if su2_mesh_candidate.is_file() and su2_mesh_candidate.stat().st_size > 0:
+            try:
+                parsed_markers = list_nonempty_su2_markers(su2_mesh_candidate)
+                if parsed_markers:
+                    available_markers = parsed_markers
+            except Exception:  # noqa: BLE001
+                available_markers = None
+
         cfg_kw: dict[str, Any] = {
             "s_ref": s_ref,
             "c_ref": c_ref,
@@ -3709,9 +4116,21 @@ def _execute_single_cfd_case(
             "cfl_number": opts.cfl_number,
             "output_paraview": opts.output_paraview,
         }
-        if resolved_prop is not None and resolved_prop.enabled:
+        wc_sig = inspect.signature(write_su2_cfg).parameters
+        if "tail" in wc_sig and resolved_tail is not None and resolved_tail.enabled:
+            cfg_kw["tail"] = resolved_tail
+        if prop_active and resolved_prop is not None:
             cfg_kw["propeller"] = resolved_prop
             cfg_kw["cd_vlm"] = eff_cd_vlm
+            if "actdisk_type" in wc_sig:
+                cfg_kw["actdisk_type"] = opts.actdisk_type
+            if "actdisk_jump" in wc_sig:
+                cfg_kw["actdisk_jump"] = opts.actdisk_jump
+        if "jet" in wc_sig and jet_active and resolved_jet is not None:
+            cfg_kw["jet"] = resolved_jet
+            cfg_kw["cd_vlm"] = eff_cd_vlm
+        if "available_markers" in wc_sig and available_markers is not None:
+            cfg_kw["available_markers"] = available_markers
         cfg_file = write_su2_cfg(
             zero_dir / "su2_config.cfg",
             cfd_cfg,
