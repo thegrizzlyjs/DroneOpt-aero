@@ -52,10 +52,10 @@ from droneopt.config import (
 from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.viewport_3d import AerodynamicViewport3D
 from droneopt.desktop.widgets import (
-    StudioDragSlider,
     CollapsibleSection,
     HudOverlayWidget,
     PieMenuOverlay,
+    StudioDragSlider,
 )
 from droneopt.geometry_3d import (
     _fin_section_points_3d,
@@ -318,14 +318,13 @@ class _ViewportShortcutFilter(QObject):
             if event.key() == Qt.Key.Key_Z and not event.isAutoRepeat() and self._studio.pie_menu.isVisible():
                 self._studio.pie_menu.keyReleaseEvent(event)
                 return True
-        elif event.type() == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
-            if (
-                event.button() == Qt.MouseButton.RightButton
-                and self._studio.active_tool == "ruler"
-            ):
-                self._studio._reset_ruler_on_right_click()
-                event.accept()
-                return True
+        elif event.type() == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent) and (
+            event.button() == Qt.MouseButton.RightButton
+            and self._studio.active_tool == "ruler"
+        ):
+            self._studio._reset_ruler_on_right_click()
+            event.accept()
+            return True
         return super().eventFilter(watched, event)
 
 
@@ -528,7 +527,7 @@ def _build_tail_preview_mesh(pf: Any, tail: TailConfig | None) -> pv.PolyData | 
                 res = ext_fn(tail, x_te_root) if "x" in second_name.lower() else ext_fn(tail, pf)
                 if isinstance(res, pv.PolyData) and res.n_cells > 0:
                     return res
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     x_te_root = float(pf.x_le[0]) + float(pf.c[0])
@@ -728,7 +727,7 @@ def _build_jet_preview_mesh(
                 res = ext_fn(jet, pf, tail=tail) if "tail" in sig.parameters else ext_fn(jet, pf)
                 if isinstance(res, pv.PolyData) and res.n_cells > 0:
                     return res
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     x_te_root = float(pf.x_le[0]) + float(pf.c[0])
@@ -1228,14 +1227,14 @@ class AerodynamicViewportStudio(QWidget):
 
         try:
             self.plotter.add_axes(interactive=not self.viewport_3d.is_offscreen)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         try:
             if self._metric_grid_visible:
                 self.plotter.show_grid(color="#3A3A3A")
             elif hasattr(self.plotter, "remove_bounds_axes"):
                 self.plotter.remove_bounds_axes()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
         # Éclairage studio 3 points (Key frontal fort, Fill latéral doux, Rim rétro-rasant)
@@ -1248,7 +1247,7 @@ class AerodynamicViewportStudio(QWidget):
             self.studio_lights = [key_light, fill_light, rim_light]
             for light in self.studio_lights:
                 self.plotter.add_light(light)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     def _build_internal_structure_meshes(self, design: Any, pf: Any) -> dict[str, pv.PolyData]:
@@ -1816,12 +1815,12 @@ class AerodynamicViewportStudio(QWidget):
         if self.plotter is not None:
             try:
                 self.plotter.remove_actor("flow_surface")
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         self.last_cfd_info = dict(info)
         self.last_cfd_path = str(vtu_path)
         self._preview_flow_volume = None
-        self._part_meshes = {k: None for k in self._part_meshes}
+        self._part_meshes = dict.fromkeys(self._part_meshes)
         self.winglets_actor = None
         self.fins_actor = None
         self.tail_cone_actor = None
@@ -2109,7 +2108,7 @@ class AerodynamicViewportStudio(QWidget):
                 elif hasattr(self.plotter, "remove_bounds_axes"):
                     self.plotter.remove_bounds_axes()
                 self.plotter.render()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         return self._metric_grid_visible
 
@@ -2246,7 +2245,7 @@ class AerodynamicViewportStudio(QWidget):
         x_val = float(self.slider_rake_x.value) if x_pos is None else float(x_pos)
         z_val = float(self.slider_rake_z.value) if z_pos is None else float(z_pos)
         frac = float(np.clip(self.slider_rake_span.value if span_fraction is None else span_fraction, 0.10, 1.0))
-        seeds = max(4, min(120, int(round(self.slider_rake_n_seeds.value)) if n_seeds is None else int(n_seeds)))
+        seeds = max(4, min(120, round(self.slider_rake_n_seeds.value) if n_seeds is None else int(n_seeds)))
 
         self._syncing_tool_controls = True
         try:
@@ -2547,7 +2546,7 @@ class AerodynamicViewportStudio(QWidget):
             if norm == "Wireframe":
                 try:
                     self.plotter.remove_scalar_bar()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 for _pk, _aa, _an, _col, _mk, comp_actor in component_actors:
                     if comp_actor is None:
@@ -2562,7 +2561,7 @@ class AerodynamicViewportStudio(QWidget):
             elif norm == "Solid Clay":
                 try:
                     self.plotter.remove_scalar_bar()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 for part_key, _aa, _an, default_col, _mk, comp_actor in component_actors:
                     if comp_actor is None:
@@ -2582,7 +2581,7 @@ class AerodynamicViewportStudio(QWidget):
             elif norm == "X-Ray":
                 try:
                     self.plotter.remove_scalar_bar()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 for _pk, _aa, _an, _col, _mk, comp_actor in component_actors:
                     if comp_actor is None:
@@ -2844,7 +2843,7 @@ class AerodynamicViewportStudio(QWidget):
         pts_list: list[np.ndarray] = []
         lines_list: list[int] = []
         idx = 0
-        n_ticks = max(2, int(math.floor(dist / step)) + 1)
+        n_ticks = max(2, math.floor(dist / step) + 1)
         for k in range(n_ticks):
             s = min(dist, k * step)
             is_major = (k % 5 == 0) or (k == n_ticks - 1)
@@ -2947,7 +2946,7 @@ class AerodynamicViewportStudio(QWidget):
                     )
                     if a_lbl is not None:
                         actors.append(a_lbl)
-                except Exception:  # noqa: BLE001 - safe fallback on headless label fonts
+                except Exception:
                     pass
             self.ruler_actors = actors
             self.plotter.render()
@@ -3011,7 +3010,7 @@ class AerodynamicViewportStudio(QWidget):
                     dcp_arr = np.asarray(panels.get("delta_cp", []), dtype=float).ravel()
                     if idx < dcp_arr.size and math.isfinite(float(dcp_arr[idx])):
                         vlm_dcp = float(dcp_arr[idx])
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
         if isinstance(self._last_vlm_metrics, Mapping):
@@ -3024,7 +3023,7 @@ class AerodynamicViewportStudio(QWidget):
                         val = float(np.interp(abs(float(xyz[1])), np.abs(y_sp), cl_sp))
                         if math.isfinite(val):
                             vlm_cl = val
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
         return (vlm_dcp, vlm_cl)
 

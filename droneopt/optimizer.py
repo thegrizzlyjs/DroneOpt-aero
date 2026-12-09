@@ -146,17 +146,17 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
         df.to_csv(outdir / "history.csv", index=False)
         _write_json(
             progress_path,
-            dict(
-                status="done",
-                gen=1,
-                n_gen=1,
-                evals=1,
-                feasible_in_pop=int(df["feasible"].sum()),
-                pop=1,
-                elapsed_s=time.time() - t_start,
-                n_valid=int(df["valid"].sum()),
-                n_feasible=int(df["feasible"].sum()),
-            ),
+            {
+                "status": "done",
+                "gen": 1,
+                "n_gen": 1,
+                "evals": 1,
+                "feasible_in_pop": int(df["feasible"].sum()),
+                "pop": 1,
+                "elapsed_s": time.time() - t_start,
+                "n_valid": int(df["valid"].sum()),
+                "n_feasible": int(df["feasible"].sum()),
+            },
         )
         return
 
@@ -192,12 +192,12 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             pop = algorithm.pop
             feas = int(np.sum(pop.get("feasible"))) if pop.get("feasible") is not None else 0
             elapsed = time.time() - t_start
-            _write_json(progress_path, dict(
-                status="running", gen=algorithm.n_gen, n_gen=job.algo.n_gen, evals=state["evals"],
-                feasible_in_pop=feas, pop=len(pop), elapsed_s=elapsed,
-                n_valid=int(sum(h["valid"] for h in history)),
-                n_feasible=int(sum(h["feasible"] for h in history)),
-            ))
+            _write_json(progress_path, {
+                "status": "running", "gen": algorithm.n_gen, "n_gen": job.algo.n_gen, "evals": state["evals"],
+                "feasible_in_pop": feas, "pop": len(pop), "elapsed_s": elapsed,
+                "n_valid": int(sum(h["valid"] for h in history)),
+                "n_feasible": int(sum(h["feasible"] for h in history)),
+            })
             if algorithm.n_gen % 5 == 0:
                 pd.DataFrame(history).to_csv(outdir / "history.csv", index=False)
             limit = job.algo.time_limit_min * 60
@@ -210,12 +210,12 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
         X0 = latin_hypercube(pop, lo[free], hi[free], job.algo.seed)
         X0[0] = x0[free]                                  # le design de départ fait partie de la population initiale
         algo = NSGA2(pop_size=pop, sampling=X0, eliminate_duplicates=True)
-        _write_json(progress_path, dict(status="running", gen=0, n_gen=job.algo.n_gen, evals=0,
-                                        feasible_in_pop=0, pop=pop, elapsed_s=0.0, n_valid=0, n_feasible=0))
+        _write_json(progress_path, {"status": "running", "gen": 0, "n_gen": job.algo.n_gen, "evals": 0,
+                                        "feasible_in_pop": 0, "pop": pop, "elapsed_s": 0.0, "n_valid": 0, "n_feasible": 0})
         minimize(problem, algo, get_termination("n_gen", job.algo.n_gen),
                  seed=job.algo.seed, callback=Progress(), verbose=False)
         status = "stopped" if stop_path.exists() else "done"
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         status = f"error: {type(e).__name__}: {e}"
     finally:
         if pool is not None:

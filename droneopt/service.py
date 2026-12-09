@@ -20,27 +20,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .config import (
-    BatteryBay,
-    EFFORT_PRESETS,
-    JobConfig,
-    OBJECTIVES,
-    decode,
-    infer_param_mode,
-    keys_for,
-    planform,
-    update_bounds_from_rows,
-    variables_for,
-    variables_near_bounds,
-)
 from .aero import compute_vlm_polar, profile_cd0
 from .cfd_runner import (
     BatchCfdCandidateResult,
-    CFDConfig,
     CandidateResult,
+    CFDConfig,
     CfdOptions,
     allocate_cfd_cpu_cores,
-    default_standard_binary_dirs,
     detect_cfd_solvers,
     launch_cfd_case,
     list_cfd_cases,
@@ -48,10 +34,28 @@ from .cfd_runner import (
     prepare_cfd_case,
     read_cfd_status,
     read_solver_log_tail,
-    resolve_resource_path,
     run_cfd_batch,
     run_single_cfd,
     stop_cfd_case,
+)
+from .cfd_runner import (
+    default_standard_binary_dirs as default_standard_binary_dirs,
+)
+from .cfd_runner import (
+    resolve_resource_path as resolve_resource_path,
+)
+from .config import (
+    EFFORT_PRESETS,
+    OBJECTIVES,
+    BatteryBay,
+    JobConfig,
+    decode,
+    infer_param_mode,
+    keys_for,
+    planform,
+    update_bounds_from_rows,
+    variables_for,
+    variables_near_bounds,
 )
 from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
@@ -62,8 +66,6 @@ from .geometry_3d import (
     Viewer3DOptions,
     build_3d_plotter,
     build_airplane_3d,
-    build_fast_aircraft_preview_mesh,
-    build_fast_propeller_preview_mesh,
     build_propeller_3d_assembly,
     build_wing_mesh,
     export_cad_step_assembly,
@@ -75,6 +77,12 @@ from .geometry_3d import (
     select_cfd_result_file,
     select_render_backend,
     validate_mesh,
+)
+from .geometry_3d import (
+    build_fast_aircraft_preview_mesh as build_fast_aircraft_preview_mesh,
+)
+from .geometry_3d import (
+    build_fast_propeller_preview_mesh as build_fast_propeller_preview_mesh,
 )
 from .plots import METRIC_LABELS
 from .selection import (
@@ -110,7 +118,7 @@ def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
     for v in variables_for(job.param_mode):
         lo, hi, x0, fr = job.bounds_for(v.key)
         rows.append(
-            dict(Variable=v.label, Unité=v.unit, Min=lo, Départ=x0, Max=hi, Figé=fr)
+            {"Variable": v.label, "Unité": v.unit, "Min": lo, "Départ": x0, "Max": hi, "Figé": fr}
         )
     return rows
 
@@ -227,7 +235,7 @@ def evaluate_design_with_polar(
         result["spanwise"] = polar_data.get("spanwise", {})
         result["vlm_panels"] = polar_data.get("vlm_panels", {})
         result["polar_error"] = ""
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         result["polar"] = {}
         result["flight_point"] = {}
         result["spanwise"] = {}
@@ -1230,8 +1238,10 @@ def build_cfd_batch_candidates(
 
 def default_batch_cfd_options(job: JobConfig | None = None) -> CfdOptions:
     """Build CfdOptions configured with the best locally available solver for Top-N audit."""
+    from .cfd_runner import SolverMode
+
     solvers = detect_cfd_solvers()
-    preferred = "su2" if solvers.su2_cfd else "fallback"
+    preferred: SolverMode = "su2" if solvers.su2_cfd else "fallback"
     return CfdOptions(
         max_iterations=800,
         cauchy_elems=100,
@@ -1284,9 +1294,9 @@ def build_cfd_comparison_table(
     ):
         top1_id = str(cfd_compromise["best"].get("design_id") or "")
     if not top1_id:
-        for rc in ranked_candidates:
-            if not rc.is_rejected and rc.final_rank == 1:
-                top1_id = rc.candidate_id
+        for cand_ranked in ranked_candidates:
+            if not cand_ranked.is_rejected and cand_ranked.final_rank == 1:
+                top1_id = cand_ranked.candidate_id
                 break
 
     def _opt_float(obj: Any, *keys: str) -> float | None:
@@ -1330,7 +1340,7 @@ def build_cfd_comparison_table(
         if d_cd is None and cd_cfd is not None and cd_vlm is not None and abs(cd_vlm) > 1e-12:
             d_cd = float(((cd_cfd - cd_vlm) / cd_vlm) * 100.0)
 
-        rc = rc_by_id.get(design_id)
+        rc: RankedCandidate | None = rc_by_id.get(design_id)
         fidelity = rc.fidelity_score if rc is not None else aero_fidelity_score(d_cl, d_cd)
         is_rejected = rc.is_rejected if rc is not None else (status == "FAILED")
         rej_reason = rc.rejection_reason if rc is not None else None
@@ -1488,11 +1498,12 @@ def run_single_design_cfd(
     eff_val = float(
         eval_metrics.get("finesse", cl_val / cd_val if abs(cd_val) > 1e-12 else 0.0) or 0.0
     )
-    alpha_val = float(
+    raw_alpha = (
         opts.alpha_deg
         if opts.alpha_deg is not None
         else getattr(job.mission, "alpha_deg", eval_metrics.get("alpha_trim_deg", 3.0))
     )
+    alpha_val = float(raw_alpha if raw_alpha is not None else 3.0)
     raw_cg = eval_metrics.get("x_cg_m")
     cg_val = float(raw_cg) if raw_cg is not None and np.isfinite(float(raw_cg)) else None
     cmy_val = float(eval_metrics.get("cm_trim", 0.0) or 0.0)
@@ -1722,7 +1733,7 @@ def build_certification_report_markdown(
         f"- **Effilement ($\\lambda$)** : {pf.taper:.3f}",
         f"- **Winglets** : {'Activés' if job.winglets.enabled else 'Désactivés'}",
         f"- **Dérives verticales** : {job.fins.layout if job.fins.enabled else 'Aucune'}",
-        f"- **Hélice propulsive arrière** : "
+        "- **Hélice propulsive arrière** : "
         + (
             f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
             if (prop is not None and prop.enabled)

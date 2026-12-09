@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pandas as pd
 import pyqtgraph as pg  # type: ignore[import-untyped]
 from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
@@ -273,6 +272,7 @@ class ParetoCfdTab(QWidget):
             cd_cfd = float(raw_cd_cfd) if raw_cd_cfd is not None and np.isfinite(float(raw_cd_cfd)) else None
 
             raw_delta = rec.get("delta_ld_pct")
+            delta_ld: float | None
             if raw_delta is not None and np.isfinite(float(raw_delta)):
                 delta_ld = float(raw_delta)
             else:

@@ -286,7 +286,7 @@ class ExportTab(QWidget):
             try:
                 self._viewport.capture_screenshot(shot_path, scale=1, transparent_background=True)
                 screenshot_name = shot_path.name
-            except Exception:  # noqa: BLE001
+            except Exception:
                 screenshot_name = None
 
         md_text = build_certification_report_markdown(

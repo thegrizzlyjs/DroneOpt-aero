@@ -8,8 +8,8 @@ from typing import Any
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-import pyvista as pv
 import pytest
+import pyvista as pv
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication
@@ -316,7 +316,9 @@ def test_t_panel_point_probe_safe_empty_click_and_hud_scalars(qapp: QApplication
 
         emitted: list[dict[str, Any]] = []
         studio.probePointSelected.connect(emitted.append)
-        center = tuple(float(v) for v in studio.viewport_3d.mesh_surface.center)
+        assert studio.viewport_3d.mesh_surface is not None
+        raw_c = studio.viewport_3d.mesh_surface.center
+        center = (float(raw_c[0]), float(raw_c[1]), float(raw_c[2]))
         payload = studio.probe_point(center)
         assert payload is not None
         assert studio.viewport_3d.current_probe_actor is not None
@@ -390,7 +392,8 @@ def test_properties_to_outliner_to_viewport_fins_tail_jet_pipeline(qapp: QApplic
         qapp.processEvents()
         assert ws.job_config.fins.enabled is False
         assert vp.fins_actor is None
-        assert "(Aucune)" in oe.find_item("fins").text(0)
+        fins_item = oe.find_item("fins")
+        assert fins_item is not None and "(Aucune)" in fins_item.text(0)
 
         pe.combo_fin_mode.setCurrentText("Simple dérive")
         qapp.processEvents()

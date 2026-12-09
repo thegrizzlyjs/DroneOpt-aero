@@ -77,7 +77,7 @@ def _sanitize_int(value: Any, default: int, *, min_val: int, max_val: int) -> in
     if isinstance(value, bool):
         return default
     try:
-        parsed = int(round(float(value)))
+        parsed = round(float(value))
     except (TypeError, ValueError):
         return default
     return max(min_val, min(max_val, parsed))
@@ -97,7 +97,7 @@ def _sanitize_splitters(raw: Any, defaults: dict[str, list[int]]) -> dict[str, l
                 valid = False
                 break
             try:
-                num = int(round(float(entry)))
+                num = round(float(entry))
             except (TypeError, ValueError):
                 valid = False
                 break

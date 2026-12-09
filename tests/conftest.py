@@ -26,6 +26,6 @@ def _flush_qt_and_gc_on_main_thread():
         app = QApplication.instance()
         if app is not None:
             app.processEvents()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     gc.collect()

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QEnterEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
 
@@ -34,13 +34,12 @@ class _LineEditEventFilter(QObject):
                 return True
         elif etype == QEvent.Type.FocusIn:
             self._slider._edit_had_focus = True
-        elif etype == QEvent.Type.FocusOut:
-            if (
-                self._slider._edit_had_focus
-                and not self._slider._editing_cancelled
-                and self._slider._line_edit.isVisible()
-            ):
-                self._slider._finish_text_editing()
+        elif etype == QEvent.Type.FocusOut and (
+            self._slider._edit_had_focus
+            and not self._slider._editing_cancelled
+            and self._slider._line_edit.isVisible()
+        ):
+            self._slider._finish_text_editing()
         return super().eventFilter(watched, event)
 
 
@@ -159,7 +158,7 @@ class StudioDragSlider(QWidget):
         """Capture initial pointer X position and modifiers for scrubbing or click-edit."""
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
-            self._drag_start_x = int(round(event.position().x()))
+            self._drag_start_x = round(event.position().x())
             self._value_at_press = self._value
             self._press_modifiers = event.modifiers()
             event.accept()
@@ -169,7 +168,7 @@ class StudioDragSlider(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         """Scrub value continuously on left-drag with Shift (1:10) and Ctrl (step snap)."""
         if event.buttons() & Qt.MouseButton.LeftButton:
-            pos_x = int(round(event.position().x()))
+            pos_x = round(event.position().x())
             delta_x = pos_x - self._drag_start_x
             if abs(delta_x) > 3 or self._dragging:
                 self._dragging = True
@@ -197,7 +196,7 @@ class StudioDragSlider(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         """Open inline text editor on static click, or step on hovered edge micro-arrows."""
         if event.button() == Qt.MouseButton.LeftButton:
-            pos_x = int(round(event.position().x()))
+            pos_x = round(event.position().x())
             if not self._dragging:
                 if self._hovered and self.width() >= 90 and pos_x < 12:
                     self.value = self._value - self.step
@@ -211,7 +210,7 @@ class StudioDragSlider(QWidget):
             return
         super().mouseReleaseEvent(event)
 
-    def enterEvent(self, event: QEvent) -> None:
+    def enterEvent(self, event: QEnterEvent) -> None:
         """Enable hover styling and edge micro-arrows."""
         self._hovered = True
         self.update()

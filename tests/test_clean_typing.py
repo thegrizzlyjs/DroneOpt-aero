@@ -134,7 +134,7 @@ def test_decode_and_planform_return_typed_dataclasses_with_mapping_compat():
     assert d.span == d["span"]
     p = planform(d)
     assert isinstance(p, Planform)
-    assert p.S == p["S"]
+    assert p["S"] == p.S
 
 
 def test_service_layer_helpers_and_compromise_export(tmp_path: Path):
@@ -168,14 +168,14 @@ def test_service_layer_helpers_and_compromise_export(tmp_path: Path):
     x = default_vector("smooth")
     from droneopt.evaluate import evaluate_design
     res = evaluate_design(x, job)
-    row = {k: v for k, v in zip(job.bounds_for and [v for v in ["span", "c0", "r1", "r2", "r3", "r4", "sweep_inner", "sweep_outer", "tw_tip", "camber", "reflex"]], x)}
+    row = dict(zip(["span", "c0", "r1", "r2", "r3", "r4", "sweep_inner", "sweep_outer", "tw_tip", "camber", "reflex"], x))
     row.update({k: res[k] for k in res if isinstance(res[k], (int, float, bool))})
     row["feasible"] = True
     row["valid"] = True
     hist = pd.DataFrame([row])
 
     analysis = load_run_analysis(run_dir, hist)
-    comp = select_compromise(analysis, {k: 1.0 for k in job.objectives}, "tchebycheff", {})
+    comp = select_compromise(analysis, dict.fromkeys(job.objectives, 1.0), "tchebycheff", {})
     assert comp is not None
     bundle = prepare_export_bundle(comp["chosen_state"], tmp_path)
     assert len(bundle["stl_bytes"]) > 84

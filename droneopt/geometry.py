@@ -5,7 +5,7 @@ import struct
 
 import numpy as np
 
-from .config import AirfoilProfile, FinConfig, TailConfig, WingletConfig, decode, planform, ETA
+from .config import ETA, AirfoilProfile, FinConfig, TailConfig, WingletConfig, decode, planform
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -184,8 +184,8 @@ def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
     """
     d = decode(x_vec, param_mode)
     p = planform(d)
-    return [dict(station=i, y_m=float(p["y"][i]), x_le_m=float(p["x_le"][i]),
-                 chord_m=float(p["c"][i]), twist_deg=float(d["twists"][i]))
+    return [{"station": i, "y_m": float(p["y"][i]), "x_le_m": float(p["x_le"][i]),
+                 "chord_m": float(p["c"][i]), "twist_deg": float(d["twists"][i])}
             for i in range(len(ETA))]
 
 
@@ -223,14 +223,14 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
     xle_all = np.concatenate([xle[:0:-1], xle])
     tw_all = np.concatenate([tw[:0:-1], tw])
 
-    rings = []
+    rings_list = []
     for yk, ck, xk, tk in zip(y_all, c_all, xle_all, tw_all):
         px, pz = coords[:, 0] * ck, coords[:, 1] * ck
         th = np.radians(tk)   # positif = cabré : le bord de fuite descend
         xr = px * np.cos(th) + pz * np.sin(th)
         zr = pz * np.cos(th) - px * np.sin(th)
-        rings.append(np.column_stack([xk + xr, np.full_like(xr, yk), zr]))
-    rings = np.array(rings)            # (K, N, 3)
+        rings_list.append(np.column_stack([xk + xr, np.full_like(xr, yk), zr]))
+    rings = np.array(rings_list)            # (K, N, 3)
     K, N, _ = rings.shape
 
     tris = []

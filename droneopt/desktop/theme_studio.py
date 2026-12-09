@@ -143,7 +143,7 @@ def studio_icon(icon_name: str, color: str = "#CCCCCC") -> QIcon:
 
         icon = qta.icon(icon_name, color=color)
         return icon if isinstance(icon, QIcon) else QIcon()
-    except Exception:  # noqa: BLE001 - safe fallback if icon fonts are unavailable
+    except Exception:
         return QIcon()
 
 

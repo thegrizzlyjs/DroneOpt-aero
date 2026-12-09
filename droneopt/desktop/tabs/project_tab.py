@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
-    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -584,7 +583,7 @@ class ProjectTab(QWidget):
                 sm_item = self.mass_table.item(6, 1)
                 if sm_item is not None:
                     sm_item.setText(f"{float(res['static_margin_pct']):.2f} %")
-        except Exception:  # noqa: BLE001 - keep preview resilient on extreme user slider values
+        except Exception:
             pass
 
     @property

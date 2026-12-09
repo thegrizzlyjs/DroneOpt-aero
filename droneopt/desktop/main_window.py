@@ -1,6 +1,7 @@
 """Fenêtre principale native PySide6 de l'atelier DroneOpt."""
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -42,9 +43,9 @@ from .workers import WorkerRunnable, WorkerSignals
 from .workspaces import SystemTelemetrySampler
 
 __all__ = [
+    "DRONE_PRESETS",
     "AerodynamicControlPanel",
     "AerodynamicViewport3D",
-    "DRONE_PRESETS",
     "DroneOptMainWindow",
     "KpiBadgeWidget",
     "Viewport3DWidget",
@@ -128,7 +129,7 @@ DRONE_PRESETS: dict[str, Callable[[], JobConfig]] = {
 
 def classify_static_margin_status(sm_pct: float | None) -> str:
     """Classify static margin percentage into 'ok' ([3%, 8%]), 'warn', or 'error'."""
-    if sm_pct is None or not (sm_pct == sm_pct):  # NaN check without importing math/numpy
+    if sm_pct is None or math.isnan(sm_pct):
         return "error"
     if 3.0 <= sm_pct <= 8.0:
         return "ok"
@@ -448,7 +449,7 @@ class DroneOptMainWindow(QMainWindow):
         self.job = factory()
         try:
             self.current_metrics = evaluate_start_design(self.job)
-        except Exception as exc:  # noqa: BLE001 - UI remains responsive on invalid inputs
+        except Exception as exc:
             self.current_metrics = {"valid": False, "error": str(exc)}
             self.append_log(f"[Erreur évaluation] {exc}")
 
@@ -489,7 +490,7 @@ class DroneOptMainWindow(QMainWindow):
         try:
             pf = planform(decode(self.job.start(), self.job.param_mode))
             x_te_root = float(pf.x_le[0]) + float(pf.c[0])
-        except Exception:  # noqa: BLE001
+        except Exception:
             _, _, c0, _ = self.job.bounds_for("c0")
             x_te_root = float(c0)
         tail = getattr(self.job, "tail", None)

@@ -8,6 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -15,17 +17,16 @@ import pytest
 from droneopt import cfd_runner
 from droneopt.cfd_runner import (
     BatchCfdCandidateResult,
-    CFDConfig,
     CandidateResult,
+    CFDConfig,
     CfdOptions,
     compute_rans_boundary_conditions,
-    extract_su2_results,
     run_cfd_batch,
     write_su2_cfg,
 )
-from droneopt.config import JobConfig, Mission, decode, default_vector, keys_for
+from droneopt.config import JobConfig, Mission, default_vector, keys_for
 from droneopt.evaluate import evaluate_design
-from droneopt.geometry_3d import inspect_su2_mesh, validate_mesh
+from droneopt.geometry_3d import inspect_su2_mesh
 from droneopt.service import load_cfd_batch_summary, run_pareto_cfd_batch
 
 
@@ -376,7 +377,7 @@ print("Exit Success (SU2_CFD)")
     for idx, x_vec in enumerate((x1, x2), start=1):
         ev = evaluate_design(x_vec, job)
         assert ev["valid"], ev["error"]
-        row = {k: float(v) for k, v in zip(var_keys, x_vec)}
+        row: dict[str, Any] = {k: float(v) for k, v in zip(var_keys, x_vec)}
         row.update({k: ev[k] for k in ev if isinstance(ev[k], (int, float, bool))})
         row["id"] = f"pareto_cand_{idx:02d}"
         row["rang"] = idx
@@ -479,8 +480,8 @@ def test_real_su2_cfd_smoke_if_installed(tmp_path: Path):
     assert len(results) == 1
     res = results[0]
     assert res.status == "SUCCESS", res.error_message
-    assert np.isfinite(res.cl_cfd)
-    assert np.isfinite(res.cd_cfd)
+    assert res.cl_cfd is not None and np.isfinite(res.cl_cfd)
+    assert res.cd_cfd is not None and np.isfinite(res.cd_cfd)
     assert res.iterations_completed == 5
     assert res.cauchy_converged is False
     log_txt = (batch_dir / "design_cfd_01" / "solver.log").read_text(encoding="utf-8", errors="replace")

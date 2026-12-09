@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, asdict, fields, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,7 +12,7 @@ import numpy as np
 # Stations d'envergure (fraction de la demi-envergure) où la géométrie est définie.
 ETA = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
 
-trapz = getattr(np, "trapezoid", None) or np.trapz
+trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")  # noqa: B009
 
 ParamMode = Literal["smooth", "legacy"]
 EnduranceSpeedMode = Literal["fixed", "optimal"]
@@ -86,16 +86,20 @@ def _require_range(
 class _MappingDataclassMixin(Mapping[str, Any]):
     """Read-only mapping interface over dataclass fields for backward compatibility."""
 
+    def _field_names(self) -> tuple[str, ...]:
+        """Return declared dataclass field names for this instance."""
+        return tuple(f.name for f in fields(self))  # type: ignore[arg-type]
+
     def __getitem__(self, key: str) -> Any:
-        if key in self.__dataclass_fields__:
+        if key in self._field_names():
             return getattr(self, key)
         raise KeyError(key)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self.__dataclass_fields__)
+        return iter(self._field_names())
 
     def __len__(self) -> int:
-        return len(self.__dataclass_fields__)
+        return len(self._field_names())
 
 
 # --------------------------------------------------------------------------- #
@@ -913,7 +917,7 @@ class MassBreakdown:
     @staticmethod
     def from_hardware_dict(
         data: dict[str, Any], *, source_path: str | None = None
-    ) -> "MassBreakdown":
+    ) -> MassBreakdown:
         """Build a validated MassBreakdown from an external hardware configuration dictionary."""
         if not isinstance(data, dict):
             raise ValueError("La configuration matériel doit être un objet JSON.")
@@ -1035,7 +1039,7 @@ class MassBreakdown:
         )
 
     @staticmethod
-    def from_hardware_json(path: str | Path) -> "MassBreakdown":
+    def from_hardware_json(path: str | Path) -> MassBreakdown:
         """Load and validate an external hardware configuration JSON file."""
         p = Path(path)
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -1121,9 +1125,10 @@ class MassBreakdown:
     def fixed_cg(self) -> tuple[float, float, float]:
         components = self.components()
         mass = self.fixed_mass_kg()
-        return tuple(
-            float(sum(component.mass_kg * getattr(component, axis) for component in components) / mass)
-            for axis in ("x_m", "y_m", "z_m")
+        return (
+            float(sum(component.mass_kg * component.x_m for component in components) / mass),
+            float(sum(component.mass_kg * component.y_m for component in components) / mass),
+            float(sum(component.mass_kg * component.z_m for component in components) / mass),
         )
 
     def compute_inertia(
@@ -1507,7 +1512,7 @@ class FinConfig:
         plan: Planform | Mapping[str, Any],
         x_cg_m: float,
         *,
-        tail: "TailConfig | None" = None,
+        tail: TailConfig | None = None,
     ) -> float:
         """Compute vertical tail volume coefficient V_v = (S_v_eff * l_v) / (S * b)."""
         if not self.enabled:
@@ -1527,7 +1532,7 @@ class FinConfig:
         surface_density_kg_m2: float,
         *,
         z_wing_surface_m: float = 0.0,
-        tail: "TailConfig | None" = None,
+        tail: TailConfig | None = None,
     ) -> dict[str, Any]:
         """Compute total fin mass, wetted area, aerodynamic center, and individual centroids."""
         sigma = _require_positive(surface_density_kg_m2, "surface_density_kg_m2")
@@ -1610,7 +1615,7 @@ class FinConfig:
         surface_density_kg_m2: float,
         *,
         z_wing_surface_m: float = 0.0,
-        tail: "TailConfig | None" = None,
+        tail: TailConfig | None = None,
     ) -> list[MassComponent]:
         """Return discrete MassComponent entries for enabled single/central or twin vertical fins."""
         if not self.enabled:
@@ -2483,7 +2488,7 @@ class JobConfig:
             json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
 
     @staticmethod
-    def from_dict(d: dict) -> "JobConfig":
+    def from_dict(d: dict) -> JobConfig:
         """Create a job configuration from a dictionary.
 
         Args:
@@ -2564,7 +2569,7 @@ class JobConfig:
         )
 
     @staticmethod
-    def from_json(path: str) -> "JobConfig":
+    def from_json(path: str) -> JobConfig:
         """Load a job configuration from a UTF-8 JSON file.
 
         Args:
@@ -2584,18 +2589,18 @@ OptimizationConfig = JobConfig
 # Objectifs disponibles
 # --------------------------------------------------------------------------- #
 OBJECTIVES: dict[str, dict[str, Any]] = {
-    "endurance": dict(label="Autonomie", unit="min", metric="endurance_min", maximize=True),
-    "finesse": dict(label="Finesse L/D", unit="", metric="finesse", maximize=True),
-    "stability": dict(label="Marge statique", unit="% CMA", metric="static_margin_pct", maximize=True),
-    "vmax": dict(label="Vitesse maximale", unit="m/s", metric="vmax_ms", maximize=True),
-    "vstall": dict(label="Vitesse de décrochage", unit="m/s", metric="vstall_ms", maximize=False),
-    "mass": dict(label="Masse totale", unit="kg", metric="mass_kg", maximize=False),
+    "endurance": {"label": "Autonomie", "unit": "min", "metric": "endurance_min", "maximize": True},
+    "finesse": {"label": "Finesse L/D", "unit": "", "metric": "finesse", "maximize": True},
+    "stability": {"label": "Marge statique", "unit": "% CMA", "metric": "static_margin_pct", "maximize": True},
+    "vmax": {"label": "Vitesse maximale", "unit": "m/s", "metric": "vmax_ms", "maximize": True},
+    "vstall": {"label": "Vitesse de décrochage", "unit": "m/s", "metric": "vstall_ms", "maximize": False},
+    "mass": {"label": "Masse totale", "unit": "kg", "metric": "mass_kg", "maximize": False},
 }
 
 EFFORT_PRESETS: dict[str, dict[str, int]] = {
-    "Aperçu (quelques minutes)": dict(pop_size=60, n_gen=40, spanwise=6, chordwise=4),
-    "Standard": dict(pop_size=120, n_gen=150, spanwise=8, chordwise=6),
-    "Approfondi (plusieurs heures)": dict(pop_size=200, n_gen=400, spanwise=12, chordwise=8),
+    "Aperçu (quelques minutes)": {"pop_size": 60, "n_gen": 40, "spanwise": 6, "chordwise": 4},
+    "Standard": {"pop_size": 120, "n_gen": 150, "spanwise": 8, "chordwise": 6},
+    "Approfondi (plusieurs heures)": {"pop_size": 200, "n_gen": 400, "spanwise": 12, "chordwise": 8},
 }
 
 

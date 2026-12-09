@@ -1,0 +1,22 @@
+target-version = "py311"
+line-length = 120
+exclude = ["runs", "cfd_cases", ".venv", ".mypy_cache", ".ruff_cache"]
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP", "C4", "SIM", "RUF", "PLR0124"]
+ignore = [
+    "E501",    # long lines in French docstrings / UI labels / SU2 templates
+    "B905",    # zip() without explicit strict= on matched-length arrays
+    "RUF001",  # French/scientific unicode glyphs in strings (×, −, –, ’)
+    "RUF002",  # French/scientific unicode glyphs in docstrings
+    "RUF003",  # French/scientific unicode glyphs in comments
+    "RUF100",  # keep legacy # noqa: BLE001 annotations compatible with stricter external configs
+    "SIM105",  # explicit try/except pass preferred in Qt/VTK cleanup
+    "SIM108",  # explicit if/else preferred for numerical readability
+    "SIM117",  # nested with blocks in Qt/tempfile tests
+]
+
+[lint.per-file-ignores]
+"tests/*.py" = ["E402", "E702"]
+"app.py" = ["E402"]
+"run_desktop.py" = ["E402"]

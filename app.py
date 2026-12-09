@@ -10,7 +10,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from droneopt.config import EFFORT_PRESETS, JobConfig, OBJECTIVES
+from droneopt.config import EFFORT_PRESETS, OBJECTIVES, JobConfig
 from droneopt.plots import (
     METRIC_LABELS,
     metrics_table,
@@ -38,7 +38,6 @@ from droneopt.service import (
     launch_cfd_simulation,
     launch_optimization_run,
     list_available_cfd_results,
-    list_cfd_case_dirs,
     list_completed_runs,
     list_run_dirs,
     load_cfd_batch_summary,
@@ -272,25 +271,24 @@ with tab_proj:
             key="import_config_file",
             help="Charge un fichier créé précédemment avec la structure job.json.",
         )
-        if import_file is not None:
-            if st.button(
-                "Importer la configuration",
-                icon=":material/upload:",
-                type="secondary",
-                width="stretch",
-            ):
-                try:
-                    imported_job = import_job_config_bytes(import_file.getvalue())
-                    st.session_state.job = imported_job
-                    job = imported_job
-                    _reset_hardware_widget_state()
-                    _reset_fins_widget_state()
-                    st.session_state.pop("start_eval", None)
-                    st.session_state.pop("chosen", None)
-                    st.success("Configuration importée.")
-                    st.rerun()
-                except (UnicodeDecodeError, TypeError, ValueError) as exc:
-                    st.error(f"Configuration invalide : {exc}")
+        if import_file is not None and st.button(
+            "Importer la configuration",
+            icon=":material/upload:",
+            type="secondary",
+            width="stretch",
+        ):
+            try:
+                imported_job = import_job_config_bytes(import_file.getvalue())
+                st.session_state.job = imported_job
+                job = imported_job
+                _reset_hardware_widget_state()
+                _reset_fins_widget_state()
+                st.session_state.pop("start_eval", None)
+                st.session_state.pop("chosen", None)
+                st.success("Configuration importée.")
+                st.rerun()
+            except (UnicodeDecodeError, TypeError, ValueError) as exc:
+                st.error(f"Configuration invalide : {exc}")
 
         with st.expander("Masse, énergie et propulsion", expanded=True):
             c1, c2 = st.columns(2)
@@ -572,8 +570,8 @@ with tab_proj:
                 key="fins.mode",
             )
             job.fins.enabled = fin_mode != "disabled"
-            if job.fins.enabled:
-                job.fins.layout = fin_mode
+            if job.fins.enabled and fin_mode in ("central", "single", "twin"):
+                job.fins.layout = fin_mode  # type: ignore[assignment]
                 job.constraints.check_directional = True
                 job.constraints.cnb_min = max(job.constraints.cnb_min, job.fins.cnb_min)
                 job.fins.height_m = st.slider(
@@ -605,7 +603,7 @@ with tab_proj:
                         "Position en envergure (%)",
                         min_value=10,
                         max_value=80,
-                        value=int(round(min(max(job.fins.span_fraction * 100.0, 10.0), 80.0))),
+                        value=round(min(max(job.fins.span_fraction * 100.0, 10.0), 80.0)),
                         step=5,
                         key="fins.span_fraction_pct",
                     )
@@ -710,8 +708,8 @@ with tab_opt:
     if b1.button("Lancer l'optimisation", type="primary", disabled=is_running or bool(errors) or bool(env_err) or len(job.objectives) < 2):
         st.session_state.active_run = launch_optimization_run(job, effort, RUNS, ROOT)
         st.rerun()
-    if b2.button("Arrêter proprement", disabled=not is_running):
-        request_stop_run(RUNS / active)
+    if b2.button("Arrêter proprement", disabled=not is_running) and active:
+        request_stop_run(RUNS / str(active))
         st.toast("Arrêt demandé : la génération en cours se termine avant la sauvegarde.")
 
     @st.fragment(run_every=2)
@@ -787,7 +785,7 @@ with tab_comp:
             if info["best_gmax"] is not None:
                 st.write("Contrainte la plus proche d'être satisfaite parmi les designs valides :")
                 st.dataframe(
-                    pd.DataFrame(dict(Grandeur=["Dépassement normalisé du pire critère"], Valeur=[info["best_gmax"]])),
+                    pd.DataFrame({"Grandeur": ["Dépassement normalisé du pire critère"], "Valeur": [info["best_gmax"]]}),
                     hide_index=True,
                 )
             if info["top_errors"]:
@@ -804,8 +802,10 @@ with tab_comp:
             sc = st.columns(len(objs))
             weights = {}
             for col, k in zip(sc, objs):
-                extra = {} if f"w_{k}" in st.session_state else {"value": 5.0}
-                weights[k] = col.slider(OBJECTIVES[k]["label"], 0.0, 10.0, step=0.5, key=f"w_{k}", **extra)
+                if f"w_{k}" in st.session_state:
+                    weights[k] = col.slider(str(OBJECTIVES[k]["label"]), 0.0, 10.0, step=0.5, key=f"w_{k}")
+                else:
+                    weights[k] = col.slider(str(OBJECTIVES[k]["label"]), 0.0, 10.0, value=5.0, step=0.5, key=f"w_{k}")
             method = st.radio(
                 "Méthode de choix",
                 ["tchebycheff", "somme"],
@@ -1197,21 +1197,20 @@ with tab_3d:
                 f"({cfd_src['surface_n_cells']} faces peau"
                 + (f", {cfd_src['volume_n_cells']} cellules volume)" if cfd_src["volume_n_cells"] else ")")
             )
-        if isinstance(active_vtu_source, Path) and active_vtu_source.exists():
-            if st.button(
-                "Ouvrir dans la fenêtre 3D native (PyVista 60 FPS)",
-                icon=":material/open_in_new:",
-                width="stretch",
-                key="viewer3d.open_native_btn",
-            ):
-                native_info = open_native_cfd_viewer(
-                    active_vtu_source,
-                    scalar_field=viewer_scalar_field,
-                    cmap=viewer_cmap,
-                    show_streamlines=True,
-                    show_volume_slice=True,
-                )
-                st.toast(f"Fenêtre native PyVista ouverte (PID {native_info['pid']}).")
+        if isinstance(active_vtu_source, Path) and active_vtu_source.exists() and st.button(
+            "Ouvrir dans la fenêtre 3D native (PyVista 60 FPS)",
+            icon=":material/open_in_new:",
+            width="stretch",
+            key="viewer3d.open_native_btn",
+        ):
+            native_info = open_native_cfd_viewer(
+                active_vtu_source,
+                scalar_field=viewer_scalar_field,
+                cmap=viewer_cmap,
+                show_streamlines=True,
+                show_volume_slice=True,
+            )
+            st.toast(f"Fenêtre native PyVista ouverte (PID {native_info['pid']}).")
 
         with st.container(border=True):
             st.subheader(
@@ -1268,8 +1267,8 @@ with tab_3d:
                     )
                     st.session_state.active_cfd_case = str(info["case_dir"])
                     st.rerun()
-                if cb2.button("Arrêter le calcul CFD", disabled=not cfd_running, width="stretch", key="cfd.stop_btn"):
-                    stop_cfd_simulation(Path(active_cfd))
+                if cb2.button("Arrêter le calcul CFD", disabled=not cfd_running, width="stretch", key="cfd.stop_btn") and active_cfd:
+                    stop_cfd_simulation(Path(str(active_cfd)))
                     st.toast("Arrêt du calcul CFD demandé.")
 
                 @st.fragment(run_every=2)

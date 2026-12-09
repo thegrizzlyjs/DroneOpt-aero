@@ -249,9 +249,13 @@ def test_path_normalization_subprocess_flags_and_no_os_path_usage():
                 assert all(alias.name != "os.path" for alias in node.names), f"os.path import in {rel}"
             elif isinstance(node, ast.ImportFrom):
                 assert node.module != "os.path", f"os.path from-import in {rel}"
-            elif isinstance(node, ast.Attribute):
-                if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr == "path":
-                    raise AssertionError(f"os.path usage found in {rel}")
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "os"
+                and node.attr == "path"
+            ):
+                raise AssertionError(f"os.path usage found in {rel}")
 
     summary = get_runtime_environment_summary()
     assert summary["recommended_cfd_cores"] >= 1

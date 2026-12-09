@@ -12,7 +12,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-import pytest
 from PySide6.QtCore import Qt, QThreadPool
 from PySide6.QtWidgets import QApplication
 
@@ -64,7 +63,7 @@ def test_theme_toggle(qtbot) -> None:
     window = DroneOptMainWindow()
     qtbot.addWidget(window)
     app = QApplication.instance()
-    assert app is not None
+    assert isinstance(app, QApplication)
 
     dark_qss = app.styleSheet()
     assert window.dark_mode is True
@@ -236,7 +235,7 @@ def test_architecture_separation_and_portability() -> None:
                     f"Import UI interdit dans backend {py_file.name}: {node.module}"
                 )
 
-    ui_files = sorted(desktop_dir.rglob("*.py")) + [root / "run_desktop.py"]
+    ui_files = [*sorted(desktop_dir.rglob("*.py")), root / "run_desktop.py"]
     for ui_file in ui_files:
         tree = ast.parse(ui_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -244,6 +243,10 @@ def test_architecture_separation_and_portability() -> None:
                 assert all(alias.name != "os.path" for alias in node.names), f"os.path import in {ui_file}"
             elif isinstance(node, ast.ImportFrom):
                 assert node.module != "os.path", f"os.path from-import in {ui_file}"
-            elif isinstance(node, ast.Attribute):
-                if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr == "path":
-                    raise AssertionError(f"os.path usage found in {ui_file}")
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "os"
+                and node.attr == "path"
+            ):
+                raise AssertionError(f"os.path usage found in {ui_file}")

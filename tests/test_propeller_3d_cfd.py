@@ -112,7 +112,10 @@ def test_propeller_stl_generation(tmp_path: Path):
     assert rep["n_connected_components"] == 1
     assert rep["volume"] > 0.0
 
-    reloaded = pv.read(str(stl_path)).clean(tolerance=1e-7, absolute=True)
+    raw_reloaded = pv.read(str(stl_path))
+    assert isinstance(raw_reloaded, pv.PolyData)
+    reloaded = raw_reloaded.clean(tolerance=1e-7, absolute=True)
+    assert reloaded is not None
     assert reloaded.is_manifold is True
     assert reloaded.n_open_edges == 0
 

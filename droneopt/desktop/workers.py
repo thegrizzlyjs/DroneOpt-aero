@@ -71,7 +71,7 @@ class WorkerRunnable(QRunnable):
         try:
             call_kwargs = self._build_call_kwargs()
             result = self.fn(*self.args, **call_kwargs)
-        except Exception as exc:  # noqa: BLE001 - worker errors must route cleanly to Qt UI
+        except Exception as exc:
             self.signals.sig_error.emit(str(exc), traceback.format_exc())
         else:
             self.signals.sig_result.emit(result)

@@ -1,12 +1,15 @@
 """Graphiques Plotly de l'interface."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
-from .config import OBJECTIVES, VAR_KEYS, decode, planform, JobConfig
-from .aero import stall_estimate, spanwise_cl
+from .aero import spanwise_cl, stall_estimate
+from .config import JobConfig, decode, planform
 
 INK = "#16202A"
 BLUE = "#2540D9"
@@ -51,14 +54,14 @@ def _layout(fig, h=420, **kw):
         The updated Plotly figure.
     """
     fig.update_layout(
-        height=h, margin=dict(l=10, r=10, t=30, b=10), paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)", font=dict(color=INK, size=13), **kw)
+        height=h, margin={"l": 10, "r": 10, "t": 30, "b": 10}, paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)", font={"color": INK, "size": 13}, **kw)
     fig.update_xaxes(gridcolor=GRID, zeroline=False)
     fig.update_yaxes(gridcolor=GRID, zeroline=False)
     return fig
 
 
-def _outline(p: dict):
+def _outline(p: Mapping[str, Any]):
     """Build mirrored leading- and trailing-edge coordinates for a planform.
 
     Args:
@@ -93,19 +96,19 @@ def planform_fig(x, row: dict | None = None, baseline_x=None, param_mode: str = 
         pb = planform(decode(baseline_x, param_mode))
         yb, leb, teb = _outline(pb)
         fig.add_trace(go.Scatter(x=np.r_[yb, yb[::-1], yb[0]], y=np.r_[leb, teb[::-1], leb[0]],
-                                 mode="lines", line=dict(color=GREY, width=1.5, dash="dash"),
+                                 mode="lines", line={"color": GREY, "width": 1.5, "dash": "dash"},
                                  name="Départ", hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=np.r_[y, y[::-1], y[0]], y=np.r_[le, te[::-1], le[0]], mode="lines",
                              fill="toself", fillcolor="rgba(37,64,217,0.12)",
-                             line=dict(color=BLUE, width=2.5), name="Aile", hoverinfo="skip"))
+                             line={"color": BLUE, "width": 2.5}, name="Aile", hoverinfo="skip"))
     if row is not None and np.isfinite(row.get("x_cg_m", np.nan)):
         fig.add_trace(go.Scatter(x=[0], y=[row["x_cg_m"]], mode="markers", name="CG",
-                                 marker=dict(color=TEAL, size=13, symbol="circle")))
+                                 marker={"color": TEAL, "size": 13, "symbol": "circle"}))
         fig.add_trace(go.Scatter(x=[0], y=[row["x_np_m"]], mode="markers", name="Point neutre",
-                                 marker=dict(color=INK, size=12, symbol="diamond-open", line=dict(width=2))))
+                                 marker={"color": INK, "size": 12, "symbol": "diamond-open", "line": {"width": 2}}))
     fig.update_yaxes(autorange="reversed", scaleanchor="x", title="Position longitudinale (m), nez en haut")
     fig.update_xaxes(title="Envergure (m)")
-    return _layout(fig, 380, legend=dict(orientation="h", y=-0.2))
+    return _layout(fig, 380, legend={"orientation": "h", "y": -0.2})
 
 
 def spanwise_fig(x, job: JobConfig, cl_cruise: float) -> go.Figure:
@@ -124,12 +127,12 @@ def spanwise_fig(x, job: JobConfig, cl_cruise: float) -> go.Figure:
     st = stall_estimate(d, p, job.mission)
     cl = spanwise_cl(st, cl_cruise)
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=st["y"], y=cl, name="cl local en croisière", line=dict(color=BLUE, width=2.5)))
+    fig.add_trace(go.Scatter(x=st["y"], y=cl, name="cl local en croisière", line={"color": BLUE, "width": 2.5}))
     fig.add_trace(go.Scatter(x=st["y"], y=st["clmax_loc"], name="cl max du profil (selon Reynolds)",
-                             line=dict(color=GREY, dash="dash", width=2)))
+                             line={"color": GREY, "dash": "dash", "width": 2}))
     fig.update_xaxes(title="Station d'envergure (m)")
     fig.update_yaxes(title="Coefficient de portance local")
-    return _layout(fig, 300, legend=dict(orientation="h", y=-0.3))
+    return _layout(fig, 300, legend={"orientation": "h", "y": -0.3})
 
 
 def pareto_fig(df: pd.DataFrame, xcol: str, ycol: str, ccol: str, chosen: dict | None, others=None) -> go.Figure:
@@ -149,20 +152,20 @@ def pareto_fig(df: pd.DataFrame, xcol: str, ycol: str, ccol: str, chosen: dict |
     fig = go.Figure()
     if others is not None and len(others):
         fig.add_trace(go.Scatter(x=others[xcol], y=others[ycol], mode="markers", name="Designs faisables",
-                                 marker=dict(size=4, color="rgba(154,167,180,0.35)"), hoverinfo="skip"))
+                                 marker={"size": 4, "color": "rgba(154,167,180,0.35)"}, hoverinfo="skip"))
     fig.add_trace(go.Scatter(
         x=df[xcol], y=df[ycol], mode="markers", name="Front de Pareto",
-        marker=dict(size=8, color=df[ccol], colorscale="Blues", showscale=True,
-                    colorbar=dict(title=METRIC_LABELS.get(ccol, (ccol,))[0], thickness=12),
-                    line=dict(width=0.5, color=INK)),
+        marker={"size": 8, "color": df[ccol], "colorscale": "Blues", "showscale": True,
+                    "colorbar": {"title": METRIC_LABELS.get(ccol, (ccol,))[0], "thickness": 12},
+                    "line": {"width": 0.5, "color": INK}},
         customdata=np.arange(len(df)),
         hovertemplate=f"{xcol}=%{{x:.2f}}<br>{ycol}=%{{y:.2f}}<extra></extra>"))
     if chosen is not None:
         fig.add_trace(go.Scatter(x=[chosen[xcol]], y=[chosen[ycol]], mode="markers", name="Compromis retenu",
-                                 marker=dict(size=17, color=TEAL, symbol="star", line=dict(width=1.5, color=INK))))
+                                 marker={"size": 17, "color": TEAL, "symbol": "star", "line": {"width": 1.5, "color": INK}}))
     fig.update_xaxes(title=_axis_title(xcol))
     fig.update_yaxes(title=_axis_title(ycol))
-    return _layout(fig, 440, legend=dict(orientation="h", y=-0.18))
+    return _layout(fig, 440, legend={"orientation": "h", "y": -0.18})
 
 
 def _axis_title(col: str) -> str:

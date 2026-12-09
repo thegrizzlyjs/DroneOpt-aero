@@ -9,9 +9,9 @@ pytest.importorskip("aerosandbox")
 from droneopt.config import JobConfig, default_vector
 from droneopt.evaluate import evaluate_design
 from droneopt.validation import (
+    _markdown_report,
     build_native_airplane,
     directional_stability,
-    _markdown_report,
     sensitivity_analysis,
     validate_design,
 )

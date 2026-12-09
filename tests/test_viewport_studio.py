@@ -459,6 +459,7 @@ def test_load_candidate_geometry_vector_and_flat_params(qtbot) -> None:
             }
         )
         QApplication.processEvents()
+        assert studio.viewport_3d.mesh_surface is not None
         b = studio.viewport_3d.mesh_surface.bounds
         mesh_span = float(b[3] - b[2])
         assert mesh_span == pytest.approx(2.20, abs=0.15)
@@ -481,6 +482,7 @@ def test_load_candidate_geometry_vector_and_flat_params(qtbot) -> None:
             }
         )
         QApplication.processEvents()
+        assert studio.viewport_3d.mesh_surface is not None
         b2 = studio.viewport_3d.mesh_surface.bounds
         mesh_span_2 = float(b2[3] - b2[2])
         assert mesh_span_2 == pytest.approx(1.45, abs=0.15)
@@ -510,7 +512,9 @@ def test_probe_point_selected_signal_and_boundary_layer(qtbot) -> None:
         assert studio.viewport_3d.probe_enabled is True
 
         mesh = studio.viewport_3d.mesh_surface
-        mid_pt = tuple(float(v) for v in mesh.points[mesh.n_points // 2])
+        assert mesh is not None
+        p_mid = mesh.points[mesh.n_points // 2]
+        mid_pt = (float(p_mid[0]), float(p_mid[1]), float(p_mid[2]))
         result = studio.probe_point(mid_pt)
 
         assert result is not None

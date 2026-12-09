@@ -5,6 +5,7 @@ import os
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -54,7 +55,8 @@ def test_project_tab_propeller_toggle(qtbot) -> None:
     assert tab.mass_summary["esc_mass_kg"] > 0.0
     assert tab.mass_summary["total_mass_kg"] > m_before
     assert tab.mass_summary["x_cg_m"] > xcg_before + 0.010
-    assert "kg" in tab.mass_table.item(4, 1).text()
+    mass_cell = tab.mass_table.item(4, 1)
+    assert mass_cell is not None and "kg" in mass_cell.text()
     assert tab.preview_viewport.mesh_surface is not None
     assert tab.preview_viewport.mesh_surface.n_cells > 0
 
@@ -141,7 +143,11 @@ def test_pareto_cfd_table_population(qtbot) -> None:
 
     assert tab.candidates_table.rowCount() == 3
     assert tab.candidates_table.columnCount() == 7
-    assert [tab.candidates_table.horizontalHeaderItem(c).text() for c in range(7)] == [
+    assert [
+        hdr.text()
+        for c in range(7)
+        if (hdr := tab.candidates_table.horizontalHeaderItem(c)) is not None
+    ] == [
         "Candidat",
         "CL (VLM)",
         "CD (VLM)",
@@ -152,22 +158,28 @@ def test_pareto_cfd_table_population(qtbot) -> None:
     ]
 
     # Vérifie que Δ(L/D) % est calculé exactement (~ -8.9%, -6.1%, -13.1%)
-    deltas = {
-        tab.candidates_table.item(r, 0).text(): tab.candidates_table.item(r, 5).data(Qt.ItemDataRole.UserRole)
-        for r in range(3)
-    }
+    deltas: dict[str, Any] = {}
+    for r in range(3):
+        c0 = tab.candidates_table.item(r, 0)
+        c5 = tab.candidates_table.item(r, 5)
+        assert c0 is not None and c5 is not None
+        deltas[c0.text()] = c5.data(Qt.ItemDataRole.UserRole)
     assert deltas["#042"] == pytest.approx(-9.156, abs=0.2)
     assert deltas["#108"] == pytest.approx(-6.15, abs=0.2)
     assert deltas["#015"] == pytest.approx(-13.11, abs=0.2)
 
     # Tri interactif numérique croissant sur la colonne Δ(L/D) % (colonne 5)
     tab.candidates_table.sortItems(5, Qt.SortOrder.AscendingOrder)
-    ordered_asc = [tab.candidates_table.item(r, 0).text() for r in range(3)]
+    ordered_asc = [
+        it.text() for r in range(3) if (it := tab.candidates_table.item(r, 0)) is not None
+    ]
     assert ordered_asc == ["#015", "#042", "#108"]
 
     # Tri décroissant sur CL (CFD) (colonne 3)
     tab.candidates_table.sortItems(3, Qt.SortOrder.DescendingOrder)
-    ordered_cl_desc = [tab.candidates_table.item(r, 0).text() for r in range(3)]
+    ordered_cl_desc = [
+        it.text() for r in range(3) if (it := tab.candidates_table.item(r, 0)) is not None
+    ]
     assert ordered_cl_desc == ["#108", "#042", "#015"]
 
     # Clic sur la première ligne (#108) -> met à jour la fiche et la silhouette

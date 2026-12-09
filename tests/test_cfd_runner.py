@@ -153,7 +153,10 @@ def test_prepare_cfd_case_generates_complete_directory_tree_and_valid_scripts(tm
         assert path.exists(), f"Missing CFD artifact: {path}"
 
     # Verify geometry.stl is a clean watertight mesh
-    reloaded = pv.read(str(case_dir / "geometry" / "geometry.stl")).clean(tolerance=1e-7, absolute=True)
+    raw_stl = pv.read(str(case_dir / "geometry" / "geometry.stl"))
+    assert isinstance(raw_stl, pv.PolyData)
+    reloaded = raw_stl.clean(tolerance=1e-7, absolute=True)
+    assert reloaded is not None
     rep = validate_mesh(reloaded)
     assert rep["is_all_triangles"] is True
     assert rep["is_manifold"] is True

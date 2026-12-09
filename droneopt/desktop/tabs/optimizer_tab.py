@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg  # type: ignore[import-untyped]
-from PySide6.QtCore import QThreadPool, Signal
+from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtCore import Qt
 
 from droneopt.config import JobConfig
 from droneopt.desktop.theme import get_palette
@@ -325,7 +324,7 @@ class OptimizerTab(QWidget):
         self.curve_feasible_pct.setData(gx, np.asarray(self._feasible_pcts, dtype=float))
 
         n_gen = max(1, int(self.spin_n_gen.value()))
-        pct = min(100, max(0, int(round(100.0 * float(gen) / float(n_gen)))))
+        pct = min(100, max(0, round(100.0 * float(gen) / float(n_gen))))
         self.progress_bar.setValue(pct)
 
     def append_log(self, message: str, *, level: str | None = None) -> None:

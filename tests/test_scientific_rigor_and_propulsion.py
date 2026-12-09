@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import aerosandbox as asb
 import numpy as np
@@ -82,7 +83,7 @@ def _sample_prop() -> PropellerConfig:
     )
 
 
-def _sample_tail(style: str = "cone", *, mount_fins_on_tail: bool = False) -> TailConfig:
+def _sample_tail(style: Literal["cone", "boom_pod"] = "cone", *, mount_fins_on_tail: bool = False) -> TailConfig:
     """Return an enabled rear tail configuration."""
     return TailConfig(
         enabled=True,
@@ -99,7 +100,7 @@ def _sample_tail(style: str = "cone", *, mount_fins_on_tail: bool = False) -> Ta
     )
 
 
-def _sample_jet(subtype: str = "micro_turbine") -> JetConfig:
+def _sample_jet(subtype: Literal["micro_turbine", "edf"] = "micro_turbine") -> JetConfig:
     """Return an enabled dorsal jet or EDF propulsion configuration."""
     return JetConfig(
         enabled=True,
@@ -124,7 +125,7 @@ def _sample_jet(subtype: str = "micro_turbine") -> JetConfig:
 
 
 @pytest.mark.parametrize("layout", ["single", "central", "twin"])
-def test_fin_layouts_3d_watertight_and_symmetric(layout: str) -> None:
+def test_fin_layouts_3d_watertight_and_symmetric(layout: Literal["single", "central", "twin"]) -> None:
     """All FinConfig layouts (single, central, twin with y_offset_m & tip_chord_m) yield 1 watertight solid."""
     wing = _sample_wing()
     fin_cfg = FinConfig(
@@ -217,7 +218,10 @@ def test_twin_fin_aero_volume_cd0_cnb_and_mass_scaling() -> None:
 
 @pytest.mark.parametrize("tail_style", ["cone", "boom_pod"])
 @pytest.mark.parametrize("prop_mode", ["propeller", "jet"])
-def test_tail_and_propulsion_preview_meshes_watertight(tail_style: str, prop_mode: str) -> None:
+def test_tail_and_propulsion_preview_meshes_watertight(
+    tail_style: Literal["cone", "boom_pod"],
+    prop_mode: str,
+) -> None:
     """Fast preview meshes for tail, jet nacelle, and combined aircraft are closed and mutually exclusive."""
     wing = _sample_wing()
     tail_cfg = _sample_tail(style=tail_style, mount_fins_on_tail=(prop_mode == "propeller"))
@@ -589,7 +593,7 @@ def test_structure_beam_shear_moment_deflection_analytical() -> None:
     m_root_expected = l_half_expected * (4.0 * h / (3.0 * np.pi))
     assert st["root_shear_N"] == pytest.approx(l_half_expected, rel=2e-3)
     assert st["root_moment_Nm"] == pytest.approx(m_root_expected, rel=3e-3)
-    assert 0.0 < st["tip_deflection_m"]
+    assert st["tip_deflection_m"] > 0.0
     assert st["tip_deflection_ratio"] == pytest.approx(st["tip_deflection_m"] / h, rel=1e-9)
     assert st["max_spar_stress_pa"] <= mission.cap_sigma_pa * 1.001
 
@@ -633,12 +637,12 @@ def test_optimizer_in_process_and_selection_four_profiles(tmp_path: Path) -> Non
     objs = ["endurance", "finesse", "stability", "vmax", "vstall", "mass"]
     rows = pd.DataFrame(
         [
-            dict(name="endurance_champ", endurance_min=95.0, finesse=19.0, static_margin_pct=8.0, vmax_ms=28.0, vstall_ms=9.5, mass_kg=1.8, valid=True, feasible=True, gmax=-0.1),
-            dict(name="speed_champ", endurance_min=38.0, finesse=12.0, static_margin_pct=7.5, vmax_ms=52.0, vstall_ms=11.0, mass_kg=2.2, valid=True, feasible=True, gmax=-0.1),
-            dict(name="docile_champ", endurance_min=45.0, finesse=14.0, static_margin_pct=15.0, vmax_ms=27.0, vstall_ms=6.5, mass_kg=2.0, valid=True, feasible=True, gmax=-0.1),
-            dict(name="balanced_mid", endurance_min=78.0, finesse=17.5, static_margin_pct=11.5, vmax_ms=42.0, vstall_ms=7.8, mass_kg=1.9, valid=True, feasible=True, gmax=-0.1),
-            dict(name="infeasible_super", endurance_min=150.0, finesse=25.0, static_margin_pct=20.0, vmax_ms=80.0, vstall_ms=5.0, mass_kg=1.0, valid=True, feasible=False, gmax=0.4),
-            dict(name="nan_broken", endurance_min=np.nan, finesse=18.0, static_margin_pct=10.0, vmax_ms=30.0, vstall_ms=9.0, mass_kg=2.0, valid=True, feasible=True, gmax=-0.1),
+            {"name": "endurance_champ", "endurance_min": 95.0, "finesse": 19.0, "static_margin_pct": 8.0, "vmax_ms": 28.0, "vstall_ms": 9.5, "mass_kg": 1.8, "valid": True, "feasible": True, "gmax": -0.1},
+            {"name": "speed_champ", "endurance_min": 38.0, "finesse": 12.0, "static_margin_pct": 7.5, "vmax_ms": 52.0, "vstall_ms": 11.0, "mass_kg": 2.2, "valid": True, "feasible": True, "gmax": -0.1},
+            {"name": "docile_champ", "endurance_min": 45.0, "finesse": 14.0, "static_margin_pct": 15.0, "vmax_ms": 27.0, "vstall_ms": 6.5, "mass_kg": 2.0, "valid": True, "feasible": True, "gmax": -0.1},
+            {"name": "balanced_mid", "endurance_min": 78.0, "finesse": 17.5, "static_margin_pct": 11.5, "vmax_ms": 42.0, "vstall_ms": 7.8, "mass_kg": 1.9, "valid": True, "feasible": True, "gmax": -0.1},
+            {"name": "infeasible_super", "endurance_min": 150.0, "finesse": 25.0, "static_margin_pct": 20.0, "vmax_ms": 80.0, "vstall_ms": 5.0, "mass_kg": 1.0, "valid": True, "feasible": False, "gmax": 0.4},
+            {"name": "nan_broken", "endurance_min": np.nan, "finesse": 18.0, "static_margin_pct": 10.0, "vmax_ms": 30.0, "vstall_ms": 9.0, "mass_kg": 2.0, "valid": True, "feasible": True, "gmax": -0.1},
         ]
     )
 

@@ -143,7 +143,7 @@ def test_timeline_scrubber_bounds(qtbot) -> None:
         # Glissement souris hors limites gauche et droite sur le rail gradué
         track = timeline.track
         y_mid = track.height() // 2
-        press_pt = QPoint(int(round(track.frame_to_x(20))), y_mid)
+        press_pt = QPoint(round(track.frame_to_x(20)), y_mid)
         qtbot.mousePress(track, Qt.MouseButton.LeftButton, pos=press_pt)
         assert timeline.current_frame == 20
 
@@ -175,7 +175,7 @@ def test_timeline_scrubber_bounds(qtbot) -> None:
         assert timeline.current_frame == 0
 
         # Glissement vers frame 48
-        pt_48 = QPoint(int(round(track.frame_to_x(48))), y_mid)
+        pt_48 = QPoint(round(track.frame_to_x(48)), y_mid)
         move_48 = QMouseEvent(
             QEvent.Type.MouseMove,
             QPointF(pt_48),
@@ -277,7 +277,7 @@ def test_timeline_scrub_signals_geometry_morph(qtbot) -> None:
 
         # Scrubbing interactif sur la génération 25 via le rail temporel
         track = timeline.track
-        pt_25 = QPoint(int(round(track.frame_to_x(25))), track.height() // 2)
+        pt_25 = QPoint(round(track.frame_to_x(25)), track.height() // 2)
         qtbot.mouseClick(track, Qt.MouseButton.LeftButton, pos=pt_25)
         QApplication.processEvents()
 

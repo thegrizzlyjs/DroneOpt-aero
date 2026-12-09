@@ -150,14 +150,14 @@ def test_twin_vs_central_fin_mass_symmetry_and_outboard_inertia():
     pf = planform(rect)
     mission = Mission()
 
-    common_kwargs = dict(
-        enabled=True,
-        x_offset_fraction=0.70,
-        height_m=0.15,
-        root_chord_m=0.12,
-        taper_ratio=0.6,
-        cant_deg=0.0,
-    )
+    common_kwargs = {
+        "enabled": True,
+        "x_offset_fraction": 0.70,
+        "height_m": 0.15,
+        "root_chord_m": 0.12,
+        "taper_ratio": 0.6,
+        "cant_deg": 0.0,
+    }
     central = compute_mass_breakdown(pf, FinConfig(layout="central", span_fraction=0.0, **common_kwargs), mission)
     twin_in = compute_mass_breakdown(pf, FinConfig(layout="twin", span_fraction=0.25, **common_kwargs), mission)
     twin_out = compute_mass_breakdown(pf, FinConfig(layout="twin", span_fraction=0.75, **common_kwargs), mission)

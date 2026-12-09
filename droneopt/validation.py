@@ -5,6 +5,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -168,7 +169,7 @@ def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: lis
     if len(movable) > 1:
         raise ValueError("Un seul composant mobile est pris en charge pour le bilan de CG.")
 
-    result = {
+    result: dict[str, Any] = {
         "status": "mass_mismatch" if not mass_matches else "evaluated",
         "component_mass_kg": float(total),
         "design_mass_kg": float(design_mass_kg),
@@ -215,7 +216,7 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
                                design_mass_kg: float) -> dict:
     """Recompute and report the job's configured inventory without claiming measurements."""
     inventory = job.mass_breakdown
-    result = {
+    result: dict[str, Any] = {
         "enabled": bool(inventory.enabled),
         "source_is_provisional": bool(inventory.source_is_provisional),
         "components": [
@@ -368,7 +369,6 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     cls = np.array([point["CL"] for point in polar])
     cds_vlm = np.array([point["CD"] for point in polar])
     cds = cds_vlm + cd0_model
-    cms = np.array([point["Cm"] for point in polar])
     if cl_required < np.min(cls) or cl_required > np.max(cls):
         raise ValueError(
             f"CL de croisière requis ({cl_required:.4g}) hors de la polaire "
@@ -522,13 +522,12 @@ def _static_margin_at_mass(airplane, job: JobConfig, plan: dict, x_ref: float,
 def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_ms: float,
                          baseline: dict) -> dict:
     """Evaluate endurance robustness to parasite drag, mass, and CG perturbations."""
-    from scipy.optimize import minimize_scalar
     import aerosandbox as asb
+    from scipy.optimize import minimize_scalar
 
     airplane, _, plan, x_ref = build_native_airplane(np.asarray(x, dtype=float), job)
     rho = float(asb.Atmosphere(altitude=job.mission.altitude_m).density())
     speed_cruise = float(job.mission.v_cruise)
-    q_cruise = 0.5 * rho * speed_cruise**2
     cl_cruise = float(baseline["cruise"]["cl_required"])
     cd_i_factor = float(baseline["cruise"]["cd_vlm"]) / cl_cruise**2
     mac = float(plan["mac"])
@@ -765,7 +764,7 @@ def _markdown_report(report: dict) -> str:
         "Les variations de CG ne modifient pas l'autonomie dans ce modèle sans gouvernes ni "
         "traînée de compensation; elles ne font que déplacer la marge statique.",
         "",
-        f"## Bilan",
+        "## Bilan",
         "",
         f"**Design {'fragile' if is_fragile else 'robuste dans les perturbations testées'}** : "
         + (

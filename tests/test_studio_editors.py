@@ -23,7 +23,7 @@ class _MockVtkActor:
     def __init__(self) -> None:
         self.visible: bool = True
 
-    def SetVisibility(self, flag: bool) -> None:  # noqa: N802 - VTK C++ method naming
+    def SetVisibility(self, flag: bool) -> None:
         self.visible = bool(flag)
 
 
@@ -41,7 +41,9 @@ def test_outliner_tree_population(qtbot) -> None:
 
     assert outliner.collection_count == 4
     collection_titles = [
-        outliner.tree.topLevelItem(i).text(0) for i in range(outliner.collection_count)
+        item.text(0)
+        for i in range(outliner.collection_count)
+        if (item := outliner.tree.topLevelItem(i)) is not None
     ]
     assert collection_titles == [
         "Collection Aile Principale",

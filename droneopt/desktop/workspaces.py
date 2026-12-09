@@ -64,6 +64,8 @@ from droneopt.desktop.workspace_state import (
     WorkspaceState,
     default_workspace_state_path,
     load_workspace_state,
+)
+from droneopt.desktop.workspace_state import (
     save_workspace_state as persist_workspace_state,
 )
 from droneopt.selection import rank_pareto_with_cfd
@@ -316,7 +318,7 @@ class SystemTelemetrySampler:
 
                 psutil.cpu_percent(interval=None)
                 self._psutil = psutil
-            except Exception:  # noqa: BLE001
+            except Exception:
                 self._psutil = None
         return self._psutil
 
@@ -370,7 +372,7 @@ class SystemTelemetrySampler:
                     if libc.mach_timebase_info(ctypes.byref(tb)) == 0 and tb.denom > 0:
                         self._darwin_timebase_ns = float(tb.numer) / float(tb.denom)
                     self._darwin_libc = libc
-                except Exception:  # noqa: BLE001
+                except Exception:
                     self._darwin_libc = None
         return self._darwin_libc
 
@@ -405,7 +407,7 @@ class SystemTelemetrySampler:
             root_pid = os.getpid()
             root = psutil_mod.Process(root_pid)
             procs = [root, *root.children(recursive=True)]
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
         now_wall = time.monotonic()
@@ -435,7 +437,7 @@ class SystemTelemetrySampler:
                 ctimes = cached.cpu_times()
                 cpu_s = float(getattr(ctimes, "user", 0.0) + getattr(ctimes, "system", 0.0))
                 cpu_samples.append((pid, cpu_s, ctime))
-            except Exception:  # noqa: BLE001
+            except Exception:
                 continue
 
         for dead_key in [k for k in self._psutil_proc_cache if k not in active_keys]:
@@ -667,7 +669,7 @@ class SystemTelemetrySampler:
                 "child_count": len(child_names),
                 "child_names": child_names,
             }
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     def _sample_process_tree(self) -> dict[str, Any]:
@@ -713,7 +715,7 @@ class SystemTelemetrySampler:
                         busy = int(arr[0]) + int(arr[1]) + int(arr[3])
                         total = busy + int(arr[2])
                         return (busy, total)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     return None
         elif sys.platform.startswith("linux"):
             try:
@@ -723,7 +725,7 @@ class SystemTelemetrySampler:
                     idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
                     total = sum(parts)
                     return (max(0, total - idle), total)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return None
         elif sys.platform.startswith("win"):
             try:
@@ -738,7 +740,7 @@ class SystemTelemetrySampler:
                     total = kernel + user
                     busy = max(0, total - idle)
                     return (busy, total)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return None
         return None
 
@@ -764,7 +766,7 @@ class SystemTelemetrySampler:
                         used_gb = (used_pages * page_size) / (1024.0**3)
                         total_gb = float(total.value) / (1024.0**3)
                         return (used_gb, total_gb)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     return (None, None)
         elif sys.platform.startswith("linux"):
             try:
@@ -781,7 +783,7 @@ class SystemTelemetrySampler:
                     used_gb = max(0.0, float(total_kb - avail_kb)) / (1024.0**2)
                     total_gb = float(total_kb) / (1024.0**2)
                     return (used_gb, total_gb)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return (None, None)
         elif sys.platform.startswith("win"):
             try:
@@ -792,7 +794,7 @@ class SystemTelemetrySampler:
                     used_gb = float(mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0**3)
                     total_gb = float(mem.ullTotalPhys) / (1024.0**3)
                     return (used_gb, total_gb)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return (None, None)
         return (None, None)
 
@@ -807,7 +809,7 @@ class SystemTelemetrySampler:
                     kr = int(libc.task_info(libc.mach_task_self(), 20, ctypes.byref(info), ctypes.byref(cnt)))
                     if kr == 0 and info.resident_size > 0:
                         return float(info.resident_size) / (1024.0**3)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
         elif sys.platform.startswith("linux"):
             try:
@@ -815,7 +817,7 @@ class SystemTelemetrySampler:
                 if len(parts) >= 2:
                     rss_pages = int(parts[1])
                     return (rss_pages * int(os.sysconf("SC_PAGE_SIZE"))) / (1024.0**3)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         try:
             import resource
@@ -823,7 +825,7 @@ class SystemTelemetrySampler:
             rss_raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
             rss_bytes = rss_raw if sys.platform == "darwin" else rss_raw * 1024.0
             return rss_bytes / (1024.0**3)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     def sample(self) -> dict[str, Any]:
@@ -839,7 +841,7 @@ class SystemTelemetrySampler:
                 vm = psutil_mod.virtual_memory()
                 ram_used_gb = float(vm.used) / (1024.0**3)
                 ram_total_gb = float(vm.total) / (1024.0**3)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
         tree = self._sample_process_tree()
@@ -1341,7 +1343,7 @@ class ExportFabPanel(QFrame):
     def _run_export(self, fn: Any) -> None:
         try:
             fn()
-        except Exception as exc:  # noqa: BLE001 - UI button click must surface error visibly
+        except Exception as exc:
             msg = f"Échec export : {exc}"
             self.lbl_status.setText(msg)
             self.lbl_status.setStyleSheet("color: #E05252; font-weight: 600;")
@@ -1408,7 +1410,7 @@ class ExportFabPanel(QFrame):
                 "watertight": is_watertight,
                 "n_cells": int(report["n_cells"]),
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self.lbl_status.setText(f"Audit géométrique indisponible : {exc}")
             self.last_audit = {}
         return dict(self.last_audit)
@@ -1735,9 +1737,7 @@ class StudioWorkspaceManager(QWidget):
         else:
             from droneopt.desktop.editors import viewport_3d_studio as _vp_mod
 
-            vp_cls = getattr(_vp_mod, "AerodynamicViewportStudio", None) or getattr(
-                _vp_mod, "Viewport3DStudio"
-            )
+            vp_cls = getattr(_vp_mod, "AerodynamicViewportStudio", None) or _vp_mod.Viewport3DStudio
             self.viewport_studio = vp_cls(self._job, self.center_splitter, dark_mode=self._dark_mode)
         self.viewport_studio.setMinimumWidth(200)
         self.center_splitter.addWidget(self.viewport_studio)
@@ -2121,7 +2121,7 @@ class StudioWorkspaceManager(QWidget):
                     float(self.slider_slice_pos.value()) / 100.0,
                     visible=bool(self.chk_slice.isChecked()),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._report_error("Slice", str(exc))
 
     def _on_tunnel_streamlines_toggled(self, checked: bool) -> None:
@@ -2129,7 +2129,7 @@ class StudioWorkspaceManager(QWidget):
         if callable(fn):
             try:
                 fn(n_seeds=24, visible=bool(checked))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._report_error("Streamlines", str(exc))
 
     def _on_tunnel_isosurface_changed(self) -> None:
@@ -2141,7 +2141,7 @@ class StudioWorkspaceManager(QWidget):
                     float(self.spin_iso_val.value()),
                     visible=bool(self.chk_isosurface.isChecked()),
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._report_error("Isosurface", str(exc))
 
     def _on_job_edited(self, updated_job: JobConfig) -> None:
@@ -2255,7 +2255,7 @@ class StudioWorkspaceManager(QWidget):
                 toggle_fn()
 
     def _apply_splitter_ratios(self, workspace_name: str) -> tuple[int, int]:
-        r_left, r_right = WORKSPACE_RATIOS[workspace_name]
+        r_left, _r_right = WORKSPACE_RATIOS[workspace_name]
         # Avoid QStackedWidget inactive-page minimumSizeHint clamping narrow panes (e.g. 88% / 12%)
         for idx in range(self.right_stack.count()):
             page = self.right_stack.widget(idx)
@@ -2269,7 +2269,7 @@ class StudioWorkspaceManager(QWidget):
         total_w = sum(self.main_splitter.sizes())
         if total_w <= 100:
             total_w = max(1000, self.width())
-        left_px = max(200, int(round(total_w * r_left)))
+        left_px = max(200, round(total_w * r_left))
         right_px = max(40, total_w - left_px)
         self.main_splitter.setSizes([left_px, right_px])
         return (left_px, right_px)
@@ -2292,7 +2292,7 @@ class StudioWorkspaceManager(QWidget):
             self._set_viewport_panel_visible("t_panel", "toggle_t_panel", True)
             self._set_viewport_panel_visible("n_panel", "toggle_n_panel", False)
             total_h = max(600, sum(self.center_splitter.sizes()) or self.height())
-            self.center_splitter.setSizes([int(round(0.78 * total_h)), int(round(0.22 * total_h))])
+            self.center_splitter.setSizes([round(0.78 * total_h), round(0.22 * total_h)])
         else:
             self._set_viewport_panel_visible("n_panel", "toggle_n_panel", False)
 
@@ -2438,7 +2438,7 @@ class StudioWorkspaceManager(QWidget):
         if callable(set_shading):
             try:
                 set_shading(state.shading_mode)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         self.top_bar.set_active_shading(state.shading_mode)
 
@@ -2446,7 +2446,7 @@ class StudioWorkspaceManager(QWidget):
         if callable(set_cfd_field) and state.cfd_scalar_field:
             try:
                 set_cfd_field(state.cfd_scalar_field)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
         splitter_map: dict[str, QSplitter | None] = {
@@ -2524,7 +2524,7 @@ class StudioWorkspaceManager(QWidget):
             self.append_log(f"[Projet] Sauvegardé -> {target}")
             self.projectSaved.emit(str(target))
             return target
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._report_error("Projet", f"Échec sauvegarde {target}: {exc}")
             return None
 
@@ -2554,7 +2554,7 @@ class StudioWorkspaceManager(QWidget):
             self.append_log(f"[Projet] Chargé <- {target}")
             self.projectLoaded.emit(str(target))
             return loaded
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._report_error("Projet", f"Échec chargement {target}: {exc}")
             return None
 
@@ -2571,7 +2571,7 @@ class StudioWorkspaceManager(QWidget):
             try:
                 res = evaluate_design_with_polar(job_copy, x=x_vec, alpha_ref_deg=alpha_ref)
                 return self._apply_vlm_payload(req_seq, res)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._on_vlm_worker_error(req_seq, str(exc), "")
                 return {"valid": False, "error": str(exc)}
 
@@ -2735,7 +2735,7 @@ class StudioWorkspaceManager(QWidget):
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log_file.close()
             self._set_solver_state("ERROR", message=f"Erreur lancement : {str(exc)[:36]}")
             return None
@@ -2758,7 +2758,7 @@ class StudioWorkspaceManager(QWidget):
         prog = read_progress(run_dir)
         if prog is not None:
             pm = parse_progress_metrics(prog)
-            pct = int(round(float(pm["fraction"]) * 100.0))
+            pct = round(float(pm["fraction"]) * 100.0)
             self.analytics_drawer.set_solver_state(
                 "RUNNING",
                 progress=pct,
@@ -2768,13 +2768,13 @@ class StudioWorkspaceManager(QWidget):
             if hist_csv.is_file():
                 try:
                     self._sync_analytics_from_history(pd.read_csv(hist_csv))
-                except Exception:  # noqa: BLE001 - avoid crashing on concurrent CSV write
+                except Exception:
                     pass
 
         log_file = run_dir / "log.txt"
         if log_file.is_file():
             try:
-                with open(log_file, "r", encoding="utf-8", errors="replace") as lf:
+                with open(log_file, encoding="utf-8", errors="replace") as lf:
                     lf.seek(self._nsga2_log_offset)
                     chunk = lf.read()
                     self._nsga2_log_offset = lf.tell()
@@ -2823,7 +2823,7 @@ class StudioWorkspaceManager(QWidget):
                 self.analytics_drawer.update_pareto_front(candidates)
                 self.cfd_drawer.populate_rows(candidates[:10])
                 self.timeline_editor.load_history_csv(hist_csv)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self._set_solver_state("ERROR", message=f"Erreur analyse : {str(exc)[:40]}")
                 self._report_error("NSGA-II", f"Erreur analyse post-run : {exc}")
                 return
@@ -2875,7 +2875,7 @@ class StudioWorkspaceManager(QWidget):
             self._set_status_message(msg)
             self.append_log(f"[Pareto] {msg}")
             return candidates
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._report_error("Pareto", f"Échec chargement {run_dir.name}: {exc}")
             return []
 
@@ -2936,7 +2936,7 @@ class StudioWorkspaceManager(QWidget):
                 else [float(v) for v in self._job.start()]
             )
             var_keys = keys_for(self._job.param_mode)
-            cand: dict[str, Any] = {k: val for k, val in zip(var_keys, start_vec)}
+            cand: dict[str, Any] = dict(zip(var_keys, start_vec))
             cand["x"] = start_vec
             cand["id"] = "design_actuel"
             cand["status"] = "En attente"
@@ -3022,7 +3022,7 @@ class StudioWorkspaceManager(QWidget):
             info = loader(str(vtu_path))
             self.append_log(f"[CFD VTK] Chargé -> {vtu_path}")
             return info if isinstance(info, dict) else {}
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._report_error("VTK", f"Impossible de charger {vtu_path}: {exc}")
             return None
 
@@ -3174,7 +3174,7 @@ class StudioWorkspaceManager(QWidget):
             self._set_status_message(msg)
             self.paretoReranked.emit(reranked_dicts)
             return reranked_dicts
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._report_error("Reclassement CFD", str(exc))
             return []
 

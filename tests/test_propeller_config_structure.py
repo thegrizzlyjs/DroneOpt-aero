@@ -12,20 +12,24 @@ import pytest
 from droneopt.config import (
     FinConfig,
     JobConfig,
-    MassBreakdown as HardwareMassBreakdown,
     Mission,
     PropellerConfig,
     decode,
     default_vector,
     planform,
 )
+from droneopt.config import (
+    MassBreakdown as HardwareMassBreakdown,
+)
 from droneopt.evaluate import DEFAULT_Z_GROUND_M, evaluate_design, validate_propeller_clearance
 from droneopt.structure import (
     AircraftMassBreakdown,
-    MassBreakdown as StructureMassBreakdown,
     compute_base_wing_mass,
     compute_mass_and_cg,
     compute_mass_breakdown,
+)
+from droneopt.structure import (
+    MassBreakdown as StructureMassBreakdown,
 )
 
 
@@ -236,7 +240,7 @@ def test_propeller_geometry_clearance_validation():
     # Mutating x_clearance_m below 0.015 m is caught by validate_propeller_clearance and evaluate_design
     mutated = PropellerConfig(enabled=True)
     mutated.x_clearance_m = 0.010
-    with pytest.raises(ValueError, match="0.015"):
+    with pytest.raises(ValueError, match=r"0\.015"):
         validate_propeller_clearance(mutated)
 
     _, x = _standard_1200mm_wing_planform()

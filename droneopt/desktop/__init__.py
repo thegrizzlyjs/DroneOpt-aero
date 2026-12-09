@@ -19,13 +19,13 @@ from .workspace_state import (
 from .workspaces import StudioWorkspaceManager
 
 __all__ = [
-    "AerodynamicControlPanel",
-    "AerodynamicViewport3D",
     "DARK_PALETTE",
     "DRONE_PRESETS",
+    "LIGHT_PALETTE",
+    "AerodynamicControlPanel",
+    "AerodynamicViewport3D",
     "DroneOptMainWindow",
     "KpiBadgeWidget",
-    "LIGHT_PALETTE",
     "PlatformGraphicsProfile",
     "StudioWorkspaceManager",
     "ThemePalette",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import ClassVar
 
 from PySide6.QtCore import QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QPen
@@ -13,7 +14,7 @@ class PieMenuOverlay(QWidget):
 
     modeSelected = Signal(str)
 
-    MODES: list[tuple[str, float]] = [
+    MODES: ClassVar[list[tuple[str, float]]] = [
         ("Solid Clay", 90.0),    # Haut
         ("CFD Physics", 0.0),    # Droite
         ("X-Ray", 270.0),        # Bas
@@ -83,7 +84,7 @@ class PieMenuOverlay(QWidget):
         angle_deg = math.degrees(math.atan2(dy, dx)) % 360.0
         if 45.0 <= angle_deg < 135.0:
             return 0  # Solid Clay (Haut)
-        if 315.0 <= angle_deg or angle_deg < 45.0:
+        if angle_deg >= 315.0 or angle_deg < 45.0:
             return 1  # CFD Physics (Droite)
         if 225.0 <= angle_deg < 315.0:
             return 2  # X-Ray (Bas)

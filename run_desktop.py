@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("DroneOpt - Autonomous Wing Studio")
     app.setOrganizationName("DroneOpt Engineering")
 
+    window: DroneOptMainWindow | StudioWorkspaceManager
     if use_classic:
         apply_theme(app, dark_mode=True)
         window = DroneOptMainWindow()

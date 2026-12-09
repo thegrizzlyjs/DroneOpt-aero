@@ -6,6 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
+from typing import Any
+
 import numpy as np
 import pytest
 import pyvista as pv
@@ -361,7 +363,7 @@ def test_recommend_render_strategy_and_native_cfd_plotter_and_launcher(tmp_path:
     finally:
         plotter.close()
 
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def fake_popen(cmd, **kwargs):
         captured["cmd"] = cmd

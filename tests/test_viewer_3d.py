@@ -101,7 +101,10 @@ def test_export_stl_bytes_produces_valid_reloadable_stl(tmp_path: Path):
 
     tmp_stl = tmp_path / "from_bytes.stl"
     tmp_stl.write_bytes(stl_bytes)
-    reloaded = pv.read(str(tmp_stl)).clean(tolerance=1e-7, absolute=True)
+    raw_reloaded = pv.read(str(tmp_stl))
+    assert isinstance(raw_reloaded, pv.PolyData)
+    reloaded = raw_reloaded.clean(tolerance=1e-7, absolute=True)
+    assert reloaded is not None
     report = validate_mesh(reloaded)
     assert report["is_all_triangles"] is True
     assert report["is_manifold"] is True

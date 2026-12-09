@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Literal
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -162,7 +163,10 @@ def test_stl_export_and_watertightness_central_and_twin(
     assert rep["volume"] > validate_mesh(wing_only)["volume"]
 
     # Reload exported STL from disk and re-verify watertightness
-    reloaded = pv.read(str(stl_path)).clean(tolerance=1e-7, absolute=True)
+    raw_reloaded = pv.read(str(stl_path))
+    assert isinstance(raw_reloaded, pv.PolyData)
+    reloaded = raw_reloaded.clean(tolerance=1e-7, absolute=True)
+    assert reloaded is not None
     assert reloaded.is_manifold is True
     assert reloaded.n_open_edges == 0
     assert validate_mesh(reloaded)["n_connected_components"] == 1
@@ -174,7 +178,7 @@ def test_stl_export_and_watertightness_central_and_twin(
 
 
 @pytest.mark.parametrize("layout", ["central", "twin"])
-def test_gmsh_su2_volume_mesh_with_fins_and_outward_wall_normals(tmp_path: Path, layout: str):
+def test_gmsh_su2_volume_mesh_with_fins_and_outward_wall_normals(tmp_path: Path, layout: Literal["central", "twin"]):
     """Gmsh OCC generates valid .su2 meshes with neg_tets=0, zero_tets=0, bad_faces=0 and outward WALL normals."""
     design = decode(default_vector("smooth"), "smooth")
     mission = Mission()
@@ -232,7 +236,8 @@ def test_gmsh_su2_volume_mesh_with_fins_and_outward_wall_normals(tmp_path: Path,
     for v0, v1, v2, v3 in tets:
         if ((v0 in wall_verts) + (v1 in wall_verts) + (v2 in wall_verts) + (v3 in wall_verts)) >= 3:
             for tri, opp in (((v0, v1, v2), v3), ((v0, v1, v3), v2), ((v0, v2, v3), v1), ((v1, v2, v3), v0)):
-                face_to_opp[tuple(sorted(tri))] = opp
+                s0, s1, s2 = sorted(tri)
+                face_to_opp[(s0, s1, s2)] = opp
 
     fin_faces_checked = 0
     for a, b, c in wall_faces:
@@ -240,7 +245,8 @@ def test_gmsh_su2_volume_mesh_with_fins_and_outward_wall_normals(tmp_path: Path,
         z_center = float(np.mean(tri_pts[:, 2]))
         if z_center > z_max_wing + 0.015:
             fin_faces_checked += 1
-            opp = face_to_opp[tuple(sorted((a, b, c)))]
+            s0, s1, s2 = sorted((a, b, c))
+            opp = face_to_opp[(s0, s1, s2)]
             normal_vec = np.cross(pts[b] - pts[a], pts[c] - pts[a])
             to_fluid_vec = pts[opp] - pts[a]
             assert float(np.dot(normal_vec, to_fluid_vec)) > 0.0
@@ -306,7 +312,7 @@ def test_bounding_box_z_span_matches_wing_thickness_plus_fin_height(
         fin_config=fin_cfg,
         mission=mission,
     )
-    wall_xmin, wall_xmax, wall_ymin, wall_ymax, wall_zmin, wall_zmax = summary["wall_bounds"]
+    _wall_xmin, _wall_xmax, wall_ymin, wall_ymax, wall_zmin, wall_zmax = summary["wall_bounds"]
     su2_z_span = float(wall_zmax - wall_zmin)
     assert su2_z_span == pytest.approx(expected_total_z_span, abs=5e-4)
     assert float(wall_ymax - wall_ymin) == pytest.approx(straight_wing.span, abs=2e-3)

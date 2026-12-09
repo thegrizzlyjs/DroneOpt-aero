@@ -19,7 +19,7 @@ from droneopt.desktop.theme_studio import (
     apply_studio_theme,
     build_studio_stylesheet,
 )
-from droneopt.desktop.widgets import StudioDragSlider, CollapsibleSection
+from droneopt.desktop.widgets import CollapsibleSection, StudioDragSlider
 
 
 def _send_mouse(

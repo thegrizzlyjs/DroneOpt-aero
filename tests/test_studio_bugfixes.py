@@ -122,7 +122,7 @@ def test_system_telemetry_sampler_and_realtime_timer_lifecycle(qtbot, monkeypatc
                 ticks,
                 {"cpu_pct": 87.0, "ram_used_gb": 11.4, "ram_total_gb": 32.0, "proc_rss_gb": 0.6, "text": "CPU: 87%  RAM: 11.4/32G", "tooltip": "tick 2"},
             )
-            observed.append(snap["text"])
+            observed.append(str(snap["text"]))
             return snap
 
         monkeypatch.setattr(studio.top_bar._telemetry_sampler, "sample", fake_sample)
@@ -263,7 +263,9 @@ def test_t_panel_point_probe_empty_click_and_cleanup(qtbot) -> None:
 
         # Sonde sur un point valide de l'aile => Cp, |V|, δ affichés dans le HUD sans probe_osd VTK
         mesh = studio.viewport_3d.mesh_surface
-        pt = tuple(float(v) for v in mesh.points[mesh.n_points // 2])
+        assert mesh is not None
+        raw_pt = mesh.points[mesh.n_points // 2]
+        pt = (float(raw_pt[0]), float(raw_pt[1]), float(raw_pt[2]))
         res = studio.probe_point(pt)
         assert res is not None
         assert math.isfinite(res["Cp"])

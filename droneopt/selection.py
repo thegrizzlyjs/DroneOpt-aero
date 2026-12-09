@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .aero import isa
-from .config import CfdSelectionCriteria, JetConfig, OBJECTIVES, PropellerConfig
+from .config import OBJECTIVES, CfdSelectionCriteria, JetConfig, PropellerConfig
 
 
 def pareto_mask(F: np.ndarray, chunk: int = 256) -> np.ndarray:
@@ -170,10 +170,10 @@ def rank_designs(
 
 
 PRESETS: dict[str, dict[str, float]] = {
-    "Équilibré": dict(endurance=1, finesse=1, stability=1, vmax=1, vstall=1, mass=1),
-    "Endurance": dict(endurance=5, finesse=4, stability=1, vmax=0.5, vstall=1, mass=2),
-    "Vitesse": dict(endurance=0.5, finesse=1, stability=1, vmax=5, vstall=0.5, mass=1),
-    "Docile (pilotage facile)": dict(endurance=1, finesse=1, stability=5, vmax=0.5, vstall=5, mass=1),
+    "Équilibré": {"endurance": 1, "finesse": 1, "stability": 1, "vmax": 1, "vstall": 1, "mass": 1},
+    "Endurance": {"endurance": 5, "finesse": 4, "stability": 1, "vmax": 0.5, "vstall": 1, "mass": 2},
+    "Vitesse": {"endurance": 0.5, "finesse": 1, "stability": 1, "vmax": 5, "vstall": 0.5, "mass": 1},
+    "Docile (pilotage facile)": {"endurance": 1, "finesse": 1, "stability": 5, "vmax": 0.5, "vstall": 5, "mass": 1},
 }
 
 
@@ -441,7 +441,7 @@ def rank_pareto_with_cfd(
     ranked_list: list[RankedCandidate] = []
     for orig_idx, cand_info in enumerate(cand_infos):
         cid = cand_info["candidate_id"]
-        cfd_info = cfd_map.get(cid)
+        cfd_match: dict[str, Any] | None = cfd_map.get(cid)
         is_rejected = False
         reason: str | None = None
         cmy_eval: float | None = None
@@ -458,19 +458,22 @@ def rank_pareto_with_cfd(
             cd_eval = float(cand_info["cd"])
         fidelity = 0.5
 
-        if cfd_info is not None:
+        if cfd_match is not None:
             is_cfd_simulated = True
-            verdict = _evaluate_cfd_guardrails(cand_info, cfd_info, crit)
+            verdict = _evaluate_cfd_guardrails(cand_info, cfd_match, crit)
             is_rejected = bool(verdict["is_rejected"])
             reason = verdict["rejection_reason"]
             fidelity = float(verdict["fidelity_score"])
             sm_cfd_eval = verdict["sm_cfd"]
             cmy_eval = verdict["cmy_cfd"]
 
-            if verdict["cl_cfd"] is not None and verdict["cd_cfd"] is not None:
-                if is_rejected or crit.use_direct_cfd_metrics:
-                    cl_eval = float(verdict["cl_cfd"])
-                    cd_eval = float(verdict["cd_cfd"])
+            if (
+                verdict["cl_cfd"] is not None
+                and verdict["cd_cfd"] is not None
+                and (is_rejected or crit.use_direct_cfd_metrics)
+            ):
+                cl_eval = float(verdict["cl_cfd"])
+                cd_eval = float(verdict["cd_cfd"])
 
         ld_eval = float(cl_eval / cd_eval) if cd_eval > 0.0 else 0.0
         ranked_list.append(

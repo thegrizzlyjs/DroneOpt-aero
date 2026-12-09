@@ -6,7 +6,7 @@ import os
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 import pyvista as pv
@@ -35,6 +35,8 @@ from droneopt.geometry_3d import build_propeller_3d_assembly
 from droneopt.service import select_cfd_result_file, select_render_backend
 
 from .theme import get_palette
+
+_TVData = TypeVar("_TVData", bound=pv.DataSet)
 
 if TYPE_CHECKING:
     from droneopt.config import PropellerConfig
@@ -97,13 +99,7 @@ def is_headless_qt() -> bool:
     if env_platform in {"offscreen", "minimal", "minimalegl"}:
         return True
     app = QGuiApplication.instance()
-    if app is not None and app.platformName().strip().lower() in {
-        "offscreen",
-        "minimal",
-        "minimalegl",
-    }:
-        return True
-    return False
+    return bool(isinstance(app, QGuiApplication) and app.platformName().strip().lower() in {"offscreen", "minimal", "minimalegl"})
 
 
 def compute_scalar_clim(
@@ -142,17 +138,17 @@ def _pick_array(attrs: Any, names: tuple[str, ...]) -> np.ndarray | None:
 
 
 def _normalize_aerodynamic_dataset(
-    dataset: pv.DataSet,
+    dataset: _TVData,
     *,
     p_inf_pa: float = 101325.0,
     rho_inf_kg_m3: float = 1.225,
     u_inf_ms: float = 18.0,
     a_inf_ms: float = 340.3,
-) -> pv.DataSet:
+) -> _TVData:
     """Normalize CFD point-data scalars and vectors with SU2/OpenFOAM compatibility aliases."""
     ds = dataset.copy(deep=True)
     if ds.n_cells > 0 and ds.cell_data.keys():
-        missing_cell_fields = [k for k in ds.cell_data.keys() if k not in ds.point_data]
+        missing_cell_fields = [k for k in ds.cell_data if k not in ds.point_data]
         if missing_cell_fields:
             ds = ds.cell_data_to_point_data(pass_cell_data=True)
 
@@ -216,7 +212,7 @@ def _resolve_scalar_key(requested: str, dataset: pv.DataSet | None) -> str | Non
         if candidate in dataset.point_data or candidate in dataset.cell_data:
             return candidate
     if dataset.point_data.keys():
-        return str(list(dataset.point_data.keys())[0])
+        return str(next(iter(dataset.point_data.keys())))
     return None
 
 
@@ -292,14 +288,14 @@ class _OffscreenInteractorWidget(QFrame):
         if plotter is not None:
             try:
                 plotter.window_size = (w, h)
-            except Exception:  # noqa: BLE001 - safe resize when closed
+            except Exception:
                 pass
         super().resizeEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         """Handle mouse clicks for interactive point probing or ruler picking when enabled."""
         pos = event.position()
-        px, py = int(round(pos.x())), int(round(pos.y()))
+        px, py = round(pos.x()), round(pos.y())
         self.last_mouse_pos = (px, py)
         viewport = getattr(self, "_viewport", None)
         if viewport is not None and event.button() == Qt.MouseButton.LeftButton:
@@ -322,7 +318,7 @@ class _HeadlessQtPlotter(pv.Plotter):
     ) -> None:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"(?s).*xserver.*")
-            super().__init__(off_screen=True, window_size=window_size)
+            super().__init__(off_screen=True, window_size=list(window_size))
         self.interactor = _OffscreenInteractorWidget(parent, plotter=self, viewport=viewport)
 
 
@@ -348,7 +344,7 @@ class _ProbeClickFilter(QObject):
             and event.button() == Qt.MouseButton.LeftButton
         ):
             pos = event.position()
-            self._press_pos = (int(round(pos.x())), int(round(pos.y())))
+            self._press_pos = (round(pos.x()), round(pos.y()))
         elif (
             etype == QEvent.Type.MouseButtonRelease
             and isinstance(event, QMouseEvent)
@@ -356,7 +352,7 @@ class _ProbeClickFilter(QObject):
             and self._press_pos is not None
         ):
             pos = event.position()
-            px, py = int(round(pos.x())), int(round(pos.y()))
+            px, py = round(pos.x()), round(pos.y())
             sx, sy = self._press_pos
             self._press_pos = None
             if abs(px - sx) + abs(py - sy) <= 5:
@@ -480,7 +476,7 @@ class AerodynamicViewport3D(QWidget):
                 self._probe_filter = _ProbeClickFilter(self)
                 interactor.installEventFilter(self._probe_filter)
                 return interactor
-            except Exception:  # noqa: BLE001 - safe fallback to headless plotter
+            except Exception:
                 self.is_offscreen = True
 
         return _HeadlessQtPlotter(self, viewport=self)
@@ -490,11 +486,11 @@ class AerodynamicViewport3D(QWidget):
         self._apply_plotter_theme()
         try:
             self.plotter.add_axes(interactive=not self.is_offscreen)
-        except Exception:  # noqa: BLE001 - axes guard on teardown
+        except Exception:
             pass
         try:
             self.plotter.show_grid(color="#334155")
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     def _apply_plotter_theme(self) -> None:
@@ -696,19 +692,23 @@ class AerodynamicViewport3D(QWidget):
         self.active_cmap = cmap
         self.auto_percentile = bool(auto_percentile)
 
-        desired = scalar or (
-            "Pressure_Coefficient"
-            if (self.mesh_surface is not None and "Pressure_Coefficient" in self.mesh_surface.point_data)
-            else (
-                "Cp"
-                if (self.mesh_surface is not None and "Cp" in self.mesh_surface.point_data)
-                else str(list(self.mesh_surface.point_data.keys())[0])
-            )
-        )
+        if self.mesh_surface is not None and "Pressure_Coefficient" in self.mesh_surface.point_data:
+            default_scalar = "Pressure_Coefficient"
+        elif self.mesh_surface is not None and "Cp" in self.mesh_surface.point_data:
+            default_scalar = "Cp"
+        elif self.mesh_surface is not None and self.mesh_surface.point_data.keys():
+            default_scalar = str(next(iter(self.mesh_surface.point_data.keys())))
+        else:
+            default_scalar = "Cp"
+        desired = scalar or default_scalar
         self.set_scalar_field(desired, cmap=self.active_cmap, auto_percentile=self.auto_percentile)
 
         if propeller_mesh is not None or (propeller_cfg is not None and propeller_cfg.enabled):
-            te_x = float(x_te_root) if x_te_root is not None else float(self.mesh_surface.bounds[1])
+            te_x = (
+                float(x_te_root)
+                if x_te_root is not None
+                else (float(self.mesh_surface.bounds[1]) if self.mesh_surface is not None else 0.0)
+            )
             self.attach_propeller_mesh(
                 propeller_cfg,
                 x_te_root=te_x,
@@ -926,7 +926,7 @@ class AerodynamicViewport3D(QWidget):
             return
         try:
             self.plotter.remove_actor(actor_or_name)
-        except Exception:  # noqa: BLE001 - safe cleanup guard
+        except Exception:
             pass
 
     def clear_slice(self) -> None:
@@ -1098,7 +1098,7 @@ class AerodynamicViewport3D(QWidget):
             raw_sl = _streamlines_with_compat(
                 target_ds,
                 vectors=vec_key,
-                source_center=tuple(float(v) for v in seed_point),
+                source_center=(float(seed_point[0]), float(seed_point[1]), float(seed_point[2])),
                 source_radius=max(1e-3, float(radius)),
                 n_points=n_pts,
                 max_length=max_length,
@@ -1200,7 +1200,7 @@ class AerodynamicViewport3D(QWidget):
         """Start the 30/60 FPS QTimer animating spherical flow tracer particles."""
         self._particle_fps = 30 if int(fps) <= 30 else 60
         self._particle_speed = max(0.1, float(speed))
-        interval_ms = max(10, int(round(1000.0 / self._particle_fps)))
+        interval_ms = max(10, round(1000.0 / self._particle_fps))
         self.particle_timer.start(interval_ms)
 
     def stop_particle_animation(self, *, clear_actor: bool = False) -> None:
@@ -1362,7 +1362,7 @@ class AerodynamicViewport3D(QWidget):
                     color="#F8FAFC" if self._dark_mode else "#0F172A",
                     name="probe_osd",
                 )
-            except Exception:  # noqa: BLE001 - text actor guard
+            except Exception:
                 pass
         self.plotter.render()
         self.sig_probe_updated.emit(result)
@@ -1370,7 +1370,7 @@ class AerodynamicViewport3D(QWidget):
 
     def probe_point(self, xyz: tuple[float, float, float]) -> dict[str, Any] | None:
         """Probe CFD fields directly at world coordinates (X, Y, Z)."""
-        return self._evaluate_probe_at_dataset(tuple(float(v) for v in xyz))
+        return self._evaluate_probe_at_dataset((float(xyz[0]), float(xyz[1]), float(xyz[2])))
 
     def pick_world_point(
         self,
@@ -1406,7 +1406,8 @@ class AerodynamicViewport3D(QWidget):
             cell_picker.SetTolerance(0.015)
             hit_cell = int(cell_picker.Pick(x_vtk, y_vtk, 0.0, self.plotter.renderer))
             if hit_cell and cell_picker.GetCellId() >= 0:
-                picked = tuple(float(v) for v in cell_picker.GetPickPosition())
+                p_pos = cell_picker.GetPickPosition()
+                picked = (float(p_pos[0]), float(p_pos[1]), float(p_pos[2]))
                 if all(np.isfinite(v) for v in picked):
                     return picked
 
@@ -1414,10 +1415,11 @@ class AerodynamicViewport3D(QWidget):
             pt_picker.SetTolerance(0.03)
             hit_pt = int(pt_picker.Pick(x_vtk, y_vtk, 0.0, self.plotter.renderer))
             if hit_pt and pt_picker.GetPointId() >= 0:
-                picked = tuple(float(v) for v in pt_picker.GetPickPosition())
+                p_pos = pt_picker.GetPickPosition()
+                picked = (float(p_pos[0]), float(p_pos[1]), float(p_pos[2]))
                 if all(np.isfinite(v) for v in picked):
                     return picked
-        except Exception:  # noqa: BLE001 - empty/uninitialized VTK renderer must not crash
+        except Exception:
             return None
         return None
 
@@ -1495,11 +1497,11 @@ class AerodynamicViewport3D(QWidget):
                 try:
                     interactor._plotter = None
                     interactor._viewport = None
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             try:
                 self.plotter.close()
-            except Exception:  # noqa: BLE001 - teardown must never raise
+            except Exception:
                 pass
             self.plotter = None
 

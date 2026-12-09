@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar, cast
 
 import aerosandbox as asb
 import numpy as np
@@ -36,6 +36,16 @@ from .config import (
     planform,
 )
 from .geometry import airfoil_coordinates
+
+_TData = TypeVar("_TData", bound=pv.DataSet)
+
+
+def _read_polydata_clean(path: str | Path, tolerance: float = 1e-7) -> pv.PolyData:
+    """Read a surface mesh file (e.g. STL) as a cleaned PyVista PolyData."""
+    raw = pv.read(str(path))
+    poly = raw if isinstance(raw, pv.PolyData) else raw.extract_surface(algorithm="dataset_surface")
+    cleaned = poly.clean(tolerance=tolerance, absolute=True)
+    return cast(pv.PolyData, cleaned if cleaned is not None else poly)
 
 DEFAULT_MIN_TE_THICKNESS: float = 0.002
 DEFAULT_FIN_ANCHOR_DEPTH_M: float = 0.003
@@ -75,7 +85,7 @@ def _finalize_gmsh_at_exit() -> None:
 
         if gmsh.isInitialized():
             gmsh.finalize()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
 
@@ -100,7 +110,7 @@ def _gmsh_session(model_name: str) -> Iterator[Any]:
         finally:
             try:
                 gmsh.model.remove()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
 
@@ -193,6 +203,8 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
     jet_cfg = JetConfig(**payload["jet_cfg"]) if payload.get("jet_cfg") is not None else None
 
     if task == "single_fin":
+        if fin_cfg is None:
+            raise ValueError("fin_cfg manquant pour la tâche single_fin.")
         mesh = build_single_fin_mesh(
             fin_cfg,
             float(payload["y_pos"]),
@@ -692,7 +704,7 @@ def _coerce_mission(raw_mission: Mission | Mapping[str, Any] | None) -> Mission 
     if isinstance(raw_mission, Mission):
         return raw_mission
     if _is_dataclass_named(raw_mission, Mission):
-        return Mission(**asdict(raw_mission))
+        return Mission(**asdict(cast(Any, raw_mission)))
     if isinstance(raw_mission, Mapping):
         return Mission(**dict(raw_mission))
     raise ValueError(
@@ -739,9 +751,12 @@ def _extract_embedded_config(design: Any, field_name: str, cls: type, explicit: 
         if design.get(field_name) is not None:
             return _resolve_dataclass_config(design[field_name], cls, field_name)
         raw_propulsion = design.get("propulsion")
-        if field_name in {"propeller", "jet"} and isinstance(raw_propulsion, Mapping):
-            if raw_propulsion.get(field_name) is not None:
-                return _resolve_dataclass_config(raw_propulsion[field_name], cls, field_name)
+        if (
+            field_name in {"propeller", "jet"}
+            and isinstance(raw_propulsion, Mapping)
+            and raw_propulsion.get(field_name) is not None
+        ):
+            return _resolve_dataclass_config(raw_propulsion[field_name], cls, field_name)
         raw_job = design.get("job")
         if raw_job is not None and (_is_dataclass_named(raw_job, JobConfig) or isinstance(raw_job, Mapping)):
             val = getattr(raw_job, field_name, None) if not isinstance(raw_job, Mapping) else raw_job.get(field_name)
@@ -1263,8 +1278,8 @@ def _populate_occ_jet_nacelle(
     if not jet_cfg.enabled:
         return []
     tail_active = tail is not None and tail.enabled
-    tail_ext = float(tail.length_m) if tail_active else 0.0
-    tail_z = float(tail.z_offset_m) if tail_active else 0.0
+    tail_ext = float(tail.length_m) if (tail is not None and tail.enabled) else 0.0
+    tail_z = float(tail.z_offset_m) if (tail is not None and tail.enabled) else 0.0
 
     length = float(jet_cfg.nacelle_length_m)
     x_exhaust = float(x_te_root) + tail_ext + float(jet_cfg.x_offset_m)
@@ -1655,7 +1670,7 @@ def build_single_fin_mesh(
                     "stl_out": str(stl_tmp),
                 }
             )
-            mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+            mesh = _read_polydata_clean(stl_tmp)
     else:
         with _gmsh_session("droneopt_single_fin") as gmsh:
             w_r = _add_airfoil_wire_occ(gmsh, pts_root, le_idx_f)
@@ -1670,10 +1685,10 @@ def build_single_fin_mesh(
             with tempfile.TemporaryDirectory() as tmpdir:
                 stl_tmp = Path(tmpdir) / "fin.stl"
                 gmsh.write(str(stl_tmp))
-                mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+                mesh = _read_polydata_clean(stl_tmp)
 
     if not mesh.is_all_triangles:
-        mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
+        mesh = cast(pv.PolyData, mesh.triangulate().clean(tolerance=1e-7, absolute=True))
     return mesh.compute_normals(
         cell_normals=True,
         point_normals=True,
@@ -1815,7 +1830,7 @@ def build_airplane_3d_with_fins(
                         "stl_out": str(stl_tmp),
                     }
                 )
-                mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+                mesh = _read_polydata_clean(stl_tmp)
         else:
             with _gmsh_session("droneopt_wing_with_fins") as gmsh:
                 _populate_fused_occ_aircraft(
@@ -1840,10 +1855,10 @@ def build_airplane_3d_with_fins(
                 with tempfile.TemporaryDirectory() as tmpdir:
                     stl_tmp = Path(tmpdir) / "fused_aircraft.stl"
                     gmsh.write(str(stl_tmp))
-                    mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+                    mesh = _read_polydata_clean(stl_tmp)
 
         if not mesh.is_all_triangles:
-            mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
+            mesh = cast(pv.PolyData, mesh.triangulate().clean(tolerance=1e-7, absolute=True))
         mesh = mesh.compute_normals(
             cell_normals=True,
             point_normals=True,
@@ -2267,7 +2282,7 @@ def build_propeller_3d_assembly(
                         "stl_out": str(stl_tmp),
                     }
                 )
-                mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+                mesh = _read_polydata_clean(stl_tmp)
         else:
             with _gmsh_session("droneopt_propeller_assembly") as gmsh:
                 _populate_occ_propeller_assembly(
@@ -2287,10 +2302,10 @@ def build_propeller_3d_assembly(
                 with tempfile.TemporaryDirectory() as tmpdir:
                     stl_tmp = Path(tmpdir) / "propeller.stl"
                     gmsh.write(str(stl_tmp))
-                    mesh = pv.read(str(stl_tmp)).clean(tolerance=1e-7, absolute=True)
+                    mesh = _read_polydata_clean(stl_tmp)
 
         if not mesh.is_all_triangles:
-            mesh = mesh.triangulate().clean(tolerance=1e-7, absolute=True)
+            mesh = cast(pv.PolyData, mesh.triangulate().clean(tolerance=1e-7, absolute=True))
         mesh = mesh.compute_normals(
             cell_normals=True,
             point_normals=True,
@@ -2479,7 +2494,7 @@ def build_fast_aircraft_preview_mesh(
             if mount_on_tail and resolved_tail is not None:
                 x_fin_le = x_te_root + float(resolved_tail.length_m) - c_root
                 u_mid = float(np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(resolved_tail.length_m), 1e-6), 0.0, 1.0))
-                z_w = float(resolved_tail.z_offset_m) + float(resolved_tail.radius_profile(u_mid))
+                z_w = float(resolved_tail.z_offset_m) + float(resolved_tail.radius_profile(np.asarray([u_mid], dtype=float))[0])
             else:
                 z_w = y_abs * tan_dih + 0.04 * c_w
                 x_fin_le = x_w_le + float(resolved_fins.x_offset_fraction) * c_w
@@ -2577,7 +2592,7 @@ def export_cad_step_assembly(
                 "fin_cfg": asdict(resolved_fins) if resolved_fins is not None else None,
                 "tail_cfg": asdict(resolved_tail) if resolved_tail is not None else None,
                 "prop_cfg": asdict(resolved_prop) if (resolved_prop is not None and not jet_active) else None,
-                "jet_cfg": asdict(resolved_jet) if jet_active else None,
+                "jet_cfg": asdict(resolved_jet) if (jet_active and resolved_jet is not None) else None,
                 "dihedral_deg": float(resolved_dihedral),
                 "minimum_te_thickness": float(min_te),
                 "n_airfoil_points": int(n_airfoil_points),
@@ -3020,10 +3035,10 @@ def _valid_xyz(point: Sequence[float] | None) -> tuple[float, float, float] | No
     """Return a finite 3D coordinate tuple or None when missing/non-finite."""
     if point is None or len(point) != 3:
         return None
-    coords = tuple(float(v) for v in point)
-    if not all(np.isfinite(v) for v in coords):
+    x, y, z = float(point[0]), float(point[1]), float(point[2])
+    if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(z)):
         return None
-    return coords
+    return (x, y, z)
 
 
 def build_3d_plotter(
@@ -3070,7 +3085,7 @@ def build_3d_plotter(
             )
         )
 
-    plotter = pv.Plotter(off_screen=True, window_size=opts.window_size)
+    plotter: Any = pv.Plotter(off_screen=True, window_size=list(opts.window_size))
     plotter.set_background(opts.background)
 
     if opts.wireframe:
@@ -3313,13 +3328,13 @@ def _pick_field_array(data_attrs: Any, aliases: tuple[str, ...]) -> np.ndarray |
 
 
 def _normalize_cfd_fields(
-    dataset: pv.DataSet,
+    dataset: _TData,
     *,
     p_inf_pa: float,
     rho_inf_kg_m3: float,
     u_inf_ms: float,
     a_inf_ms: float = 340.0,
-) -> pv.DataSet:
+) -> _TData:
     """Normalize scalar (p, Cp, Mach, U_mag) and vector (U, wall_friction) arrays on point_data."""
     ds = dataset.copy(deep=True)
     if ds.n_cells > 0 and ds.cell_data.keys():
@@ -3816,8 +3831,8 @@ def generate_synthetic_cfd_vtu(
     )
     grid.point_data["U"] = u_grid
 
-    n_main = max(8, int(round(0.6 * n_streamlines)))
-    n_tip = max(3, int(round(0.2 * n_streamlines)))
+    n_main = max(8, round(0.6 * n_streamlines))
+    n_tip = max(3, round(0.2 * n_streamlines))
     x_seed_main = xmin - 0.35 * float(pf.c[0])
     rake_main = pv.Line(
         (x_seed_main, -0.82 * half_span, 0.015 * float(pf.mac)),
@@ -4022,16 +4037,18 @@ def _check_and_orient_su2_mesh(
             + (v3 in boundary_verts)
         ) >= 3:
             for tri, opp in (((v0, v1, v2), v3), ((v0, v1, v3), v2), ((v0, v2, v3), v1), ((v1, v2, v3), v0)):
-                face_to_opp[tuple(sorted(tri))] = opp
+                s0, s1, s2 = sorted(tri)
+                face_to_opp[(s0, s1, s2)] = opp
 
     n_misoriented_faces = 0
     n_wall_misoriented_faces = 0
     n_reoriented_faces = 0
     for _tag, li, a, b, c in marker_faces:
-        opp = face_to_opp.get(tuple(sorted((a, b, c))))
-        if opp is None:
+        s0, s1, s2 = sorted((a, b, c))
+        opp_v = face_to_opp.get((s0, s1, s2))
+        if opp_v is None:
             continue
-        pa, pb, pc, popp = pts_arr[a], pts_arr[b], pts_arr[c], pts_arr[opp]
+        pa, pb, pc, popp = pts_arr[a], pts_arr[b], pts_arr[c], pts_arr[opp_v]
         # SU2 expects boundary face normals to point into the fluid domain (toward the opposite tet vertex)
         dot_inward = float(np.dot(np.cross(pb - pa, pc - pa), popp - pa))
         if dot_inward <= 0.0:
@@ -4900,7 +4917,7 @@ def build_native_cfd_plotter(
     )
     bar_title = _SCALAR_TITLES.get(active_field or "", active_field or "Champ")
 
-    plotter = pv.Plotter(off_screen=off_screen, window_size=window_size)
+    plotter: Any = pv.Plotter(off_screen=off_screen, window_size=list(window_size))
     plotter.set_background("#f7f9fc")
 
     if active_field is not None:

@@ -15,8 +15,8 @@ from .hud_overlay import HudOverlayWidget
 from .pie_menu import PieMenuOverlay
 
 __all__ = [
-    "StudioDragSlider",
     "CollapsibleSection",
     "HudOverlayWidget",
     "PieMenuOverlay",
+    "StudioDragSlider",
 ]

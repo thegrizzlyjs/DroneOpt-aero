@@ -3,18 +3,18 @@ from __future__ import annotations
 
 import numpy as np
 
-from .config import JetConfig, JobConfig, OBJECTIVES, PropellerConfig, TailConfig, decode, planform
-from .structure import converge_mass
 from .aero import (
     isa,
     isa_speed_of_sound,
     profile_cd0,
     propeller_momentum_performance,
-    stall_estimate,
     spanwise_cl,
+    stall_estimate,
     vlm_trim,
 )
+from .config import OBJECTIVES, JetConfig, JobConfig, PropellerConfig, TailConfig, decode, planform
 from .geometry import build_airplane
+from .structure import converge_mass
 
 CONSTRAINT_NAMES = [
     "Marge statique trop faible",
@@ -591,7 +591,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             CDi = CDi_cruise
         else:
             v_endurance = min_power_speed(
-                dict(plan=plan, W=W, CD_i_factor=k_i, vstall_ms=vstall),
+                {"plan": plan, "W": W, "CD_i_factor": k_i, "vstall_ms": vstall},
                 job,
             )
             q_endurance = 0.5 * rho * v_endurance**2
@@ -600,7 +600,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             CDi = k_i * CL_endurance**2
 
             lower = vstall * job.constraints.stall_margin
-            if V >= lower:
+            if lower <= V:
                 drag_cruise = (0.5 * rho * V**2) * S * (CD0_cruise + CDi_cruise)
                 drag_opt = (0.5 * rho * v_endurance**2) * S * (CD0 + CDi)
                 fixed_rate, _, _ = _propulsion_rate_and_endurance(
@@ -686,7 +686,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 f"Batterie en butée de baie ({cg_res.battery_x_opt_m:.3f} m, requis {cg_res.battery_x_required_m:.3f} m) "
                 f"mais écart CG de {cg_error_mac:.1%} CMA dans la tolérance ({job.constraints.cg_tolerance_mac:.1%})."
             )
-    except Exception as e:  # noqa: BLE001 - un design invalide ne doit jamais interrompre l'optimisation
+    except Exception as e:
         m["error"] = f"{type(e).__name__}: {e}"
     if m["valid"]:
         g = constraint_vector(m, job)

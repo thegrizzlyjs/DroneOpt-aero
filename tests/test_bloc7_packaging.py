@@ -240,8 +240,12 @@ def test_repository_wide_pathlib_compliance() -> None:
                 assert node.module != "os.path", (
                     f"Import os.path interdit dans {py_path.relative_to(root)}"
                 )
-            elif isinstance(node, ast.Attribute):
-                if isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr == "path":
-                    raise AssertionError(
-                        f"Appel os.path interdit dans {py_path.relative_to(root)}"
-                    )
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "os"
+                and node.attr == "path"
+            ):
+                raise AssertionError(
+                    f"Appel os.path interdit dans {py_path.relative_to(root)}"
+                )

@@ -12,7 +12,6 @@ from .config import (
     FinConfig,
     JetConfig,
     JobConfig,
-    MassBreakdown as ComponentMassBreakdown,
     Mission,
     Planform,
     PropellerConfig,
@@ -22,6 +21,9 @@ from .config import (
     decode,
     planform,
     trapz,
+)
+from .config import (
+    MassBreakdown as ComponentMassBreakdown,
 )
 
 
@@ -53,7 +55,7 @@ def _head_integral(f: np.ndarray, y: np.ndarray) -> np.ndarray:
     return out
 
 
-def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
+def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: float) -> dict:
     """Estimate wing skin, spar, web, miscellaneous structural mass, and cantilever deflection.
 
     Args:
@@ -91,7 +93,7 @@ def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
     kappa_max = 2.0 * (mission.max_tip_deflection * h) / h**2      # courbure admissible (flèche en bout)
     # Charge de service ~ charge ultime / 1.5
     a_stiff = (moment / 1.5) / (mission.cap_E_pa * kappa_max * depth**2 / 2.0)
-    area = np.maximum.reduce([a_stress, a_stiff, np.full_like(y, mission.cap_min_area_m2)])
+    area = np.maximum(np.maximum(a_stress, a_stiff), np.full_like(y, mission.cap_min_area_m2))
 
     # Intégration Euler-Bernoulli de la courbure de service (encastrement y=0 -> bout y=h)
     ei_spar = 0.5 * mission.cap_E_pa * area * (depth**2)
@@ -119,27 +121,27 @@ def structure_mass(plan: dict, mission: Mission, total_mass_kg: float) -> dict:
     ixx_cg = float(trapz(line_mass * y**2, y))
     iyy_cg = float(trapz(line_mass * (x_centroid - cg_x) ** 2, y))
     izz_cg = float(ixx_cg + iyy_cg)
-    return dict(
-        total=total,
-        skin=m_skin,
-        caps=m_caps,
-        web=m_web,
-        misc=m_misc,
-        root_shear_N=float(shear[0]),
-        root_moment_Nm=float(moment[0]),
-        tip_deflection_m=tip_deflection_m,
-        tip_deflection_ratio=tip_deflection_ratio,
-        max_spar_stress_pa=max_spar_stress_pa,
-        cg_x_m=float(cg_x),
-        cg_y_m=0.0,
-        cg_z_m=0.0,
-        Ixx_cg_kg_m2=ixx_cg,
-        Iyy_cg_kg_m2=iyy_cg,
-        Izz_cg_kg_m2=izz_cg,
-    )
+    return {
+        "total": total,
+        "skin": m_skin,
+        "caps": m_caps,
+        "web": m_web,
+        "misc": m_misc,
+        "root_shear_N": float(shear[0]),
+        "root_moment_Nm": float(moment[0]),
+        "tip_deflection_m": tip_deflection_m,
+        "tip_deflection_ratio": tip_deflection_ratio,
+        "max_spar_stress_pa": max_spar_stress_pa,
+        "cg_x_m": float(cg_x),
+        "cg_y_m": 0.0,
+        "cg_z_m": 0.0,
+        "Ixx_cg_kg_m2": ixx_cg,
+        "Iyy_cg_kg_m2": iyy_cg,
+        "Izz_cg_kg_m2": izz_cg,
+    }
 
 
-def converge_mass(plan: dict, mission: Mission, n_iter: int = 8,
+def converge_mass(plan: Mapping[str, Any], mission: Mission, n_iter: int = 8,
                   fixed_mass_kg: float | None = None,
                   structure_mass_override_kg: float | None = None,
                   structure_cg_m: tuple[float, float, float] | None = None) -> tuple[float, dict]:

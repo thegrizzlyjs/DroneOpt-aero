@@ -465,12 +465,12 @@ class AnalyticsDrawer(QFrame):
                     ("best_ld", "best_finesse", "ld", "L/D", "finesse", "max_ld"),
                     0.0,
                 )
-                gens.append(int(round(gen_raw)))
+                gens.append(round(gen_raw))
                 mean_fit.append(mean_val)
                 best_lds.append(ld_val)
             elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
                 if len(item) >= 3:
-                    gens.append(int(round(_finite_float(item[0], float(idx + 1)))))
+                    gens.append(round(_finite_float(item[0], float(idx + 1))))
                     mean_fit.append(_finite_float(item[1], 0.0))
                     best_lds.append(_finite_float(item[2], 0.0))
                 elif len(item) == 2:

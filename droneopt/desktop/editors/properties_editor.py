@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
-    QHeaderView,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QPushButton,
     QScrollArea,
@@ -42,7 +42,7 @@ from droneopt.config import (
     variables_for,
 )
 from droneopt.desktop.theme_studio import studio_icon
-from droneopt.desktop.widgets import StudioDragSlider, CollapsibleSection
+from droneopt.desktop.widgets import CollapsibleSection, StudioDragSlider
 from droneopt.service import compute_mass_and_cg
 
 from .outliner_editor import OutlinerEditor
@@ -977,10 +977,10 @@ class PropertiesEditor(QFrame):
         """Build CfdOptions from the Solvers tab CFD controls."""
         solver_choice: Any = self.combo_cfd_solver.currentText() or "su2"
         return CfdOptions(
-            max_iterations=max(10, int(round(self.sliders["cfd_max_iter"].value))),
+            max_iterations=max(10, round(self.sliders["cfd_max_iter"].value)),
             cfl_number=float(self.sliders["cfd_cfl"].value),
             farfield_radius=float(self.sliders["cfd_farfield"].value),
-            n_procs=max(1, int(round(self.sliders["cfd_n_procs"].value))),
+            n_procs=max(1, round(self.sliders["cfd_n_procs"].value)),
             alpha_deg=float(self.sliders["alpha_deg"].value),
             v_inf_ms=float(self.sliders["v_cruise"].value),
             altitude_m=float(self.sliders["altitude_m"].value),
@@ -990,7 +990,7 @@ class PropertiesEditor(QFrame):
 
     def get_cfd_top_n(self) -> int:
         """Return configured Top-N candidate count for CFD batch auditing."""
-        return max(1, int(round(self.sliders["cfd_top_n"].value)))
+        return max(1, round(self.sliders["cfd_top_n"].value))
 
     def update_vlm_readouts(self, metrics: dict[str, Any] | None) -> None:
         """Update Mission/Structure readouts with computed VLM flight metrics."""
@@ -1425,11 +1425,11 @@ class PropertiesEditor(QFrame):
         if selected_objs:
             job.objectives = selected_objs
 
-        job.resolution.spanwise = max(2, int(round(self.sliders["vlm_spanwise"].value)))
-        job.resolution.chordwise = max(2, int(round(self.sliders["vlm_chordwise"].value)))
-        job.algo.pop_size = max(4, int(round(self.sliders["pop_size"].value)))
-        job.algo.n_gen = max(2, int(round(self.sliders["n_gen"].value)))
-        job.algo.n_workers = max(0, int(round(self.sliders["n_workers"].value)))
+        job.resolution.spanwise = max(2, round(self.sliders["vlm_spanwise"].value))
+        job.resolution.chordwise = max(2, round(self.sliders["vlm_chordwise"].value))
+        job.algo.pop_size = max(4, round(self.sliders["pop_size"].value))
+        job.algo.n_gen = max(2, round(self.sliders["n_gen"].value))
+        job.algo.n_workers = max(0, round(self.sliders["n_workers"].value))
         job.algo.time_limit_min = max(0.0, float(self.sliders["time_limit_min"].value))
         job.cfd_criteria.max_cl_drop_pct = float(self.sliders["max_cl_drop_pct"].value)
 
@@ -1510,6 +1510,6 @@ class PropertiesEditor(QFrame):
             self.lbl_static_margin.setStyleSheet(
                 f"color: {color}; font-weight: 700; font-size: 11px; padding: 1px 4px;"
             )
-        except Exception:  # noqa: BLE001 - resilient live preview on intermediate bounds
+        except Exception:
             if not math.isfinite(self._job.mission.fixed_mass_kg):
                 return

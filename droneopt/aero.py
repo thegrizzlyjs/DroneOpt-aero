@@ -2,7 +2,7 @@
 et polaire VLM (AeroSandbox) avec équilibrage par la position du CG."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -89,7 +89,7 @@ def fin_thickness_ratio(airfoil_name: str, default: float = 0.09) -> float:
     return float(default)
 
 
-def fin_interference_cd0(plan: dict, fins: FinConfig | None) -> float:
+def fin_interference_cd0(plan: Mapping[str, Any], fins: FinConfig | None) -> float:
     """Compute wing-fin junction interference drag increment referenced to wing S_ref."""
     if fins is None or not fins.enabled:
         return 0.0
@@ -98,7 +98,7 @@ def fin_interference_cd0(plan: dict, fins: FinConfig | None) -> float:
     return float(fins.num_fins * 1.2 * (tc_root**2) * (s_fin / float(plan["S"])))
 
 
-def fin_profile_cd0(plan: dict, mission: Mission, V, fins: FinConfig | None) -> np.ndarray:
+def fin_profile_cd0(plan: Mapping[str, Any], mission: Mission, V, fins: FinConfig | None) -> np.ndarray:
     """Calculate strip-integrated profile and interference CD0 of vertical fins."""
     V = np.atleast_1d(np.asarray(V, dtype=float))
     if fins is None or not fins.enabled:
@@ -228,7 +228,7 @@ def propeller_momentum_performance(
 
 
 def profile_cd0(
-    plan: dict,
+    plan: Mapping[str, Any],
     mission: Mission,
     V,
     fins: FinConfig | None = None,
@@ -284,7 +284,7 @@ def profile_cd0(
     return total_cd0
 
 
-def stall_estimate(design: dict, plan: dict, mission: Mission) -> dict:
+def stall_estimate(design: Mapping[str, Any], plan: Mapping[str, Any], mission: Mission) -> dict:
     """Estimate wing CLmax using Schrenk loading and washout corrections.
 
     Args:
@@ -318,8 +318,8 @@ def stall_estimate(design: dict, plan: dict, mission: Mission) -> dict:
     margin = (clmax_loc - cl_base) / s
     # on ignore l'extrême bout (s -> 0.5, bande peu fiable) mais on garde 98 % de la demi-envergure
     CLmax = float(np.min(margin[:-1]))
-    return dict(CLmax=max(CLmax, 0.05), y=y, chord=c, twist=tw, s=s, cl_base=cl_base,
-                clmax_loc=clmax_loc, Re_loc=re_loc)
+    return {"CLmax": max(CLmax, 0.05), "y": y, "chord": c, "twist": tw, "s": s, "cl_base": cl_base,
+                "clmax_loc": clmax_loc, "Re_loc": re_loc}
 
 
 def spanwise_cl(stall: dict, CL: float) -> np.ndarray:
@@ -544,27 +544,27 @@ def vlm_trim(
         if not (np.isfinite(cnb) and np.isfinite(clb)):
             raise ValueError("Dérivées directionnelles VLM non finies.")
 
-    return dict(
-        s_ref=s_ref,
-        c_ref=c_ref,
-        x_ref=x_ref,
-        CLa=CLa,
-        Cma=Cma,
-        alpha_trim=alpha_trim,
-        Cm_ref=Cm_ref,
-        cm_trim=cm_trim,
-        Cm0=cm0_ref,
-        cm_alpha_cg=cm_alpha_cg,
-        x_np=x_np,
-        x_cg=x_cg,
-        static_margin=sm,
-        CDi=CDi,
-        cnb=float(cnb),
-        clb=float(clb),
-        CL0=float(r0["CL"] / beta_pg) if beta_pg != 1.0 else float(r0["CL"]),
-        beta_pg=float(beta_pg),
-        mach=float(eff_mach),
-    )
+    return {
+        "s_ref": s_ref,
+        "c_ref": c_ref,
+        "x_ref": x_ref,
+        "CLa": CLa,
+        "Cma": Cma,
+        "alpha_trim": alpha_trim,
+        "Cm_ref": Cm_ref,
+        "cm_trim": cm_trim,
+        "Cm0": cm0_ref,
+        "cm_alpha_cg": cm_alpha_cg,
+        "x_np": x_np,
+        "x_cg": x_cg,
+        "static_margin": sm,
+        "CDi": CDi,
+        "cnb": float(cnb),
+        "clb": float(clb),
+        "CL0": float(r0["CL"] / beta_pg) if beta_pg != 1.0 else float(r0["CL"]),
+        "beta_pg": float(beta_pg),
+        "mach": float(eff_mach),
+    }
 
 
 def compute_vlm_polar(

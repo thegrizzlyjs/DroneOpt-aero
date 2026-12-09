@@ -6,7 +6,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -15,7 +14,6 @@ from droneopt.config import JobConfig, default_vector, keys_for
 from droneopt.evaluate import evaluate_design
 from droneopt.selection import (
     CfdSelectionCriteria,
-    RankedCandidate,
     aero_fidelity_score,
     compute_cfd_static_margin,
     rank_pareto_with_cfd,
@@ -270,7 +268,7 @@ def test_aero_fidelity_score_and_service_hybrid_compromise_reranking(tmp_path: P
     vectors[2][0] = 1.45  # Design 3: unsimulated neighbor
 
     rows = []
-    for idx, x_vec in enumerate(vectors):
+    for _idx, x_vec in enumerate(vectors):
         ev = evaluate_design(x_vec, job)
         assert ev["valid"], ev["error"]
         row = {k: float(v) for k, v in zip(var_keys, x_vec)}

@@ -261,7 +261,7 @@ class TimelineRulerTrack(QWidget):
 
     def x_to_frame(self, x: float) -> int:
         """Convert a local widget X pixel coordinate into clamped integer frame index."""
-        return int(round(self.x_to_position(x)))
+        return round(self.x_to_position(x))
 
     def _keyframe_center(self, kf: TimelineKeyframe) -> QPointF:
         x = self.frame_to_x(float(kf.frame))
@@ -392,7 +392,7 @@ class TimelineRulerTrack(QWidget):
                     painter.drawLine(QPointF(x, ruler_h - 4.0), QPointF(x, ruler_h))
 
         # 3. Diamond keyframes (#E5B567 Pareto gold, #4C8EDA structural mutation sky-blue)
-        current_int = int(round(self._position))
+        current_int = round(self._position)
         for kf in self._keyframes:
             if kf.frame > self._max_frames:
                 continue
@@ -701,7 +701,7 @@ class TimelineEditor(QFrame):
     # Transport, playback & FPS controls
     # ------------------------------------------------------------------ #
     def _timer_interval_ms(self) -> int:
-        return max(10, int(round(1000.0 / float(self._fps))))
+        return max(10, round(1000.0 / float(self._fps)))
 
     def _refresh_counter_label(self) -> None:
         self.lbl_frame_counter.setText(f"Frame: {self._current_frame:04d} / {self._max_frames:04d}")
@@ -816,7 +816,7 @@ class TimelineEditor(QFrame):
         self._max_frames = max(0, int(max_frames))
         self.track.set_max_frames(self._max_frames)
         self._position = max(0.0, min(float(self._max_frames), self._position))
-        self._current_frame = int(round(self._position))
+        self._current_frame = round(self._position)
         self.track.set_position(self._position)
         self._refresh_counter_label()
         return self._max_frames
@@ -832,7 +832,7 @@ class TimelineEditor(QFrame):
         clamped = max(0.0, min(float(self._max_frames), float(position)))
         prev_frame = self._current_frame
         self._position = clamped
-        self._current_frame = int(round(clamped))
+        self._current_frame = round(clamped)
         self.track.set_position(clamped)
         self._refresh_counter_label()
 
@@ -941,11 +941,12 @@ class TimelineEditor(QFrame):
                     metadata=item.metadata,
                 )
             elif isinstance(item, Mapping):
+                raw_meta = item.get("metadata")
                 kf = TimelineKeyframe(
                     frame=max(0, min(self._max_frames, int(item.get("frame", 0)))),
                     kind=str(item.get("kind", "pareto")),
                     label=str(item.get("label", "")),
-                    metadata=item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {},
+                    metadata=dict(raw_meta) if isinstance(raw_meta, Mapping) else {},
                 )
             else:
                 continue
@@ -960,8 +961,11 @@ class TimelineEditor(QFrame):
         smooth_keys = keys_for("smooth")
         legacy_keys = keys_for("legacy")
         raw_x = rec.get("x", rec.get("vector"))
-        if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes)):
-            if len(raw_x) in (len(smooth_keys), len(legacy_keys)):
+        if (
+            isinstance(raw_x, Sequence)
+            and not isinstance(raw_x, (str, bytes))
+            and len(raw_x) in (len(smooth_keys), len(legacy_keys))
+        ):
                 vals = [_to_finite(v) for v in raw_x]
                 if all(v is not None for v in vals):
                     return [float(v) for v in vals if v is not None]
@@ -1180,7 +1184,7 @@ class TimelineEditor(QFrame):
                 gen_val = _to_finite(parsed.get("gen"))
                 if gen_val is not None:
                     has_gen_col = True
-                    rows_by_gen.setdefault(int(round(gen_val)), []).append(parsed)
+                    rows_by_gen.setdefault(round(gen_val), []).append(parsed)
 
         if has_gen_col and rows_by_gen:
             selected: list[dict[str, Any]] = []
@@ -1205,14 +1209,14 @@ class TimelineEditor(QFrame):
         clamped = max(0.0, min(float(self._max_frames), float(position)))
         if not self._history:
             return {
-                "frame": int(round(clamped)),
+                "frame": round(clamped),
                 "position": clamped,
                 "mode": self._mode,
             }
 
         n_rec = len(self._history)
-        i0 = max(0, min(n_rec - 1, int(math.floor(clamped))))
-        i1 = max(0, min(n_rec - 1, int(math.ceil(clamped))))
+        i0 = max(0, min(n_rec - 1, math.floor(clamped)))
+        i1 = max(0, min(n_rec - 1, math.ceil(clamped)))
         alpha = max(0.0, min(1.0, clamped - float(i0))) if i0 != i1 else 0.0
 
         rec0 = self._history[i0]
@@ -1227,7 +1231,7 @@ class TimelineEditor(QFrame):
 
         nearest = rec0 if alpha < 0.5 else rec1
         payload: dict[str, Any] = dict(nearest)
-        payload["frame"] = int(round(clamped))
+        payload["frame"] = round(clamped)
         payload["position"] = float(clamped)
         payload["alpha"] = float(alpha)
         payload["mode"] = self._mode

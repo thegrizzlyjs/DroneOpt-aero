@@ -103,9 +103,12 @@ def test_cfd_audit_on_current_design_and_pareto(qtbot, tmp_path: Path) -> None:
         assert studio.active_workspace == "CFD Tunnel"
         assert studio.cfd_drawer.table.columnCount() == 7
         assert studio.cfd_drawer.table.rowCount() == 1
-        assert studio.cfd_drawer.table.item(0, 1).text() == "Convergé"
+        status_item = studio.cfd_drawer.table.item(0, 1)
+        assert status_item is not None and status_item.text() == "Convergé"
         for col in (2, 3, 4, 5, 6):
-            cell_txt = studio.cfd_drawer.table.item(0, col).text()
+            cell_item = studio.cfd_drawer.table.item(0, col)
+            assert cell_item is not None
+            cell_txt = cell_item.text()
             assert cell_txt != "—", f"Colonne CFD {col} non renseignée : {cell_txt!r}"
 
         # Le VTU généré doit être automatiquement chargé en mode CFD Physics
@@ -125,9 +128,9 @@ def test_cfd_audit_on_current_design_and_pareto(qtbot, tmp_path: Path) -> None:
         x2[0] = min(float(job.upper()[0]), float(x2[0]) + 0.15)
         m1 = evaluate_design(x1, job)
         m2 = evaluate_design(x2, job)
-        c1 = {k: float(v) for k, v in zip(var_keys, x1)}
+        c1: dict[str, Any] = {k: float(v) for k, v in zip(var_keys, x1)}
         c1.update({"id": "#P01", "x": x1.tolist(), **m1})
-        c2 = {k: float(v) for k, v in zip(var_keys, x2)}
+        c2: dict[str, Any] = {k: float(v) for k, v in zip(var_keys, x2)}
         c2.update({"id": "#P02", "x": x2.tolist(), **m2})
         studio._last_pareto_candidates = [c1, c2]
         studio.analytics_drawer.update_pareto_front([c1, c2])
@@ -226,8 +229,11 @@ def test_all_properties_propagate_to_config(qtbot) -> None:
         pe.sliders["n_workers"].set_value(4.0)
         pe.sliders["time_limit_min"].set_value(15.0)
         pe.objective_checks["mass"].setChecked(True)
-        pe.bounds_table.item(0, 1).setText("0.95")
-        pe.bounds_table.item(1, 3).setCheckState(Qt.CheckState.Unchecked)
+        bound_item = pe.bounds_table.item(0, 1)
+        chk_item = pe.bounds_table.item(1, 3)
+        assert bound_item is not None and chk_item is not None
+        bound_item.setText("0.95")
+        chk_item.setCheckState(Qt.CheckState.Unchecked)
         pe.sliders["cfd_max_iter"].set_value(120.0)
         pe.sliders["cfd_cfl"].set_value(1.5)
         pe.combo_cfd_solver.setCurrentText("fallback")

@@ -8,9 +8,9 @@ from .postproc_3d_tab import PostProc3DTab
 from .project_tab import ProjectTab
 
 __all__ = [
-    "ProjectTab",
+    "ExportTab",
     "OptimizerTab",
     "ParetoCfdTab",
     "PostProc3DTab",
-    "ExportTab",
+    "ProjectTab",
 ]
