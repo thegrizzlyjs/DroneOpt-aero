@@ -8,12 +8,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
 import numpy as np
+import pytest
 
 from droneopt.cfd_runner import (
-    CFDConfig,
     CandidateResult,
+    CFDConfig,
     CfdOptions,
     _effective_su2_mpi_procs,
     _render_su2_config,

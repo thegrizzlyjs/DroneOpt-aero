@@ -379,6 +379,9 @@ def generate_flush_jet_su2_mesh(
     tail_z = float(tail.z_offset_m) if (tail_active and tail is not None) else 0.0
     length = float(jet.nacelle_length_m)
     x_ex = x_te_root + tail_ext + float(jet.x_offset_m)
+    # Prevent coplanar OCC fusion between the tail-cone rear cap and the jet exhaust disk
+    if tail_active and abs(x_ex - (x_te_root + tail_ext)) < 0.004:
+        x_ex = x_te_root + tail_ext + 0.006
     x_in = x_ex - length
     z_jet = tail_z + float(jet.z_offset_m)
     r_in = 0.5 * float(jet.inlet_diameter_m)
@@ -458,11 +461,13 @@ def generate_flush_jet_su2_mesh(
             rel = np.array([cx_f, cy_f, cz_f], dtype=float) - center_mid
             s_ax = float(np.dot(rel, axis))
             rad = float(np.linalg.norm(rel - s_ax * axis))
-            is_flat_cap = max(bx1 - bx0, by1 - by0, bz1 - bz0) <= 2.2 * max(r_in, r_ex)
-            if is_flat_cap and abs(s_ax + 0.5 * length) <= 3.0e-3 and rad <= r_in + 3.0e-3 and (bx1 - bx0) < 0.02 * length + 3.0e-3:
+            stype = str(gmsh.model.getType(2, tag))
+            is_flat_cap = stype == "Plane" and max(bx1 - bx0, by1 - by0, bz1 - bz0) <= 2.4 * max(r_in, r_ex)
+            axial_tol = 0.02 * length + 3.0e-3 + 2.2 * max(r_in, r_ex) * abs(math.sin(tilt_rad))
+            if is_flat_cap and abs(s_ax + 0.5 * length) <= 3.0e-3 and rad <= r_in + 3.0e-3 and (bx1 - bx0) < axial_tol:
                 jin_surfs.append(tag)
                 continue
-            if is_flat_cap and abs(s_ax - 0.5 * length) <= 3.0e-3 and rad <= r_ex + 3.0e-3 and (bx1 - bx0) < 0.02 * length + 3.0e-3:
+            if is_flat_cap and abs(s_ax - 0.5 * length) <= 3.0e-3 and rad <= r_ex + 3.0e-3 and (bx1 - bx0) < axial_tol:
                 jout_surfs.append(tag)
                 continue
             wall_surfs.append(tag)

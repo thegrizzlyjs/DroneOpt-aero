@@ -25,8 +25,12 @@ from .aero import isa, profile_cd0
 from .cfd_su2_mesh import (
     build_cfd_su2_volume_mesh,
     compute_jet_boundary_conditions,
-    extract_su2_cfg_markers as extract_su2_cfg_markers,
     list_nonempty_su2_markers,
+)
+from .cfd_su2_mesh import (
+    extract_su2_cfg_markers as extract_su2_cfg_markers,
+)
+from .cfd_su2_mesh import (
     validate_su2_cfg_markers as validate_su2_cfg_markers,
 )
 from .config import (
@@ -1280,7 +1284,7 @@ def _resolve_propulsion_mode(
             if src is None:
                 continue
             if hasattr(src, "active_propulsion_mode"):
-                raw_mode = str(getattr(src, "active_propulsion_mode")).strip().lower()
+                raw_mode = str(src.active_propulsion_mode).strip().lower()
                 break
             if isinstance(src, Mapping):
                 p_val = src.get("propulsion")
@@ -2196,7 +2200,7 @@ def _compute_calibrated_fallback_data(meta: Mapping[str, Any]) -> tuple[dict[str
     viscous_cd0_factor = 1.08
 
     polar_rows: list[dict[str, Any]] = []
-    alphas = sorted(set([-2.0, 0.0, 2.0, 4.0, 6.0, 8.0, alpha_target]))
+    alphas = sorted({-2.0, 0.0, 2.0, 4.0, 6.0, 8.0, alpha_target})
     target_row: dict[str, Any] | None = None
     for alpha in alphas:
         op = asb.OperatingPoint(atmosphere=atm, velocity=v_inf, alpha=alpha, beta=beta_deg)
@@ -2800,7 +2804,7 @@ def _run_fallback_worker(case_dir: Path, meta: Mapping[str, Any], status_path: P
                     "status": "stopped",
                     "mode": "fallback",
                     "is_fallback": True,
-                    "iteration": int(round((step - 1) * max_iters / n_steps)),
+                    "iteration": round((step - 1) * max_iters / n_steps),
                     "max_iterations": max_iters,
                     "fraction": float(step - 1) / n_steps,
                     "pid": None,
@@ -2817,7 +2821,7 @@ def _run_fallback_worker(case_dir: Path, meta: Mapping[str, Any], status_path: P
             time.sleep(delay)
 
         frac = float(step) / n_steps
-        it = int(round(frac * max_iters))
+        it = round(frac * max_iters)
         res_u = float(10.0 ** (-1.0 - 4.0 * frac))
         res_p = float(10.0 ** (-1.0 - 3.5 * frac))
         res_k = float(10.0 ** (-1.0 - 3.8 * frac))
@@ -3002,18 +3006,17 @@ def read_cfd_status(case_dir: str | Path) -> dict[str, Any]:
     except (json.JSONDecodeError, OSError):
         return {"design_id": cdir.name, "status": "unknown", "fraction": 0.0, "error": ""}
 
-    if data.get("status") == "running" and isinstance(data.get("pid"), int):
-        if not _is_pid_alive(int(data["pid"])):
-            # Re-read once in case the worker updated status right before exiting
-            try:
-                latest = json.loads(status_path.read_text(encoding="utf-8"))
-                if latest.get("status") != "running":
-                    return latest
-            except (json.JSONDecodeError, OSError):
-                pass
-            data["status"] = "stopped" if (cdir / "STOP").exists() else "error"
-            if data["status"] == "error" and not data.get("error"):
-                data["error"] = "Le processus CFD s'est arrêté de manière inattendue."
+    if data.get("status") == "running" and isinstance(data.get("pid"), int) and not _is_pid_alive(int(data["pid"])):
+        # Re-read once in case the worker updated status right before exiting
+        try:
+            latest = json.loads(status_path.read_text(encoding="utf-8"))
+            if latest.get("status") != "running":
+                return latest
+        except (json.JSONDecodeError, OSError):
+            pass
+        data["status"] = "stopped" if (cdir / "STOP").exists() else "error"
+        if data["status"] == "error" and not data.get("error"):
+            data["error"] = "Le processus CFD s'est arrêté de manière inattendue."
     return data
 
 
@@ -3769,7 +3772,7 @@ def extract_su2_results(
         if "Inner_Iter" in df.columns and np.isfinite(float(last["Inner_Iter"])):
             iterations_completed = int(float(last["Inner_Iter"])) + 1
         else:
-            iterations_completed = int(len(df))
+            iterations_completed = len(df)
         for cauchy_col in ("Cauchy[CD]", "CAUCHY_DRAG"):
             if cauchy_col in df.columns:
                 raw_cauchy = float(last[cauchy_col])
@@ -3857,7 +3860,7 @@ def _resolve_candidate_geometry_inputs(
     else:
         cand_param_mode = str(getattr(cand, "param_mode", param_mode))
         if getattr(cand, "winglets", None) is not None:
-            cand_winglets = getattr(cand, "winglets")
+            cand_winglets = cand.winglets
         cand_alpha = float(getattr(cand, "alpha_deg", getattr(cand, "alpha_trim_deg", 3.0)))
         cand_beta = float(getattr(cand, "beta_deg", 0.0))
         raw_cg = getattr(cand, "x_cg_m", None)
@@ -3964,7 +3967,7 @@ def _execute_single_cfd_case(
         elif isinstance(cand, Mapping) and cand.get("fins") is not None:
             cand_fins = cand["fins"]
         elif getattr(cand, "fins", None) is not None:
-            cand_fins = getattr(cand, "fins")
+            cand_fins = cand.fins
 
         cand_tail = getattr(mission, "tail", None)
         if isinstance(cand, CandidateResult) and cand.tail is not None:
@@ -3972,12 +3975,12 @@ def _execute_single_cfd_case(
         elif isinstance(cand, Mapping) and cand.get("tail") is not None:
             cand_tail = cand["tail"]
         elif getattr(cand, "tail", None) is not None:
-            cand_tail = getattr(cand, "tail")
+            cand_tail = cand.tail
         resolved_tail = _extract_tail_from_design(cand, cand_tail)
 
         cand_propulsion = getattr(cand, "propulsion", None) if not isinstance(cand, Mapping) else cand.get("propulsion")
         if cand_propulsion is None and hasattr(mission, "active_propulsion_mode"):
-            cand_propulsion = getattr(mission, "active_propulsion_mode")
+            cand_propulsion = mission.active_propulsion_mode
 
         cand_propeller = getattr(mission, "propeller", None)
         if isinstance(cand, CandidateResult) and cand.propeller is not None:
@@ -3985,7 +3988,7 @@ def _execute_single_cfd_case(
         elif isinstance(cand, Mapping) and cand.get("propeller") is not None:
             cand_propeller = cand["propeller"]
         elif getattr(cand, "propeller", None) is not None:
-            cand_propeller = getattr(cand, "propeller")
+            cand_propeller = cand.propeller
 
         cand_jet = getattr(mission, "jet", None)
         if isinstance(cand, CandidateResult) and cand.jet is not None:
@@ -3993,7 +3996,7 @@ def _execute_single_cfd_case(
         elif isinstance(cand, Mapping) and cand.get("jet") is not None:
             cand_jet = cand["jet"]
         elif getattr(cand, "jet", None) is not None:
-            cand_jet = getattr(cand, "jet")
+            cand_jet = cand.jet
 
         prop_mode, resolved_prop, resolved_jet = _resolve_propulsion_mode(
             cand,

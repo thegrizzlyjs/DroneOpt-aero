@@ -653,7 +653,8 @@ def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, 
     secs_df = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
     stl_path = runs_root / chosen["run"] / "aile.stl"
     stl_path.parent.mkdir(parents=True, exist_ok=True)
-    if rjob.fins.enabled:
+    active_jet = rjob.jet if rjob.active_propulsion_mode == "jet" else None
+    if rjob.fins.enabled or rjob.tail.enabled or (active_jet is not None and active_jet.enabled):
         export_stl(
             x,
             stl_path,
@@ -662,6 +663,8 @@ def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, 
             param_mode=rjob.param_mode,
             winglets=rjob.winglets,
             fins=rjob.fins,
+            tail=rjob.tail,
+            jet=active_jet,
             scale=1000.0,
         )
     else:
@@ -838,11 +841,14 @@ def build_vlm_vs_cfd_comparison(
     v_inf_ms = float(cfd_metrics.get("v_inf_ms", rjob.mission.v_cruise))
     altitude_m = float(cfd_metrics.get("altitude_m", rjob.mission.altitude_m))
 
+    active_jet = rjob.jet if rjob.active_propulsion_mode == "jet" else None
     airplane = build_airplane_3d(
         wing_design,
         mission=rjob.mission,
         winglets=rjob.winglets,
         fins=rjob.fins,
+        tail=rjob.tail,
+        jet=active_jet,
     )
     airplane.xyz_ref = [x_cg, 0.0, 0.0]
 
@@ -860,7 +866,16 @@ def build_vlm_vs_cfd_comparison(
     ).run()
     vlm_cl = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
     vlm_cdi = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
-    vlm_cd0 = float(profile_cd0(pf, rjob.mission, v_inf_ms, fins=rjob.fins)[0])
+    vlm_cd0 = float(
+        profile_cd0(
+            pf,
+            rjob.mission,
+            v_inf_ms,
+            fins=rjob.fins,
+            tail=rjob.tail,
+            jet=active_jet,
+        )[0]
+    )
     vlm_cd = vlm_cd0 + vlm_cdi
     vlm_cm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
     vlm_finesse = float(vlm_cl / vlm_cd) if vlm_cd > 1e-9 else 0.0
@@ -975,12 +990,15 @@ def prepare_3d_viewer_context(
         markers_source = "estimate"
 
     static_margin_est_pct = float((x_np_m - x_cg_m) / pf.mac * 100.0)
+    active_jet = rjob.jet if rjob.active_propulsion_mode == "jet" else None
     mesh = build_wing_mesh(
         x,
         mission=rjob.mission,
         param_mode=rjob.param_mode,
         winglets=rjob.winglets,
         fins=rjob.fins,
+        tail=rjob.tail,
+        jet=active_jet,
         dihedral_deg=opts.dihedral_deg,
         minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
     )
@@ -1143,7 +1161,10 @@ def launch_cfd_simulation(
         param_mode=rjob.param_mode,
         winglets=rjob.winglets,
         fins=rjob.fins,
+        tail=rjob.tail,
         propeller=rjob.propeller,
+        jet=rjob.jet,
+        propulsion=rjob.propulsion,
         x_cg_m=float(x_cg) if x_cg is not None and np.isfinite(x_cg) else None,
         fallback_step_delay_s=fallback_step_delay_s,
     )
@@ -1225,7 +1246,10 @@ def build_cfd_batch_candidates(
                     param_mode=str(item.get("param_mode", job.param_mode)),
                     winglets=item.get("winglets", job.winglets),
                     fins=item.get("fins", job.fins),
+                    tail=item.get("tail", job.tail),
                     propeller=item.get("propeller", job.propeller),
+                    jet=item.get("jet", job.jet),
+                    propulsion=item.get("propulsion", job.propulsion),
                     metrics=dict(item),
                 )
             )
@@ -1521,7 +1545,10 @@ def run_single_design_cfd(
         param_mode=job.param_mode,
         winglets=job.winglets,
         fins=job.fins,
+        tail=job.tail,
         propeller=job.propeller,
+        jet=job.jet,
+        propulsion=job.propulsion,
         metrics=eval_metrics,
     )
     res = run_single_cfd(
@@ -1574,7 +1601,7 @@ def export_assembly_stl(
     job: JobConfig,
     output_path: Path | str,
     *,
-    x: Sequence[float] | None = None,
+    x: np.ndarray | Sequence[float] | None = None,
     include_propeller: bool = True,
     n_airfoil_points: int = 60,
     scale: float = 1000.0,
@@ -1586,21 +1613,25 @@ def export_assembly_stl(
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
+    prop_mode = job.active_propulsion_mode
+    active_jet = job.jet if prop_mode == "jet" else None
     airframe = build_wing_mesh(
         vec,
         mission=job.mission,
         param_mode=job.param_mode,
         winglets=job.winglets,
         fins=job.fins,
+        tail=job.tail,
+        jet=active_jet,
         minimum_airfoil_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
         n_airfoil_points=int(n_airfoil_points),
     )
 
     prop = getattr(job, "propeller", None)
-    if include_propeller and prop is not None and prop.enabled:
+    if include_propeller and prop_mode == "propeller" and prop is not None and prop.enabled:
         pf = planform(decode(vec, job.param_mode))
         x_te_root = float(pf.x_le[0]) + float(pf.c[0])
-        prop_mesh = build_propeller_3d_assembly(prop, x_te_root=x_te_root)
+        prop_mesh = build_propeller_3d_assembly(prop, x_te_root=x_te_root, tail=job.tail)
         combined = pv.merge([airframe, prop_mesh], merge_points=False).extract_surface(
             algorithm="dataset_surface"
         )
@@ -1620,11 +1651,12 @@ def export_assembly_step(
     job: JobConfig,
     output_path: Path | str,
     *,
-    x: Sequence[float] | None = None,
+    x: np.ndarray | Sequence[float] | None = None,
     include_propeller_blades: bool = True,
 ) -> Path:
     """Export an ISO-10303-21 STEP CAD B-Rep assembly of the configured drone."""
     vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    prop_mode = job.active_propulsion_mode
     return export_cad_step_assembly(
         vec,
         Path(output_path),
@@ -1632,7 +1664,9 @@ def export_assembly_step(
         param_mode=job.param_mode,
         winglets=job.winglets,
         fins=job.fins,
-        propeller=getattr(job, "propeller", None),
+        tail=job.tail,
+        propeller=job.propeller if prop_mode == "propeller" else None,
+        jet=job.jet if prop_mode == "jet" else None,
         include_propeller_blades=bool(include_propeller_blades),
     )
 
@@ -1641,7 +1675,7 @@ def export_standalone_cfd_package(
     job: JobConfig,
     output_zip_path: Path | str,
     *,
-    x: Sequence[float] | None = None,
+    x: np.ndarray | Sequence[float] | None = None,
     source_case_dir: Path | str | None = None,
     include_volume_mesh: bool = True,
     alpha_deg: float = 3.0,
@@ -1686,7 +1720,10 @@ def export_standalone_cfd_package(
             param_mode=job.param_mode,
             winglets=job.winglets,
             fins=job.fins,
+            tail=job.tail,
             propeller=getattr(job, "propeller", None),
+            jet=getattr(job, "jet", None),
+            propulsion=getattr(job, "propulsion", None),
             generate_su2_mesh=bool(include_volume_mesh),
         )
         cfg_file = case_dir / "0" / "su2_config.cfg"
@@ -1703,7 +1740,7 @@ def export_standalone_cfd_package(
 def build_certification_report_markdown(
     job: JobConfig,
     *,
-    x: Sequence[float] | None = None,
+    x: np.ndarray | Sequence[float] | None = None,
     metrics: Mapping[str, Any] | None = None,
     mass_summary: Mapping[str, Any] | None = None,
     cfd_rows: Sequence[Mapping[str, Any]] | None = None,
@@ -1713,14 +1750,38 @@ def build_certification_report_markdown(
     vec = np.asarray(x if x is not None else job.start(), dtype=float)
     design = decode(vec, job.param_mode)
     pf = planform(design)
+    prop_mode = job.active_propulsion_mode
+    active_prop = job.propeller if prop_mode == "propeller" else None
+    active_jet = job.jet if prop_mode == "jet" else None
     mb = compute_mass_and_cg(
         pf,
         job.fins,
         job.mission,
-        propeller=getattr(job, "propeller", None),
+        tail=job.tail,
+        propeller=active_prop,
+        jet=active_jet,
     )
-    prop = getattr(job, "propeller", None)
+    prop = active_prop
     ev = dict(metrics) if metrics is not None else evaluate_design(vec, job)
+
+    if prop_mode == "jet" and active_jet is not None and active_jet.enabled:
+        propulsion_line = (
+            f"- **Propulsion réacteur / EDF** : {active_jet.subtype} "
+            f"(T_stat={active_jet.thrust_static_n:.1f} N, D_tuyère={active_jet.exhaust_diameter_m * 1e3:.0f} mm)"
+        )
+    elif prop is not None and prop.enabled:
+        propulsion_line = (
+            "- **Hélice propulsive arrière** : "
+            f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
+        )
+    else:
+        propulsion_line = "- **Propulsion** : Planeur (désactivée)"
+
+    tail_line = (
+        f"- **Queue arrière** : {job.tail.style} (L={job.tail.length_m * 1e3:.0f} mm)"
+        if job.tail.enabled
+        else "- **Queue arrière** : Désactivée"
+    )
 
     lines = [
         f"# Dossier Technique d'Homologation — {job.name}",
@@ -1733,16 +1794,14 @@ def build_certification_report_markdown(
         f"- **Effilement ($\\lambda$)** : {pf.taper:.3f}",
         f"- **Winglets** : {'Activés' if job.winglets.enabled else 'Désactivés'}",
         f"- **Dérives verticales** : {job.fins.layout if job.fins.enabled else 'Aucune'}",
-        "- **Hélice propulsive arrière** : "
-        + (
-            f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
-            if (prop is not None and prop.enabled)
-            else "Désactivée"
-        ),
+        tail_line,
+        propulsion_line,
         "",
         "## 2. Bilan de Masse, Centrage & Inerties",
         f"- **Masse structurelle aile** : {mb.wing_mass:.3f} kg",
+        f"- **Masse queue** : {mb.tail_mass:.3f} kg",
         f"- **Masse hélice** : {mb.propeller_mass:.3f} kg",
+        f"- **Masse réacteur / EDF (sec + carburant)** : {mb.jet_mass + mb.fuel_mass:.3f} kg",
         f"- **Masse moteur** : {mb.motor_mass:.3f} kg",
         f"- **Masse ESC** : {mb.esc_mass:.3f} kg",
         f"- **Masse totale estimée** : {mb.total_mass:.3f} kg",
