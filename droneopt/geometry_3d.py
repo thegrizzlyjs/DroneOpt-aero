@@ -4313,8 +4313,6 @@ def generate_volume_mesh(
     jet_outlet_marker: str | None = None,
 ) -> Path:
     """Generate a 3D CFD tetrahedral fluid volume mesh (.su2) around a watertight wing STL via Gmsh."""
-    import gmsh
-
     stl = Path(stl_path)
     if not stl.exists():
         raise FileNotFoundError(f"Fichier STL introuvable : {stl}")
