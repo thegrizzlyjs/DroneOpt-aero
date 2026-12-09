@@ -9,35 +9,70 @@ import numpy as np
 import pandas as pd
 
 from .aero import isa
-from .config import CfdSelectionCriteria, OBJECTIVES
+from .config import CfdSelectionCriteria, JetConfig, OBJECTIVES, PropellerConfig
 
 
 def pareto_mask(F: np.ndarray, chunk: int = 256) -> np.ndarray:
     """Masque des points non dominés (minimisation de toutes les colonnes de F)."""
     F = np.asarray(F, dtype=float)
     n = len(F)
-    keep = np.ones(n, dtype=bool)
-    for s in range(0, n, chunk):
-        blk = F[s:s + chunk]
-        le = (F[None, :, :] <= blk[:, None, :]).all(axis=2)
-        lt = (F[None, :, :] < blk[:, None, :]).any(axis=2)
-        keep[s:s + chunk] = ~(le & lt).any(axis=1)
+    if n == 0:
+        return np.ones(0, dtype=bool)
+    finite_rows = np.all(np.isfinite(F), axis=1)
+    keep = np.zeros(n, dtype=bool)
+    valid_idx = np.flatnonzero(finite_rows)
+    if len(valid_idx) == 0:
+        return keep
+    Fv = F[valid_idx]
+    nv = len(Fv)
+    keep_v = np.ones(nv, dtype=bool)
+    for s in range(0, nv, chunk):
+        blk = Fv[s:s + chunk]
+        le = (Fv[None, :, :] <= blk[:, None, :]).all(axis=2)
+        lt = (Fv[None, :, :] < blk[:, None, :]).any(axis=2)
+        keep_v[s:s + chunk] = ~(le & lt).any(axis=1)
+    keep[valid_idx] = keep_v
     return keep
 
 
 def objective_frame(df: pd.DataFrame, objectives: list[str]) -> np.ndarray:
     """Colonnes de df -> matrice F en minimisation."""
+    if not objectives or df.empty:
+        return np.empty((len(df), len(objectives)), dtype=float)
     cols = []
     for k in objectives:
         o = OBJECTIVES[k]
-        v = df[o["metric"]].to_numpy(dtype=float)
+        v = pd.to_numeric(df[o["metric"]], errors="coerce").to_numpy(dtype=float)
         cols.append(-v if o["maximize"] else v)
     return np.column_stack(cols)
 
 
+def _strict_feasibility_mask(df: pd.DataFrame) -> np.ndarray:
+    """Return boolean mask of rows that strictly satisfy validity and constraint feasibility."""
+    if df.empty:
+        return np.zeros(0, dtype=bool)
+    if "feasible" in df:
+        mask = np.array(df["feasible"].fillna(False).astype(bool).to_numpy(), dtype=bool, copy=True)
+    else:
+        mask = np.ones(len(df), dtype=bool)
+    if "valid" in df:
+        mask &= df["valid"].fillna(False).astype(bool).to_numpy()
+    if "gmax" in df:
+        gmax = pd.to_numeric(df["gmax"], errors="coerce").to_numpy(dtype=float)
+        mask &= np.isfinite(gmax) & (gmax <= 1e-9)
+    return mask
+
+
 def pareto_front(df: pd.DataFrame, objectives: list[str]) -> pd.DataFrame:
-    """Sous-ensemble Pareto des designs faisables, sans doublons."""
-    d = df[df["feasible"]].copy()
+    """Sous-ensemble Pareto des designs faisables, sans doublons ni NaN."""
+    if df.empty:
+        return df.copy()
+    mask = _strict_feasibility_mask(df)
+    d = df[mask].copy()
+    if d.empty:
+        return d
+    F_raw = objective_frame(d, objectives)
+    d = d[np.all(np.isfinite(F_raw), axis=1)].copy()
     if d.empty:
         return d
     d = d.drop_duplicates(subset=[OBJECTIVES[k]["metric"] for k in objectives])
@@ -50,20 +85,49 @@ def apply_filters(df: pd.DataFrame, limits: dict[str, tuple[float, float]]) -> p
     m = np.ones(len(df), dtype=bool)
     for col, (lo, hi) in limits.items():
         if col in df:
-            m &= (df[col] >= lo) & (df[col] <= hi)
+            vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+            if np.isfinite(lo):
+                m &= np.isfinite(vals) & (vals >= float(lo))
+            if np.isfinite(hi):
+                m &= np.isfinite(vals) & (vals <= float(hi))
     return df[m].reset_index(drop=True)
 
 
-def goodness(df: pd.DataFrame, objectives: list[str]) -> np.ndarray:
-    """Chaque objectif ramené à [0, 1] (1 = meilleur point du front) pour comparer des unités différentes."""
+def goodness(
+    df: pd.DataFrame,
+    objectives: list[str],
+    *,
+    ref_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Chaque objectif ramené à [0, 1] (1 = meilleur point du front) avec garde NaN/inf."""
+    if df.empty or not objectives:
+        return np.empty((len(df), len(objectives)), dtype=float)
     F = objective_frame(df, objectives)
-    lo, hi = F.min(axis=0), F.max(axis=0)
-    span = np.where(hi - lo > 1e-12, hi - lo, 1.0)
-    return 1.0 - (F - lo) / span
+    n_rows, n_obj = F.shape
+    out = np.zeros((n_rows, n_obj), dtype=float)
+    ref = np.ones(n_rows, dtype=bool) if ref_mask is None else np.asarray(ref_mask, dtype=bool)
+    for j in range(n_obj):
+        col = F[:, j]
+        col_fin = np.isfinite(col)
+        ref_fin = col_fin & ref
+        use = ref_fin if np.any(ref_fin) else col_fin
+        if not np.any(use):
+            continue
+        lo = float(np.min(col[use]))
+        hi = float(np.max(col[use]))
+        span = (hi - lo) if (hi - lo) > 1e-12 else 1.0
+        vals = np.where(col_fin, 1.0 - (col - lo) / span, 0.0)
+        out[:, j] = np.clip(vals, 0.0, 1.0)
+    return out
 
 
-def rank_designs(df: pd.DataFrame, objectives: list[str], weights: dict[str, float],
-                 method: str = "tchebycheff", rho: float = 0.05) -> pd.DataFrame:
+def rank_designs(
+    df: pd.DataFrame,
+    objectives: list[str],
+    weights: dict[str, float],
+    method: str = "tchebycheff",
+    rho: float = 0.05,
+) -> pd.DataFrame:
     """Classe les designs. Retourne df trié avec les colonnes 'score' (0 = idéal, 1 = pire) et 'rang'.
 
     - tchebycheff : minimise le plus gros écart pondéré à l'idéal (atteint aussi les points
@@ -72,17 +136,35 @@ def rank_designs(df: pd.DataFrame, objectives: list[str], weights: dict[str, flo
     """
     if df.empty:
         return df.assign(score=[], rang=[])
-    w = np.array([max(float(weights.get(k, 0.0)), 0.0) for k in objectives])
-    if w.sum() <= 0:
+
+    raw_w = []
+    for k in objectives:
+        val = float(weights.get(k, 0.0))
+        raw_w.append(max(val, 0.0) if np.isfinite(val) else 0.0)
+    w = np.array(raw_w, dtype=float)
+    if w.sum() <= 0.0:
         w = np.ones_like(w)
     w = w / w.sum()
-    gap = 1.0 - goodness(df, objectives)
+
+    F = objective_frame(df, objectives)
+    finite_rows = np.all(np.isfinite(F), axis=1)
+    feas_rows = _strict_feasibility_mask(df) & finite_rows
+    ref_mask = feas_rows if np.any(feas_rows) else finite_rows
+
+    gap = 1.0 - goodness(df, objectives, ref_mask=ref_mask)
     if method == "somme":
-        score = (gap * w).sum(axis=1)
+        base_score = (gap * w).sum(axis=1)
     else:
         wt = w * len(w)
-        score = (wt * gap).max(axis=1) + rho * (wt * gap).sum(axis=1) / len(w)
-    out = df.assign(score=score).sort_values("score").reset_index(drop=True)
+        rho_eff = max(0.0, float(rho)) if np.isfinite(rho) else 0.05
+        base_score = (wt * gap).max(axis=1) + rho_eff * (wt * gap).sum(axis=1) / len(w)
+
+    # Strict feasibility & NaN guardrails: infeasible or non-finite rows always rank below feasible ones
+    score = np.where(finite_rows, base_score, 2000.0 + len(w))
+    if "feasible" in df or "valid" in df or "gmax" in df:
+        score = np.where(feas_rows, score, np.where(finite_rows, 1000.0 + base_score, 2000.0 + len(w)))
+
+    out = df.assign(score=score).sort_values("score", kind="mergesort").reset_index(drop=True)
     out["rang"] = np.arange(1, len(out) + 1)
     return out
 
@@ -430,6 +512,8 @@ def recalibrate_pareto_dataframe(
     criteria: CfdSelectionCriteria | None = None,
     *,
     mission: Any | None = None,
+    jet: JetConfig | None = None,
+    propeller: PropellerConfig | None = None,
 ) -> tuple[pd.DataFrame, list[RankedCandidate], dict[str, float]]:
     """Recalibrate a Pareto front DataFrame using CFD results, guardrails, and delta scaling."""
     if front_df.empty:
@@ -503,11 +587,39 @@ def recalibrate_pareto_dataframe(
         area_arr = pd.to_numeric(df["area_m2"], errors="coerce").to_numpy(dtype=float)
         cd_arr = np.asarray(cd_vals, dtype=float)
         drag_arr = 0.5 * rho * (v_arr**2) * area_arr * cd_arr
-        power_arr = drag_arr * v_arr / float(mission.eta_total) + float(mission.p_avionics_w)
-        endurance_arr = (
-            60.0 * float(mission.battery_wh) * float(mission.battery_usable)
-            / np.maximum(power_arr, 1e-9)
-        )
+        if jet is not None and jet.enabled:
+            tilt_cos = max(0.1, float(np.cos(np.radians(jet.thrust_tilt_deg))))
+            if jet.subtype == "micro_turbine":
+                power_arr = drag_arr * v_arr + float(mission.p_avionics_w)
+                if float(jet.fuel_mass_kg) <= 0.0 or float(jet.tsfc_kg_per_ns) <= 0.0:
+                    endurance_arr = np.zeros_like(drag_arr)
+                else:
+                    mdot_arr = float(jet.tsfc_kg_per_ns) * (drag_arr / tilt_cos)
+                    endurance_arr = float(jet.fuel_mass_kg) / (np.maximum(mdot_arr, 1e-12) * 60.0)
+            else:
+                power_arr = drag_arr * v_arr / (float(jet.edf_efficiency) * tilt_cos) + float(mission.p_avionics_w)
+                endurance_arr = (
+                    60.0 * float(mission.battery_wh) * float(mission.battery_usable)
+                    / np.maximum(power_arr, 1e-9)
+                )
+        elif propeller is not None and propeller.enabled:
+            a_disk = float(propeller.disk_area_m2())
+            tilt_cos = max(0.1, float(np.cos(np.radians(propeller.thrust_tilt_deg))))
+            t_disk = drag_arr / tilt_cos
+            v_i = 0.5 * (-v_arr + np.sqrt(v_arr**2 + (2.0 * t_disk) / max(rho * a_disk, 1e-12)))
+            eta_i = np.where(v_arr + v_i > 0.0, v_arr / np.maximum(v_arr + v_i, 1e-9), 0.0)
+            eta_eff = float(mission.eta_total) * eta_i * tilt_cos
+            power_arr = drag_arr * v_arr / np.maximum(eta_eff, 1e-9) + float(mission.p_avionics_w)
+            endurance_arr = (
+                60.0 * float(mission.battery_wh) * float(mission.battery_usable)
+                / np.maximum(power_arr, 1e-9)
+            )
+        else:
+            power_arr = drag_arr * v_arr / float(mission.eta_total) + float(mission.p_avionics_w)
+            endurance_arr = (
+                60.0 * float(mission.battery_wh) * float(mission.battery_usable)
+                / np.maximum(power_arr, 1e-9)
+            )
         df["drag_N"] = drag_arr
         df["power_W"] = power_arr
         df["endurance_min"] = endurance_arr

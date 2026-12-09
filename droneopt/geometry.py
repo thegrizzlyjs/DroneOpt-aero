@@ -5,7 +5,7 @@ import struct
 
 import numpy as np
 
-from .config import AirfoilProfile, FinConfig, WingletConfig, decode, planform, ETA
+from .config import AirfoilProfile, FinConfig, TailConfig, WingletConfig, decode, planform, ETA
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -35,31 +35,37 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     return np.column_stack([X, Y])
 
 
-def build_fin_wing(plan, fins: FinConfig):
-    """Build an AeroSandbox vertical stabilizer wing (central or symmetric twin fins)."""
+def build_fin_wing(plan, fins: FinConfig, *, tail: TailConfig | None = None):
+    """Build an AeroSandbox vertical stabilizer wing (single/central or symmetric twin fins)."""
     import aerosandbox as asb
 
     fin_airfoil = asb.Airfoil(name=fins.airfoil_name.lower())
     half_span = float(plan["span"]) / 2.0
     dx_sweep = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
-    tip_chord = float(fins.root_chord_m) * float(fins.taper_ratio)
+    tip_chord = float(fins.resolved_tip_chord_m)
 
-    if fins.layout == "central":
-        x_wing_le = float(np.interp(0.0, plan["y"], plan["x_le"]))
-        c_wing_local = float(np.interp(0.0, plan["y"], plan["c"]))
-        x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+    if fins.is_single:
+        if tail is not None and tail.enabled and tail.mount_fins_on_tail:
+            x_te_center = float(plan["x_le"][0]) + float(plan["c"][0])
+            x_root_le = x_te_center + float(tail.length_m) - float(fins.root_chord_m)
+            z_base = float(tail.z_offset_m) + 0.5 * float(tail.tip_diameter_m)
+        else:
+            x_wing_le = float(np.interp(0.0, plan["y"], plan["x_le"]))
+            c_wing_local = float(np.interp(0.0, plan["y"], plan["c"]))
+            x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+            z_base = 0.0
         return asb.Wing(
             name="FinCentral",
             symmetric=False,
             xsecs=[
                 asb.WingXSec(
-                    xyz_le=[x_root_le, 0.0, 0.0],
+                    xyz_le=[x_root_le, 0.0, z_base],
                     chord=float(fins.root_chord_m),
                     twist=0.0,
                     airfoil=fin_airfoil,
                 ),
                 asb.WingXSec(
-                    xyz_le=[x_root_le + dx_sweep, 0.0, float(fins.height_m)],
+                    xyz_le=[x_root_le + dx_sweep, 0.0, z_base + float(fins.height_m)],
                     chord=tip_chord,
                     twist=0.0,
                     airfoil=fin_airfoil,
@@ -67,8 +73,7 @@ def build_fin_wing(plan, fins: FinConfig):
             ],
         )
 
-    eta = float(fins.span_fraction)
-    y_wing = eta * half_span
+    y_wing = float(fins.resolve_y_offset_m(half_span))
     x_wing_le = float(np.interp(y_wing, plan["y"], plan["x_le"]))
     c_wing_local = float(np.interp(y_wing, plan["y"], plan["c"]))
     x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
@@ -102,6 +107,7 @@ def build_airplane(
     param_mode: str = "smooth",
     winglets: WingletConfig | None = None,
     fins: FinConfig | None = None,
+    tail: TailConfig | None = None,
 ):
     """Build an AeroSandbox airplane model and return its planform and design.
 
@@ -111,6 +117,7 @@ def build_airplane(
         param_mode: "smooth" or "legacy" geometry encoding.
         winglets: Optional winglet geometry; omitted to preserve the original airplane.
         fins: Optional vertical fin geometry; omitted when disabled.
+        tail: Optional rear tail geometry used when mounting single fins on the tail tip.
 
     Returns:
         A tuple of (AeroSandbox airplane, planform dictionary, decoded design).
@@ -160,7 +167,7 @@ def build_airplane(
         )
         wings.append(winglet)
     if fins is not None and fins.enabled:
-        wings.append(build_fin_wing(p, fins))
+        wings.append(build_fin_wing(p, fins, tail=tail))
     return asb.Airplane(name="aile_volante", wings=wings, xyz_ref=[x_ref, 0.0, 0.0]), p, d
 
 

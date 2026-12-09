@@ -3,9 +3,17 @@ from __future__ import annotations
 
 import numpy as np
 
-from .config import JobConfig, OBJECTIVES, PropellerConfig, decode, planform
+from .config import JetConfig, JobConfig, OBJECTIVES, PropellerConfig, TailConfig, decode, planform
 from .structure import converge_mass
-from .aero import isa, profile_cd0, stall_estimate, spanwise_cl, vlm_trim
+from .aero import (
+    isa,
+    isa_speed_of_sound,
+    profile_cd0,
+    propeller_momentum_performance,
+    stall_estimate,
+    spanwise_cl,
+    vlm_trim,
+)
 from .geometry import build_airplane
 
 CONSTRAINT_NAMES = [
@@ -33,9 +41,10 @@ METRIC_KEYS = [
     "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "cm_trim", "CLa_per_rad", "x_np_m", "x_cg_m",
     "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
     "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
-    "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb", "clb",
+    "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb", "clb", "tail_volume_v",
     "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-    "winglet_mass_kg", "fin_mass_kg", "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+    "winglet_mass_kg", "fin_mass_kg", "tail_mass_kg", "jet_mass_kg", "fuel_mass_kg",
+    "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
     "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
 ]
 
@@ -48,6 +57,7 @@ def _nan_metrics() -> dict:
 def validate_propeller_clearance(
     propeller: PropellerConfig,
     *,
+    tail: TailConfig | None = None,
     z_ground_m: float = DEFAULT_Z_GROUND_M,
 ) -> float:
     """Validate rear-propeller trailing-edge and ground clearances in meters.
@@ -56,7 +66,8 @@ def validate_propeller_clearance(
     Raises ValueError if x_clearance_m < 0.015 m or ground clearance is insufficient.
     """
     x_clear = float(propeller.x_clearance_m)
-    z_offset = float(propeller.z_offset_m)
+    tail_z = float(tail.z_offset_m) if (tail is not None and tail.enabled) else 0.0
+    z_offset = float(propeller.z_offset_m) + tail_z
     diameter = float(propeller.diameter_m)
     min_ground_clear = float(propeller.ground_clearance_min_m)
     z_gnd = float(z_ground_m)
@@ -81,7 +92,7 @@ validate_propeller_geometry = validate_propeller_clearance
 
 
 def min_power_speed(design: dict, job: JobConfig) -> float:
-    """Find the minimum-power endurance speed within stall-margin bounds.
+    """Find the minimum-power (or minimum-fuel-flow in micro-turbine mode) endurance speed.
 
     Args:
         design: Evaluation context containing plan, weight, induced-drag factor,
@@ -89,8 +100,7 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
         job: Job configuration containing mission and constraint parameters.
 
     Returns:
-        Speed in meters per second that minimizes total propulsion plus
-        avionics power.
+        Speed in meters per second that minimizes total propulsion energy consumption rate.
 
     Raises:
         ValueError: If the required aerodynamic context is missing.
@@ -107,24 +117,43 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
         raise ValueError("Minimum-power search requires plan, W, CD_i_factor, and vstall_ms")
 
     mission = job.mission
+    rho, _ = isa(mission.altitude_m)
+    tail_cfg = job.tail
+    prop_mode = job.active_propulsion_mode
+    prop_cfg = job.propeller if (prop_mode == "propeller" and job.propeller.enabled) else None
+    jet_cfg = job.jet if (prop_mode == "jet" and job.jet.enabled) else None
+
     lower = float(vstall) * job.constraints.stall_margin
-    upper = 90.0
+    if jet_cfg is not None:
+        v_sound = isa_speed_of_sound(mission.altitude_m)
+        upper = min(max(jet_cfg.effective_exhaust_velocity_ms(rho), 90.0), 0.85 * v_sound)
+        upper = max(upper, lower + 10.0)
+    else:
+        upper = 90.0
     if lower >= upper:
         raise ValueError("No feasible endurance-speed interval")
 
-    rho, _ = isa(mission.altitude_m)
-
-    def total_power(V: float) -> float:
+    def total_cost(V: float) -> float:
         q = 0.5 * rho * V**2
         CL = W / (q * plan["S"])
-        CD0 = float(profile_cd0(plan, mission, V, fins=job.fins)[0])
+        CD0 = float(profile_cd0(plan, mission, V, fins=job.fins, tail=tail_cfg, jet=jet_cfg)[0])
         CDi = CD_i_factor * CL**2
         drag = q * plan["S"] * (CD0 + CDi)
+        if jet_cfg is not None:
+            tilt_cos = max(0.1, float(np.cos(np.radians(jet_cfg.thrust_tilt_deg))))
+            if jet_cfg.subtype == "micro_turbine":
+                return drag / tilt_cos
+            return drag * V / (float(jet_cfg.edf_efficiency) * tilt_cos) + mission.p_avionics_w
+        if prop_cfg is not None:
+            perf = propeller_momentum_performance(prop_cfg, drag, V, rho)
+            tilt_cos = max(0.1, float(np.cos(np.radians(prop_cfg.thrust_tilt_deg))))
+            eta_eff = float(mission.eta_total) * float(perf["ideal_efficiency"]) * tilt_cos
+            return drag * V / max(eta_eff, 1e-9) + mission.p_avionics_w
         return drag * V / mission.eta_total + mission.p_avionics_w
 
     from scipy.optimize import minimize_scalar
 
-    result = minimize_scalar(total_power, bounds=(lower, upper), method="bounded")
+    result = minimize_scalar(total_cost, bounds=(lower, upper), method="bounded")
     if not result.success or not np.isfinite(result.fun):
         raise RuntimeError(f"Minimum-power speed search failed: {result.message}")
     speed = float(result.x)
@@ -132,31 +161,78 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
     return speed
 
 
-def vmax_estimate(plan, mission, W, CD_i_factor, eta_mech_power, fins=None) -> float:
-    """Estimate maximum speed where required power does not exceed available power.
+def vmax_estimate(
+    plan,
+    mission,
+    W,
+    CD_i_factor,
+    eta_mech_power,
+    fins=None,
+    *,
+    tail: TailConfig | None = None,
+    jet: JetConfig | None = None,
+    propeller: PropellerConfig | None = None,
+) -> float:
+    """Estimate maximum speed where required power/thrust does not exceed available power/thrust.
 
     Args:
         plan: Planform geometry dictionary.
         mission: Mission configuration.
         W: Aircraft weight in newtons.
         CD_i_factor: Induced-drag coefficient relative to CL squared.
-        eta_mech_power: Available mechanical power in watts.
+        eta_mech_power: Available mechanical power in watts (for electric/propeller modes).
         fins: Optional vertical fin configuration.
+        tail: Optional rear tail configuration.
+        jet: Optional jet/EDF propulsion configuration.
+        propeller: Optional propeller configuration for Froude momentum efficiency.
 
     Returns:
         Estimated maximum flight speed in meters per second.
     """
-    assert W > 0 and eta_mech_power > 0
+    assert W > 0 and (eta_mech_power > 0 or (jet is not None and jet.enabled))
     rho, _ = isa(mission.altitude_m)
+
+    if jet is not None and jet.enabled:
+        v_sound = isa_speed_of_sound(mission.altitude_m)
+        v_upper = max(
+            float(mission.v_cruise) + 10.0,
+            min(max(jet.effective_exhaust_velocity_ms(rho), 120.0), 0.85 * v_sound),
+        )
+        V = np.linspace(mission.v_cruise, v_upper, 600)
+        q = 0.5 * rho * V**2
+        CL = W / (q * plan["S"])
+        cd = profile_cd0(plan, mission, V, fins=fins, tail=tail, jet=jet) + CD_i_factor * CL**2
+        drag = q * plan["S"] * cd
+        tilt_cos = max(0.1, float(np.cos(np.radians(jet.thrust_tilt_deg))))
+        t_avail = np.array([jet.available_thrust_n(float(v), rho) * tilt_cos for v in V], dtype=float)
+        ok = drag <= t_avail
+        if not ok[0]:
+            return float(mission.v_cruise * 0.999)
+        last = int(np.where(ok)[0].max())
+        if last == len(V) - 1:
+            return float(V[-1])
+        margin0 = t_avail[last] - drag[last]
+        margin1 = drag[last + 1] - t_avail[last + 1]
+        return float(V[last] + (V[last + 1] - V[last]) * margin0 / max(margin0 + margin1, 1e-12))
+
     V = np.linspace(mission.v_cruise, 90.0, 400)
     q = 0.5 * rho * V**2
     CL = W / (q * plan["S"])
-    cd = profile_cd0(plan, mission, V, fins=fins) + CD_i_factor * CL**2
-    power = q * plan["S"] * cd * V
+    cd = profile_cd0(plan, mission, V, fins=fins, tail=tail) + CD_i_factor * CL**2
+    drag = q * plan["S"] * cd
+    if propeller is not None and propeller.enabled:
+        a_disk = float(propeller.disk_area_m2())
+        tilt_cos = max(0.1, float(np.cos(np.radians(propeller.thrust_tilt_deg))))
+        t_disk = drag / tilt_cos
+        v_i = 0.5 * (-V + np.sqrt(V**2 + (2.0 * t_disk) / max(rho * a_disk, 1e-12)))
+        eta_i = V / np.maximum(V + v_i, 1e-9)
+        power = drag * V / np.maximum(eta_i * tilt_cos, 1e-9)
+    else:
+        power = drag * V
     ok = power <= eta_mech_power
     if not ok[0]:
         return float(mission.v_cruise * 0.999)
-    last = np.where(ok)[0].max()
+    last = int(np.where(ok)[0].max())
     if last == len(V) - 1:
         return float(V[-1])
     f0, f1 = eta_mech_power - power[last], power[last + 1] - eta_mech_power
@@ -239,8 +315,54 @@ def objective_vector(m: dict, objectives: list[str]) -> np.ndarray:
     return np.nan_to_num(np.array(out, dtype=float), nan=PENALTY, posinf=PENALTY, neginf=PENALTY)
 
 
+def _propulsion_rate_and_endurance(
+    drag_n: float,
+    speed_ms: float,
+    rho_air: float,
+    job: JobConfig,
+    *,
+    prop_active: bool,
+    jet_active: bool,
+) -> tuple[float, float, float]:
+    """Compute (energy_rate_or_fuel_flow_for_opt, power_W, endurance_min) for active propulsion."""
+    mission = job.mission
+    if jet_active:
+        jet_cfg = job.jet
+        tilt_cos = max(0.1, float(np.cos(np.radians(jet_cfg.thrust_tilt_deg))))
+        if jet_cfg.subtype == "micro_turbine":
+            thrust_req = float(drag_n) / tilt_cos
+            power_w = float(drag_n * speed_ms + mission.p_avionics_w)
+            if jet_cfg.fuel_mass_kg <= 0.0:
+                endurance_min = 0.0
+                opt_rate = float(thrust_req)
+            else:
+                if jet_cfg.tsfc_kg_per_ns <= 0.0:
+                    raise ValueError("TSFC doit être > 0 pour un micro-réacteur à carburant.")
+                mdot_f = float(jet_cfg.tsfc_kg_per_ns) * thrust_req
+                endurance_min = float(jet_cfg.fuel_mass_kg) / (max(mdot_f, 1e-12) * 60.0)
+                opt_rate = float(mdot_f)
+            return opt_rate, power_w, endurance_min
+
+        power_w = float(drag_n * speed_ms / (float(jet_cfg.edf_efficiency) * tilt_cos) + mission.p_avionics_w)
+        endurance_min = float(60.0 * mission.battery_wh * mission.battery_usable / max(power_w, 1e-9))
+        return power_w, power_w, endurance_min
+
+    if prop_active:
+        prop_cfg = job.propeller
+        perf = propeller_momentum_performance(prop_cfg, drag_n, speed_ms, rho_air)
+        tilt_cos = max(0.1, float(np.cos(np.radians(prop_cfg.thrust_tilt_deg))))
+        eta_eff = float(mission.eta_total) * float(perf["ideal_efficiency"]) * tilt_cos
+        power_w = float(drag_n * speed_ms / max(eta_eff, 1e-9) + mission.p_avionics_w)
+        endurance_min = float(60.0 * mission.battery_wh * mission.battery_usable / max(power_w, 1e-9))
+        return power_w, power_w, endurance_min
+
+    power_w = float(drag_n * speed_ms / mission.eta_total + mission.p_avionics_w)
+    endurance_min = float(60.0 * mission.battery_wh * mission.battery_usable / power_w)
+    return power_w, power_w, endurance_min
+
+
 def evaluate_design(x, job: JobConfig) -> dict:
-    """Evaluate a 16-variable design and never propagate invalid-design exceptions.
+    """Evaluate a design vector and never propagate invalid-design exceptions.
 
     Args:
         x: Optimization-vector values.
@@ -259,8 +381,18 @@ def evaluate_design(x, job: JobConfig) -> dict:
     try:
         d = decode(x, job.param_mode)
         plan = planform(d)
-        if job.propeller.enabled:
-            validate_propeller_clearance(job.propeller)
+        if job.propeller.enabled and job.jet.enabled:
+            raise ValueError("Les propulsions hélice et réacteur ne peuvent pas être actives simultanément.")
+
+        prop_mode = job.active_propulsion_mode
+        prop_active = prop_mode == "propeller" and job.propeller.enabled
+        jet_active = prop_mode == "jet" and job.jet.enabled
+        tail_cfg = job.tail
+        tail_active = tail_cfg.enabled
+
+        if prop_active:
+            validate_propeller_clearance(job.propeller, tail=tail_cfg)
+
         mass_breakdown = job.mass_breakdown
         mass_inventory_enabled = mass_breakdown.enabled
         winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
@@ -273,26 +405,47 @@ def evaluate_design(x, job: JobConfig) -> dict:
             winglet_components = job.winglets.components(
                 float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
             )
+
         fin_mass = 0.0
         fin_components = []
         if job.fins.enabled:
-            fin_props = job.fins.mass_properties(plan, mission.areal_structural_density)
+            fin_props = job.fins.mass_properties(plan, mission.areal_structural_density, tail=tail_cfg)
             fin_mass = float(fin_props["mass_total_kg"])
-            fin_components = job.fins.components(plan, mission.areal_structural_density)
+            fin_components = job.fins.components(plan, mission.areal_structural_density, tail=tail_cfg)
+
+        tail_mass = 0.0
+        tail_components = []
+        tail_inertia_cg = (0.0, 0.0, 0.0)
+        if tail_active:
+            tail_props = tail_cfg.mass_properties(plan)
+            tail_mass = float(tail_props["mass_kg"])
+            tail_components = tail_cfg.components(plan)
+            tail_inertia_cg = (
+                float(tail_props["Ixx_cg_kg_m2"]),
+                float(tail_props["Iyy_cg_kg_m2"]),
+                float(tail_props["Izz_cg_kg_m2"]),
+            )
+
         prop_mass = 0.0
         prop_components = []
-        if job.propeller.enabled:
-            prop_props = job.propeller.mass_properties(plan)
+        if prop_active:
+            prop_props = job.propeller.mass_properties(plan, tail=tail_cfg)
             prop_mass = float(prop_props["total_mass_kg"])
-            prop_components = job.propeller.components(plan)
+            prop_components = job.propeller.components(plan, tail=tail_cfg)
+
+        jet_dry_mass = 0.0
+        jet_fuel_mass = 0.0
+        jet_total_mass = 0.0
+        jet_components = []
+        if jet_active:
+            jet_props = job.jet.mass_properties(plan, tail=tail_cfg)
+            jet_dry_mass = float(jet_props["dry_mass_kg"])
+            jet_fuel_mass = float(jet_props["fuel_mass_kg"])
+            jet_total_mass = float(jet_props["total_mass_kg"])
+            jet_components = job.jet.components(plan, tail=tail_cfg)
+
         if mass_inventory_enabled:
             inventory_mass = mass_breakdown.fixed_mass_kg()
-            fixed_mass = (
-                inventory_mass + winglet_mass + fin_mass
-                if job.fins.enabled else inventory_mass + winglet_mass
-            )
-            if job.propeller.enabled:
-                fixed_mass += prop_mass
             structure_override = (
                 mass_breakdown.manual_wing_structure_mass_kg
                 if mass_breakdown.structure_mode == "manual" else None
@@ -307,14 +460,18 @@ def evaluate_design(x, job: JobConfig) -> dict:
             )
         else:
             inventory_mass = mission.fixed_mass_kg
-            fixed_mass = (
-                inventory_mass + winglet_mass + fin_mass
-                if job.fins.enabled else inventory_mass + winglet_mass
-            )
-            if job.propeller.enabled:
-                fixed_mass += prop_mass
             structure_override = None
             structure_cg = None
+
+        fixed_mass = (
+            inventory_mass
+            + winglet_mass
+            + fin_mass
+            + tail_mass
+            + prop_mass
+            + jet_total_mass
+        )
+
         mass, st = converge_mass(
             plan,
             mission,
@@ -330,7 +487,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         CL_req = W / (q * S)
 
         airplane, _, _ = build_airplane(
-            x, mission, job.param_mode, winglets=job.winglets, fins=job.fins
+            x, mission, job.param_mode, winglets=job.winglets, fins=job.fins, tail=tail_cfg
         )
         check_directional = (
             job.constraints.check_directional
@@ -338,9 +495,17 @@ def evaluate_design(x, job: JobConfig) -> dict:
             or job.fins.enabled
         )
         beta_probe = 2.0 if job.fins.enabled else 3.0
+        mach_cruise = float(V / isa_speed_of_sound(mission.altitude_m))
         a = vlm_trim(
-            airplane, mission, job.resolution, CL_req, check_directional, beta_probe=beta_probe
+            airplane,
+            mission,
+            job.resolution,
+            CL_req,
+            check_directional,
+            beta_probe=beta_probe,
+            mach=mach_cruise,
         )
+        tail_volume_v = float(job.fins.tail_volume_coefficient(plan, float(a["x_cg"]), tail=tail_cfg))
 
         stall = stall_estimate(d, plan, mission)
         vstall = float(np.sqrt(2.0 * W / (rho * S * stall["CLmax"])))
@@ -356,14 +521,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
         ixx_kg_m2 = iyy_kg_m2 = izz_kg_m2 = ixz_kg_m2 = float("nan")
         cg_res = None
         if mass_inventory_enabled:
-            if job.fins.enabled and job.propeller.enabled:
-                cg_extra = [*fin_components, *prop_components]
-            elif job.fins.enabled:
-                cg_extra = fin_components
-            elif job.propeller.enabled:
-                cg_extra = prop_components
-            else:
-                cg_extra = None
+            cg_extra_list = [*fin_components, *tail_components, *prop_components, *jet_components]
+            cg_extra = cg_extra_list if cg_extra_list else None
             cg_res = mass_breakdown.solve_cg_alignment(
                 trim_cg_x_m=float(a["x_cg"]),
                 mac_m=float(plan["mac"]),
@@ -386,12 +545,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
             battery_x_opt = cg_res.battery_x_opt_m
             battery_position_feasible = bool(cg_res.battery_fits_bay and cg_res.cg_aligned)
             if cg_res.battery_fits_bay:
-                inertia_extra = (
-                    [*winglet_components, *fin_components]
-                    if job.fins.enabled else winglet_components
-                )
-                if job.propeller.enabled:
-                    inertia_extra = [*inertia_extra, *prop_components]
+                inertia_extra = [*winglet_components, *fin_components, *tail_components, *prop_components, *jet_components]
                 inertia = mass_breakdown.compute_inertia(
                     cg_m=(physical_cg_x, physical_cg_y, physical_cg_z),
                     structure_mass_kg=float(st["total"]),
@@ -401,9 +555,9 @@ def evaluate_design(x, job: JobConfig) -> dict:
                         float(st["cg_z_m"]),
                     ),
                     structure_inertia_cg=(
-                        float(st.get("Ixx_cg_kg_m2", 0.0)),
-                        float(st.get("Iyy_cg_kg_m2", 0.0)),
-                        float(st.get("Izz_cg_kg_m2", 0.0)),
+                        float(st.get("Ixx_cg_kg_m2", 0.0)) + tail_inertia_cg[0],
+                        float(st.get("Iyy_cg_kg_m2", 0.0)) + tail_inertia_cg[1],
+                        float(st.get("Izz_cg_kg_m2", 0.0)) + tail_inertia_cg[2],
                     ),
                     extra_components=inertia_extra,
                     battery_x_override_m=battery_x_opt,
@@ -413,11 +567,21 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 izz_kg_m2 = inertia.Izz_kg_m2
                 ixz_kg_m2 = inertia.Ixz_kg_m2
 
-        CD0_cruise = float(profile_cd0(plan, mission, V, fins=job.fins)[0])
+        jet_opt = job.jet if jet_active else None
+        prop_opt = job.propeller if prop_active else None
+        CD0_cruise = float(profile_cd0(plan, mission, V, fins=job.fins, tail=tail_cfg, jet=jet_opt)[0])
         CDi_cruise = a["CDi"]
         k_i = CDi_cruise / CL_req**2
         vmax = vmax_estimate(
-            plan, mission, W, k_i, mission.p_max_elec_w * mission.eta_total, fins=job.fins
+            plan,
+            mission,
+            W,
+            k_i,
+            mission.p_max_elec_w * mission.eta_total,
+            fins=job.fins,
+            tail=tail_cfg,
+            jet=jet_opt,
+            propeller=prop_opt,
         )
 
         if mission.endurance_speed_mode == "fixed":
@@ -432,22 +596,20 @@ def evaluate_design(x, job: JobConfig) -> dict:
             )
             q_endurance = 0.5 * rho * v_endurance**2
             CL_endurance = W / (q_endurance * S)
-            CD0 = float(profile_cd0(plan, mission, v_endurance, fins=job.fins)[0])
+            CD0 = float(profile_cd0(plan, mission, v_endurance, fins=job.fins, tail=tail_cfg, jet=jet_opt)[0])
             CDi = k_i * CL_endurance**2
 
             lower = vstall * job.constraints.stall_margin
             if V >= lower:
-                fixed_power = (
-                    (0.5 * rho * V**2) * S * (CD0_cruise + CDi_cruise)
-                    * V / mission.eta_total
-                    + mission.p_avionics_w
+                drag_cruise = (0.5 * rho * V**2) * S * (CD0_cruise + CDi_cruise)
+                drag_opt = (0.5 * rho * v_endurance**2) * S * (CD0 + CDi)
+                fixed_rate, _, _ = _propulsion_rate_and_endurance(
+                    drag_cruise, V, rho, job, prop_active=prop_active, jet_active=jet_active
                 )
-                optimal_power = (
-                    (0.5 * rho * v_endurance**2) * S * (CD0 + CDi)
-                    * v_endurance / mission.eta_total
-                    + mission.p_avionics_w
+                optimal_rate, _, _ = _propulsion_rate_and_endurance(
+                    drag_opt, v_endurance, rho, job, prop_active=prop_active, jet_active=jet_active
                 )
-                if optimal_power > fixed_power:
+                if optimal_rate > fixed_rate:
                     v_endurance = V
                     CL_endurance = CL_req
                     CD0 = CD0_cruise
@@ -455,8 +617,9 @@ def evaluate_design(x, job: JobConfig) -> dict:
 
         CD = CD0 + CDi
         drag = (0.5 * rho * v_endurance**2) * S * CD
-        power = drag * v_endurance / mission.eta_total + mission.p_avionics_w
-        endurance = 60.0 * mission.battery_wh * mission.battery_usable / power
+        _, power, endurance = _propulsion_rate_and_endurance(
+            drag, v_endurance, rho, job, prop_active=prop_active, jet_active=jet_active
+        )
 
         m.update(
             span_m=d["span"], area_m2=S, aspect_ratio=plan["AR"], mac_m=plan["mac"],
@@ -471,12 +634,16 @@ def evaluate_design(x, job: JobConfig) -> dict:
             v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
             cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
             cnb=a["cnb"], clb=a["clb"],
+            tail_volume_v=tail_volume_v, Vv=tail_volume_v,
             physical_cg_x_m=physical_cg_x,
             physical_cg_y_m=physical_cg_y,
             physical_cg_z_m=physical_cg_z,
             cg_error_mac=cg_error_mac,
             winglet_mass_kg=winglet_mass,
             fin_mass_kg=fin_mass,
+            tail_mass_kg=tail_mass,
+            jet_mass_kg=jet_dry_mass,
+            fuel_mass_kg=jet_fuel_mass,
             battery_position_feasible=battery_position_feasible,
             battery_x_required_m=battery_x_required,
             battery_x_opt_m=battery_x_opt,
