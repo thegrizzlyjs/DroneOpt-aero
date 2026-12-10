@@ -114,7 +114,7 @@ def test_detect_cfd_solvers_and_commands_across_os_and_containers():
 
 
 def test_dynamic_cpu_core_allocation_preserves_ui_headroom():
-    """allocate_cfd_cpu_cores leaves CPU headroom for Streamlit across core counts."""
+    """allocate_cfd_cpu_cores leaves CPU headroom for the interface across core counts."""
     assert allocate_cfd_cpu_cores(0, cpu_count=1) == 1
     assert allocate_cfd_cpu_cores(0, cpu_count=2) == 1
     assert allocate_cfd_cpu_cores(0, cpu_count=4) == 3
@@ -240,7 +240,8 @@ def test_path_normalization_subprocess_flags_and_no_os_path_usage():
         "droneopt/geometry_3d.py",
         "droneopt/cfd_runner.py",
         "droneopt/service.py",
-        "app.py",
+        "droneopt/__main__.py",
+        "run_desktop.py",
     ):
         src = (root / rel).read_text(encoding="utf-8")
         tree = ast.parse(src)

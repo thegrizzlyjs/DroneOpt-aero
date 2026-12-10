@@ -30,7 +30,7 @@ def pareto_mask(F: np.ndarray, chunk: int = 256) -> np.ndarray:
         blk = Fv[s:s + chunk]
         le = (Fv[None, :, :] <= blk[:, None, :]).all(axis=2)
         lt = (Fv[None, :, :] < blk[:, None, :]).any(axis=2)
-        keep_v[s:s + chunk] = ~(le & lt).any(axis=1)
+        keep_v[s:s + chunk] = ~np.any(le & lt, axis=1)
     keep[valid_idx] = keep_v
     return keep
 

@@ -1,4 +1,4 @@
-"""Unit and Streamlit UI integration tests for the 3D viewer and stpyvista integration."""
+"""Tests for the native 3D rendering backend and viewer context."""
 from __future__ import annotations
 
 import ctypes.util
@@ -11,7 +11,6 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 import numpy as np
 import pytest
 import pyvista as pv
-from streamlit.testing.v1 import AppTest
 
 from droneopt.config import JobConfig, WingletConfig, default_vector
 from droneopt.geometry_3d import (
@@ -156,31 +155,3 @@ def test_prepare_3d_viewer_context_supports_start_vlm_and_chosen():
 
     with pytest.raises(ValueError):
         prepare_3d_viewer_context(job, source="invalid")
-
-
-def test_app_3d_viewer_tab_sidebar_toggles_and_stl_download():
-    """Streamlit app renders the 3D CAD tab, sidebar toggles, stpyvista viewer, and STL download."""
-    app_path = Path(__file__).parents[1] / "app.py"
-    app = AppTest.from_file(str(app_path), default_timeout=30).run()
-    assert not app.exception
-
-    assert any("Modèle 3D & CAO" in tab.label for tab in app.tabs)
-    assert app.get_by_key("viewer3d.download_stl") is not None
-
-    for key in (
-        "viewer3d.wireframe",
-        "viewer3d.show_axes",
-        "viewer3d.show_cg",
-        "viewer3d.show_np",
-    ):
-        assert app.get_by_key(key) is not None
-
-    # Toggle wireframe on and markers off; ensure clean rerun with no exception
-    app.toggle(key="viewer3d.wireframe").set_value(True).run()
-    assert not app.exception
-    app.toggle(key="viewer3d.show_axes").set_value(False).run()
-    assert not app.exception
-    app.toggle(key="viewer3d.show_cg").set_value(False).run()
-    assert not app.exception
-    app.toggle(key="viewer3d.show_np").set_value(False).run()
-    assert not app.exception

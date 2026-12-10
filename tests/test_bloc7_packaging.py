@@ -227,7 +227,7 @@ def test_repository_wide_pathlib_compliance() -> None:
     targets = (
         sorted((root / "droneopt").rglob("*.py"))
         + sorted((root / "tests").rglob("*.py"))
-        + [root / "app.py", root / "run_desktop.py", root / "droneopt.spec"]
+        + [root / "run_desktop.py", root / "droneopt.spec"]
     )
     for py_path in targets:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))

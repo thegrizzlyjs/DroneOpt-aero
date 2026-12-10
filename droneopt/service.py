@@ -1,7 +1,7 @@
 """Service layer orchestrating configuration, evaluation, compromise analysis, and export.
 
 Keeps all numerical calculations, aerodynamic evaluations, mass-balance accounting,
-and file-system run orchestration out of the Streamlit UI layer (`app.py`).
+and file-system run orchestration independent of the desktop interface.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -84,7 +84,6 @@ from .geometry_3d import (
 from .geometry_3d import (
     build_fast_propeller_preview_mesh as build_fast_propeller_preview_mesh,
 )
-from .plots import METRIC_LABELS
 from .selection import (
     CfdSelectionCriteria,
     RankedCandidate,
@@ -99,6 +98,30 @@ from .structure import compute_mass_and_cg
 
 DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
 DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
+
+METRIC_LABELS: dict[str, tuple[str, str, int]] = {
+    "mass_kg": ("Masse totale", "kg", 3),
+    "struct_mass_kg": ("Masse de l'aile", "kg", 3),
+    "area_m2": ("Surface", "m²", 3),
+    "aspect_ratio": ("Allongement", "", 1),
+    "wing_loading_Npm2": ("Charge alaire", "N/m²", 1),
+    "CL_cruise": ("CL de croisière", "", 3),
+    "alpha_trim_deg": ("Incidence de trim", "°", 2),
+    "cm_trim": ("Cm au trim", "", 4),
+    "cnb": ("Cn_beta", "", 3),
+    "cl_ratio_max_cruise": ("cl/clmax maximal en croisière", "", 3),
+    "finesse": ("Finesse L/D", "", 1),
+    "oswald": ("Facteur d'Oswald", "", 2),
+    "power_W": ("Puissance électrique en croisière", "W", 1),
+    "endurance_min": ("Autonomie", "min", 0),
+    "v_endurance_ms": ("Vitesse d'endurance", "m/s", 1),
+    "vmax_ms": ("Vitesse maximale", "m/s", 1),
+    "vstall_ms": ("Vitesse de décrochage", "m/s", 1),
+    "CLmax_wing": ("CLmax de l'aile (estimé)", "", 2),
+    "static_margin_pct": ("Marge statique", "% CMA", 1),
+    "x_cg_frac_root": ("Position du CG / corde d'emplanture", "", 2),
+    "battery_x_opt_m": ("Position batterie optimale", "m", 3),
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -1466,7 +1489,7 @@ def run_pareto_cfd_batch(
     output_dir: Path | str,
     top_n: int = 3,
     cfd_options: CfdOptions | None = None,
-    progress_callback: Any | None = None,
+    progress_callback: Callable[[float, str], None] | None = None,
     status_callback: Any | None = None,
     log_callback: Any | None = None,
 ) -> dict[str, Any]:

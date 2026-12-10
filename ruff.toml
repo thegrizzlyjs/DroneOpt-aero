@@ -18,5 +18,3 @@ ignore = [
 
 [lint.per-file-ignores]
 "tests/*.py" = ["E402", "E702"]
-"app.py" = ["E402"]
-"run_desktop.py" = ["E402"]

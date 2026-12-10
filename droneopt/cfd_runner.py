@@ -176,7 +176,7 @@ def allocate_cfd_cpu_cores(
     reserve_for_ui: int = 2,
     max_cores: int | None = None,
 ) -> int:
-    """Allocate CPU cores for CFD while reserving headroom for the Streamlit UI."""
+    """Allocate CPU cores for CFD while reserving headroom for the host application."""
     req = int(requested)
     res_ui = int(reserve_for_ui)
     if req < 0:
@@ -4270,12 +4270,16 @@ def run_cfd_batch(
     cfd_options: Any,
     output_dir: Path | str,
     top_n: int = 3,
-    progress_callback: Callable[[int, int, str], Any] | None = None,
+    progress_callback: Callable[[float, str], None] | None = None,
     *,
     status_callback: Callable[[int, str, str], Any] | None = None,
     log_callback: Callable[[str], Any] | None = None,
 ) -> list[BatchCfdCandidateResult]:
-    """Exécute de manière séquentielle les simulations CFD RANS pour les top_n candidats."""
+    """Run the top-N RANS cases sequentially.
+
+    Report the completed fraction (0 to 1) and the case name after each case,
+    including cached and failed cases.
+    """
     if int(top_n) < 1:
         raise ValueError(f"top_n doit être >= 1 (reçu {top_n!r}).")
 
@@ -4293,12 +4297,12 @@ def run_cfd_batch(
         case_dir = out_root / design_name
         case_dir.mkdir(parents=True, exist_ok=True)
 
-        if progress_callback is not None:
-            progress_callback(idx + 1, n_total, design_name)
+        logger.info("Calcul CFD %d/%d (%s)", idx + 1, n_total, design_name)
 
         design_id, cl_vlm, cd_vlm, ld_vlm = _extract_candidate_vlm_info(cand, idx)
         summary_file = case_dir / "cfd_summary.json"
 
+        cached_result: BatchCfdCandidateResult | None = None
         # Check skip for valid pre-existing converged results
         if summary_file.exists():
             try:
@@ -4346,12 +4350,17 @@ def run_cfd_batch(
                         execution_time_sec=float(cached_data.get("execution_time_sec", 0.0)),
                     )
                     res.compute_deltas()
-                    if status_callback is not None:
-                        status_callback(idx, design_id, "Convergé (Cache)")
-                    results.append(res)
-                    continue
+                    cached_result = res
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Impossible de lire la cache pour %s: %s", design_name, exc)
+                logger.warning("Impossible de lire le cache pour %s: %s", design_name, exc)
+
+        if cached_result is not None:
+            if status_callback is not None:
+                status_callback(idx, design_id, "Convergé (Cache)")
+            results.append(cached_result)
+            if progress_callback is not None:
+                progress_callback((idx + 1) / n_total, design_name)
+            continue
 
         try:
             if supports_callbacks and (status_callback is not None or log_callback is not None):
@@ -4387,6 +4396,8 @@ def run_cfd_batch(
                 ld_vlm=ld_vlm,
             )
         results.append(batch_res)
+        if progress_callback is not None:
+            progress_callback((idx + 1) / n_total, design_name)
 
     batch_summary_path = out_root / "cfd_batch_summary.json"
     tmp_summary = batch_summary_path.with_suffix(".tmp")

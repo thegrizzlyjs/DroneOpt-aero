@@ -97,17 +97,18 @@ def test_worker_async_execution(qtbot) -> None:
     worker_tids: list[int] = []
 
     def simulated_cfd_task(progress_callback=None, log_callback=None) -> dict[str, object]:
+        """Emit progress and logs from a background thread."""
         worker_tids.append(threading.get_ident())
-        progress_callback(1, 25.0)
+        progress_callback(0.25, "Maillage")
         log_callback("[SU2] Iter 10: Res -3.1")
         time.sleep(0.01)
-        progress_callback(2, 100.0)
+        progress_callback(1.0, "Terminé")
         log_callback("[SU2] Iter 50: Res -6.2")
         return {"converged": True, "iter": 50}
 
     pool = QThreadPool()
     worker = WorkerRunnable(simulated_cfd_task)
-    worker.signals.sig_progress.connect(lambda step, pct: events.append(("progress", (step, pct))))
+    worker.signals.sig_progress.connect(lambda fraction, message: events.append(("progress", (fraction, message))))
     worker.signals.sig_log.connect(lambda line: events.append(("log", line)))
     worker.signals.sig_result.connect(lambda payload: events.append(("result", payload)))
 
@@ -118,9 +119,9 @@ def test_worker_async_execution(qtbot) -> None:
 
     assert worker_tids and worker_tids[0] != main_tid
     assert events == [
-        ("progress", (1, 25.0)),
+        ("progress", (0.25, "Maillage")),
         ("log", "[SU2] Iter 10: Res -3.1"),
-        ("progress", (2, 100.0)),
+        ("progress", (1.0, "Terminé")),
         ("log", "[SU2] Iter 50: Res -6.2"),
         ("result", {"converged": True, "iter": 50}),
     ]
@@ -144,11 +145,8 @@ def test_worker_async_execution(qtbot) -> None:
     # Vérification de l'intégration submit_worker sur DroneOptMainWindow
     window = DroneOptMainWindow()
     qtbot.addWidget(window)
-    ui_worker = window.submit_worker(lambda log_callback: (log_callback("[Test] Run OK"), "done")[1])
-    with qtbot.waitSignal(ui_worker.signals.sig_finished, timeout=5000):
-        pass
-    QApplication.processEvents()
-    assert window.badge_solver.value_text == "CONVERGED"
+    window.submit_worker(lambda log_callback: (log_callback("[Test] Run OK"), "done")[1])
+    qtbot.waitUntil(lambda: window.badge_solver.value_text == "CONVERGED", timeout=5000)
     assert "[Test] Run OK" in window.log_console.toPlainText()
 
 

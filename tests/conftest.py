@@ -17,7 +17,7 @@ def _flush_qt_and_gc_on_main_thread():
     """Flush Qt events and run cyclic GC on MainThread after every test.
 
     Prevents Shiboken/QWidget reference cycles left over from Qt tests from being
-    collected later on secondary worker threads (e.g., Streamlit's ScriptRunner).
+    collected later on background threads.
     """
     yield
     try:

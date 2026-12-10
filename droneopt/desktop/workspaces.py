@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2961,11 +2961,11 @@ class StudioWorkspaceManager(QWidget):
         job_copy = JobConfig.from_dict(self._job.to_dict())
         x_single = list(source[0].get("x", job_copy.start())) if not use_pareto else None
 
-        def _cfd_task(log_callback: Any | None = None) -> dict[str, Any]:
-            def _emit_log(line: str) -> None:
-                if callable(log_callback):
-                    log_callback(str(line))
-
+        def _cfd_task(
+            progress_callback: Callable[[float, str], None] | None = None,
+            log_callback: Callable[[str], None] | None = None,
+        ) -> dict[str, Any]:
+            """Run the selected CFD workflow off the Qt main thread."""
             if use_pareto:
                 payload = run_pareto_cfd_batch(
                     job_copy,
@@ -2973,8 +2973,9 @@ class StudioWorkspaceManager(QWidget):
                     output_dir=out_dir,
                     top_n=len(source),
                     cfd_options=opts,
+                    progress_callback=progress_callback,
                     status_callback=lambda idx, did, st: self._cfdStatusEvent.emit(idx, did, st),
-                    log_callback=_emit_log,
+                    log_callback=log_callback,
                 )
             else:
                 payload = run_single_design_cfd(
@@ -2985,18 +2986,26 @@ class StudioWorkspaceManager(QWidget):
                     output_dir=out_dir,
                     cfd_options=opts,
                     status_callback=lambda st: self._cfdStatusEvent.emit(0, str(source[0].get("id") or "design_actuel"), st),
-                    log_callback=_emit_log,
+                    log_callback=log_callback,
                 )
             return {"source": source, "payload": payload, "used_pareto": use_pareto}
 
         worker = WorkerRunnable(_cfd_task)
         self._active_workers.add(worker)
+        worker.signals.sig_progress.connect(self._on_cfd_worker_progress, Qt.ConnectionType.QueuedConnection)
         worker.signals.sig_log.connect(self.append_log, Qt.ConnectionType.QueuedConnection)
         worker.signals.sig_result.connect(self._on_cfd_worker_result, Qt.ConnectionType.QueuedConnection)
         worker.signals.sig_error.connect(self._on_cfd_worker_error, Qt.ConnectionType.QueuedConnection)
         worker.signals.sig_finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
         self.thread_pool.start(worker)
         return worker
+
+    def _on_cfd_worker_progress(self, fraction: float, case_name: str) -> None:
+        """Update the Studio solver progress after each CFD case."""
+        if not self._resources_closed and self._solver_state == "RUNNING":
+            self.analytics_drawer.set_solver_state(
+                "RUNNING", progress=5 + round(fraction * 90), message=f"Audit CFD · {case_name}",
+            )
 
     def _on_cfd_worker_result(self, result: object) -> None:
         if self._resources_closed:

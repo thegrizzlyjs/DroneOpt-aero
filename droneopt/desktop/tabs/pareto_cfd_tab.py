@@ -1,7 +1,7 @@
 """Onglet 3 : Nuage de Pareto interactif, silhouette géométrique et audit CFD SU2."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -436,7 +436,8 @@ class ParetoCfdTab(QWidget):
         out_dir = Path(output_dir) if output_dir is not None else Path("runs") / "desktop_cfd_batch"
         batch_recs = [dict(r) for r in self._records[:top_n]]
 
-        def _batch_task(progress_callback=None) -> dict[str, Any]:
+        def _batch_task(progress_callback: Callable[[float, str], None] | None = None) -> dict[str, Any]:
+            """Run the top-N audit in the background worker."""
             return run_pareto_cfd_batch(
                 self._job,
                 batch_recs,

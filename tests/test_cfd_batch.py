@@ -33,7 +33,7 @@ from droneopt.service import load_cfd_batch_summary, run_pareto_cfd_batch
 def test_run_cfd_batch_mock_exec_orchestration_and_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """run_cfd_batch creates design_cfd_01..0N, invokes pipeline steps sequentially, and computes deltas."""
     call_sequence: list[tuple[str, str]] = []
-    progress_events: list[tuple[int, int, str]] = []
+    progress_events: list[tuple[float, str]] = []
 
     def fake_build_airplane_3d(design, **kwargs):
         call_sequence.append(("build_airplane_3d", str(kwargs.get("dihedral_deg", 0.0))))
@@ -89,11 +89,11 @@ def test_run_cfd_batch_mock_exec_orchestration_and_folders(tmp_path: Path, monke
         cfd_options=CfdOptions(max_iterations=800),
         output_dir=batch_dir,
         top_n=2,
-        progress_callback=lambda cur, tot, name: progress_events.append((cur, tot, name)),
+        progress_callback=lambda fraction, name: progress_events.append((fraction, name)),
     )
 
     assert len(results) == 2
-    assert progress_events == [(1, 2, "design_cfd_01"), (2, 2, "design_cfd_02")]
+    assert progress_events == [(0.5, "design_cfd_01"), (1.0, "design_cfd_02")]
     assert (batch_dir / "design_cfd_01").is_dir()
     assert (batch_dir / "design_cfd_02").is_dir()
     assert not (batch_dir / "design_cfd_03").exists()

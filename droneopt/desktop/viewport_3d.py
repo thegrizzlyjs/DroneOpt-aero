@@ -657,10 +657,10 @@ class AerodynamicViewport3D(QWidget):
         if "region_id" in norm_ds.cell_data:
             source_kind = "hybrid"
             region_ids = np.asarray(norm_ds.cell_data["region_id"], dtype=int)
-            skin_idx = np.where(region_ids == 1)[0]
+            skin_mask = region_ids == 1
             surf_raw = (
-                norm_ds.extract_cells(skin_idx).extract_surface(algorithm="dataset_surface")
-                if skin_idx.size > 0
+                norm_ds.extract_cells(skin_mask).extract_surface(algorithm="dataset_surface")
+                if np.any(skin_mask)
                 else norm_ds.extract_surface(algorithm="dataset_surface")
             )
             self.mesh_surface = _normalize_aerodynamic_dataset(surf_raw)

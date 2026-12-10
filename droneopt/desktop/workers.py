@@ -12,7 +12,7 @@ from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 class WorkerSignals(QObject):
     """Qt signal carrier emitted from background QThreadPool worker runnables."""
 
-    sig_progress = Signal(int, float)
+    sig_progress = Signal(float, str)
     sig_log = Signal(str)
     sig_result = Signal(object)
     sig_error = Signal(str, str)
@@ -48,6 +48,7 @@ class WorkerRunnable(QRunnable):
         already_positional = set(positional_names[: len(self.args)])
 
         def _should_inject(param_name: str) -> bool:
+            """Check whether the parameter is declared and still unbound."""
             return (
                 param_name in params
                 and param_name not in call_kwargs
@@ -57,9 +58,7 @@ class WorkerRunnable(QRunnable):
         if _should_inject("signals"):
             call_kwargs["signals"] = self.signals
         if _should_inject("progress_callback"):
-            call_kwargs["progress_callback"] = (
-                lambda step, pct: self.signals.sig_progress.emit(int(step), float(pct))
-            )
+            call_kwargs["progress_callback"] = self.signals.sig_progress.emit
         if _should_inject("log_callback"):
             call_kwargs["log_callback"] = lambda line: self.signals.sig_log.emit(str(line))
 
