@@ -1858,6 +1858,19 @@ class AerodynamicViewportStudio(QWidget):
         self.set_shading_mode("CFD Physics")
         return info
 
+    def set_import_ghost(self, enabled: bool, payload: object) -> None:
+        """Replace only the translucent import actor and leave the primary mesh intact."""
+        if self.plotter is None:
+            return
+        self._safe_remove_actor("studio_import_ghost")
+        if enabled and isinstance(payload, dict) and isinstance(mesh := payload.get("mesh"), pv.PolyData):
+            self.plotter.add_mesh(
+                mesh, name="studio_import_ghost",
+                color="#E87D0D" if payload.get("warning") else "#4772B3",
+                opacity=0.35, pickable=False, reset_camera=False, render=False,
+            )
+        self.plotter.render()
+
     def _safe_remove_actor(self, actor_or_name: Any) -> None:
         """Remove a studio VTK actor cleanly without raising if absent."""
         self.viewport_3d._safe_remove_actor(actor_or_name)

@@ -104,15 +104,15 @@ def test_outliner_visibility_toggle(qtbot) -> None:
 
 
 def test_properties_tab_switching(qtbot) -> None:
-    """Simule l'activation des 6 boutons de la barre verticale et vérifie QStackedLayout."""
+    """Simule l'activation des 7 boutons de la barre verticale et vérifie QStackedLayout."""
     props = PropertiesEditor(JobConfig())
     qtbot.addWidget(props)
     props.show()
     qtbot.waitExposed(props)
 
     assert props.tab_rail.width() == 34
-    assert len(props.tab_button_list) == 6
-    expected_keys = ["mission", "wing", "appendages", "propulsion", "structure", "solvers"]
+    assert len(props.tab_button_list) == 7
+    expected_keys = ["mission", "wing", "appendages", "propulsion", "structure", "solvers", "import_advanced"]
 
     for expected_idx, expected_key in enumerate(expected_keys):
         qtbot.mouseClick(props.tab_button_list[expected_idx], Qt.MouseButton.LeftButton)

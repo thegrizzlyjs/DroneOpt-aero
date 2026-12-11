@@ -226,14 +226,8 @@ def _parse_pdf(raw: bytes, name: str) -> dict[str, Any]:
     return {"kind": "motor", "name": name, "draft": True, "motor": motor or None, "unmapped": {"pdf_text": text}}
 
 
-def import_datasheet(
-    raw: bytes,
-    filename: str,
-    *,
-    fuel_density_kg_l: float = 0.80,
-    strict: bool = True,
-) -> NormalizedDatasheetSpec:
-    """Parse by format, convert known fields to SI and optionally reject physical errors."""
+def read_datasheet_fields(raw: bytes, filename: str) -> dict[str, Any]:
+    """Decode a source while retaining its pre-conversion quantities for mapping."""
     file = Path(filename)
     suffix = file.suffix.lower()
     if suffix == ".pdf":
@@ -262,6 +256,29 @@ def import_datasheet(
                 )
         else:
             raise ValueError(f"Format de fiche non pris en charge : {suffix!r}.")
+    return data
+
+
+def import_datasheet(
+    raw: bytes,
+    filename: str,
+    *,
+    fuel_density_kg_l: float = 0.80,
+    strict: bool = True,
+) -> NormalizedDatasheetSpec:
+    """Parse by format, convert known fields to SI and optionally reject physical errors."""
+    return normalize_datasheet_fields(
+        read_datasheet_fields(raw, filename), fuel_density_kg_l=fuel_density_kg_l, strict=strict
+    )
+
+
+def normalize_datasheet_fields(
+    data: dict[str, Any],
+    *,
+    fuel_density_kg_l: float = 0.80,
+    strict: bool = True,
+) -> NormalizedDatasheetSpec:
+    """Convert decoded source fields without a second file read."""
     try:
         spec = NormalizedDatasheetSpec.model_validate(data, context={"fuel_density_kg_l": fuel_density_kg_l})
     except ValidationError as exc:

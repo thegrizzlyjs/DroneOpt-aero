@@ -14,13 +14,11 @@ from typing import Any
 
 import pandas as pd
 from PySide6.QtCore import QEvent, QObject, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QMouseEvent, QPageSize, QPdfWriter, QTextDocument
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QMouseEvent, QPageSize, QPdfWriter, QTextDocument
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
-    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -50,6 +48,7 @@ from droneopt.cfd_runner import (
 )
 from droneopt.config import JobConfig, decode, keys_for, planform
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
+from droneopt.desktop.editors.import_advanced_editor import FILE_FILTER, accept_sheet_drag
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
 from droneopt.desktop.editors.properties_editor import PropertiesEditor
 from droneopt.desktop.editors.timeline_editor import (
@@ -71,7 +70,6 @@ from droneopt.desktop.workspace_state import (
     save_workspace_state as persist_workspace_state,
 )
 from droneopt.io.datasheet_importer import import_datasheet
-from droneopt.io.validators import NormalizedDatasheetSpec, physical_diagnostics
 from droneopt.presets import CIVIL_PRESETS
 from droneopt.selection import rank_pareto_with_cfd
 from droneopt.service import (
@@ -986,6 +984,7 @@ class WorkspaceTopBar(QFrame):
     shadingSelected = Signal(str)
     runSolverToggled = Signal()
     openProjectRequested = Signal()
+    importDatasheetRequested = Signal()
     saveProjectRequested = Signal()
     toggleLogsRequested = Signal(bool)
 
@@ -1027,6 +1026,13 @@ class WorkspaceTopBar(QFrame):
         self.btn_open_project.setStyleSheet(io_btn_style)
         self.btn_open_project.clicked.connect(self.openProjectRequested.emit)
         layout.addWidget(self.btn_open_project)
+        self.btn_import_datasheet = QPushButton("Importer…", self)
+        self.btn_import_datasheet.setToolTip("Importer fiche technique…")
+        self.btn_import_datasheet.setObjectName("TopBarImportDatasheetBtn")
+        self.btn_import_datasheet.setFixedHeight(22)
+        self.btn_import_datasheet.setStyleSheet(io_btn_style)
+        self.btn_import_datasheet.clicked.connect(self.importDatasheetRequested.emit)
+        layout.addWidget(self.btn_import_datasheet)
 
         self.btn_save_project = QPushButton("Sauver", self)
         self.btn_save_project.setObjectName("TopBarSaveProjectBtn")
@@ -1681,6 +1687,8 @@ class StudioWorkspaceManager(QWidget):
         """Construct the multi-workspace Studio shell and wire all cross-editor signals."""
         super().__init__(parent)
         self.setObjectName("StudioWorkspaceManager")
+        self.setAcceptDrops(True)
+        self._import_snapshot: tuple[dict, list[float] | None] | None = None
         self.resize(1400, 860)
         self.setMinimumSize(900, 560)
         self._dark_mode = bool(dark_mode)
@@ -2029,6 +2037,13 @@ class StudioWorkspaceManager(QWidget):
         self.timeline_editor.cfdParticlePayloadRequested.connect(self._on_timeline_cfd_particles)
 
         self.top_bar.preset_selector.textActivated.connect(self._apply_civil_preset)
+        editor = self.properties_editor.import_advanced_editor
+        self.top_bar.importDatasheetRequested.connect(self.open_import_datasheet)
+        editor.datasheetApplied.connect(self._apply_imported_datasheet)
+        editor.rollbackRequested.connect(self._rollback_imported_datasheet)
+        overlay = getattr(self.viewport_studio, "set_import_ghost", None)
+        if callable(overlay):
+            editor.ghostPreviewToggled.connect(overlay)
         self.top_bar.openProjectRequested.connect(lambda: self.load_project())
         self.top_bar.saveProjectRequested.connect(lambda: self.save_project())
         self.top_bar.toggleLogsRequested.connect(self.toggle_solver_console)
@@ -2157,12 +2172,14 @@ class StudioWorkspaceManager(QWidget):
         """Load a fresh civil preset into all Studio editors."""
         if name in CIVIL_PRESETS:
             job = CIVIL_PRESETS[name]()
+            self._clear_import_snapshot()
             self.properties_editor.set_job_config(job)
             self._on_job_edited(job)
             self.top_bar.lbl_project_title.setText(f"droneopt  |  {name}")
 
     def _on_job_edited(self, updated_job: JobConfig) -> None:
         self._job = updated_job
+        self._vlm_request_seq += 1
         self._active_design_vector = None
         set_job = getattr(self.viewport_studio, "set_job_config", None)
         if callable(set_job):
@@ -2173,6 +2190,7 @@ class StudioWorkspaceManager(QWidget):
                 loader({"x": [float(v) for v in updated_job.start()], "name": updated_job.name})
         self.outliner_editor.populate_from_job(updated_job)
         self.export_panel.set_job_config(updated_job)
+        self.properties_editor.import_advanced_editor.set_active_job(updated_job)
         self._vlm_debounce_timer.start()
 
     def _on_outliner_visibility_changed(self, item_key: str, visible: bool) -> None:
@@ -2546,7 +2564,7 @@ class StudioWorkspaceManager(QWidget):
             return None
 
     def load_project(self, filepath: Path | str | None = None) -> JobConfig | None:
-        """Load a JSON project configuration and synchronize all Studio editors."""
+        """Load a JSON or YAML project and synchronize all Studio editors."""
         if filepath is None:
             picked, _ = QFileDialog.getOpenFileName(
                 self,
@@ -2563,9 +2581,10 @@ class StudioWorkspaceManager(QWidget):
             filename = target.name if target.suffix else "project.json"
             spec = import_datasheet(target.read_bytes(), filename)
             if spec.draft or spec.kind != "aircraft" or spec.project is None:
-                self._preview_datasheet(target, spec)
+                self.open_import_datasheet(target)
                 return None
             loaded = JobConfig.from_dict(spec.project)
+            self._clear_import_snapshot()
             self._job = loaded
             self._active_design_vector = None
             self.properties_editor.set_job_config(loaded)
@@ -2580,40 +2599,65 @@ class StudioWorkspaceManager(QWidget):
             self._report_error("Projet", f"Échec chargement {target}: {exc}")
             return None
 
-    def _preview_datasheet(self, path: Path, spec: NormalizedDatasheetSpec) -> None:
-        """Show the normalized mapping and source text before a draft is used."""
-        dialog = QDialog(self)
-        dialog.setWindowTitle(f"{'Brouillon à vérifier' if spec.draft else 'Fiche technique'} — {path.name}")
-        dialog.resize(780, 500)
-        layout = QVBoxLayout(dialog)
-        data = spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
-        rows: list[tuple[str, str]] = [("Fidélité", spec.fidelity), ("Type", spec.kind)]
-        for section in ("motor", "aircraft"):
-            rows.extend((f"{section}.{key}", str(value)) for key, value in data.get(section, {}).items())
-        for key in ("performance", "blade", "records"):
-            if key in data:
-                rows.append((key, f"{len(data[key])} lignes"))
-        if spec.airfoil is not None:
-            rows.append(("Profil", f"{spec.airfoil.layout} · {len(spec.airfoil.coordinates)} points"))
-        rows.extend((f"{item.severity} · {item.code}", item.message) for item in physical_diagnostics(spec))
-        table = QTableWidget(len(rows), 2, dialog)
-        table.setHorizontalHeaderLabels(["Champ", "Valeur normalisée ou diagnostic"])
-        for index, (field, value) in enumerate(rows):
-            table.setItem(index, 0, QTableWidgetItem(field))
-            table.setItem(index, 1, QTableWidgetItem(value))
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        layout.addWidget(table)
-        original = spec.unmapped.get("pdf_text")
-        if isinstance(original, str):
-            source = QPlainTextEdit(original, dialog)
-            source.setReadOnly(True)
-            layout.addWidget(source)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        dialog.exec()
+    def open_import_datasheet(self, path: Path | None = None) -> None:
+        """Open an external datasheet in the advanced properties page."""
+        if path is None:
+            filename, _ = QFileDialog.getOpenFileName(self, "Importer fiche technique…", "", FILE_FILTER)
+            if not filename:
+                return
+            path = Path(filename)
+        self.set_workspace("Modeling")
+        self.properties_editor.set_active_tab("import_advanced")
+        self.properties_editor.import_advanced_editor.load_file(path)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        """Accept supported local files even outside the import page."""
+        accept_sheet_drag(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        """Route dropped files to the same review path as the Topbar."""
+        if (path := accept_sheet_drag(event)) is not None:
+            self.open_import_datasheet(path)
+
+    def _clear_import_snapshot(self) -> None:
+        """Invalidate rollback when replacing the active project."""
+        self._import_snapshot = None
+        self.properties_editor.import_advanced_editor.rollback_button.setEnabled(False)
+
+    def _apply_imported_datasheet(self, payload: dict) -> None:
+        """Swap validated state across the Studio or restore the original state on failure."""
+        editor = self.properties_editor.import_advanced_editor
+        previous = self._job.to_dict(), self._active_design_vector
+        try:
+            candidate = JobConfig.from_dict(payload)
+            editor.ghost_checkbox.setChecked(False)
+            self.properties_editor.set_job_config(candidate)
+            self._on_job_edited(candidate)
+        except Exception as exc:
+            self._restore_import_snapshot(*previous)
+            self._report_error("Import", str(exc))
+            return
+        self._import_snapshot = previous
+        editor.rollback_button.setEnabled(True)
+        self._set_status_message("Fiche appliquée · annulation disponible")
+
+    def _restore_import_snapshot(self, payload: dict, vector: list[float] | None) -> None:
+        """Restore the prior configuration and selected design before the next VLM run."""
+        job = JobConfig.from_dict(payload)
+        self.properties_editor.set_job_config(job)
+        self._on_job_edited(job)
+        self._active_design_vector = vector
+        loader = getattr(self.viewport_studio, "load_candidate_geometry", None)
+        if vector is not None and callable(loader):
+            loader({"x": vector, "name": job.name})
+
+    def _rollback_imported_datasheet(self) -> None:
+        """Restore the snapshot from the most recent successful injection."""
+        if self._import_snapshot is not None:
+            self.properties_editor.import_advanced_editor.ghost_checkbox.setChecked(False)
+            self._restore_import_snapshot(*self._import_snapshot)
+            self._clear_import_snapshot()
+            self._set_status_message("Import annulé")
 
     def evaluate_vlm(self, *, synchronous: bool = False) -> dict[str, Any] | WorkerRunnable:
         """Evaluate VLM flight point, structural CG/SM, and 2D/3D polars off the UI thread."""

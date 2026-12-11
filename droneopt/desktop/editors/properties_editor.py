@@ -45,6 +45,7 @@ from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.widgets import CollapsibleSection, StudioDragSlider
 from droneopt.service import compute_mass_and_cg
 
+from .import_advanced_editor import ImportAdvancedEditor, import_rail_icon
 from .outliner_editor import OutlinerEditor
 
 PROPERTIES_TABS_SPEC: tuple[tuple[str, str, str], ...] = (
@@ -54,6 +55,7 @@ PROPERTIES_TABS_SPEC: tuple[tuple[str, str, str], ...] = (
     ("propulsion", "Propulsion & Queue", "fa5s.fan"),
     ("structure", "Structure & Centrage", "fa5s.balance-scale"),
     ("solvers", "Solveurs & Simulation", "fa5s.cogs"),
+    ("import_advanced", "Paramétrage avancé d’importation", ""),
 )
 
 
@@ -161,7 +163,7 @@ class PropertiesEditor(QFrame):
             btn.setCheckable(True)
             btn.setFixedSize(28, 28)
             btn.setToolTip(tab_title)
-            icon = studio_icon(icon_name, "#E6E6E6")
+            icon = import_rail_icon() if tab_key == "import_advanced" else studio_icon(icon_name, "#E6E6E6")
             if not icon.isNull():
                 btn.setIcon(icon)
                 btn.setIconSize(QSize(14, 14))
@@ -650,6 +652,9 @@ class PropertiesEditor(QFrame):
             self._wrap_scroll_page([sec_vlm, sec_nsga, sec_bounds, sec_cfd, sec_exec], self.stack_host)
         )
 
+        self.import_advanced_editor = ImportAdvancedEditor(self.stack_host)
+        self.stacked_layout.addWidget(self._wrap_scroll_page([self.import_advanced_editor], self.stack_host))
+
     @property
     def active_tab_index(self) -> int:
         """Return currently displayed page index in stacked_layout."""
@@ -696,6 +701,7 @@ class PropertiesEditor(QFrame):
         self._syncing = True
         try:
             self._job = copy.deepcopy(job)
+            self.import_advanced_editor.set_active_job(job)
             self.sliders["v_cruise"].set_value_silent(job.mission.v_cruise)
             self.sliders["alpha_deg"].set_value_silent(getattr(job.mission, "alpha_deg", 3.0))
             self.sliders["altitude_m"].set_value_silent(job.mission.altitude_m)
