@@ -28,7 +28,7 @@ class _MockVtkActor:
 
 
 def test_outliner_tree_population(qtbot) -> None:
-    """Instancie OutlinerEditor avec un modèle complet et vérifie les 4 collections et sous-items."""
+    """Instancie OutlinerEditor avec un modèle complet et vérifie les 6 collections et sous-items."""
     job = JobConfig(
         name="drone_studio",
         winglets=WingletConfig(enabled=True),
@@ -39,7 +39,7 @@ def test_outliner_tree_population(qtbot) -> None:
     qtbot.addWidget(outliner)
     outliner.show()
 
-    assert outliner.collection_count == 4
+    assert outliner.collection_count == 6
     collection_titles = [
         item.text(0)
         for i in range(outliner.collection_count)
@@ -48,7 +48,9 @@ def test_outliner_tree_population(qtbot) -> None:
     assert collection_titles == [
         "Collection Aile Principale",
         "Collection Appendages",
-        "Collection Propulsion Pusher",
+        "Arrière-corps & Queue C2",
+        "Propulsion intégrée",
+        "Prévisualisation import",
         "Collection Soufflerie CFD",
     ]
 

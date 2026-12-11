@@ -1468,7 +1468,7 @@ def _render_su2_config(
             disk_data = ""
             if eff_type == "VARIABLE_LOAD":
                 jump_line = ""
-                disk_data = "SYSTEM_MEASUREMENTS= SI\nACTDISK_FILENAME= ActuatorDisk.dat\n"
+                disk_data = "ACTDISK_FILENAME= ActuatorDisk.dat\n"
                 disk_tuple = "( actdisk_inlet, actdisk_outlet, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 )"
             elif eff_type == "VARIABLES_JUMP":
                 if jump_mode == "RATIO":
@@ -1562,6 +1562,7 @@ MACH_NUMBER= {bc.mach:.6f}
 AOA= {cfg.alpha_deg:.4f}
 SIDESLIP_ANGLE= {cfg.beta_deg:.4f}
 FREESTREAM_OPTION= TEMPERATURE_FS
+SYSTEM_MEASUREMENTS= SI
 FREESTREAM_PRESSURE= {bc.p_inf_pa:.4f}
 FREESTREAM_TEMPERATURE= {bc.t_inf_k:.4f}
 REYNOLDS_NUMBER= {bc.reynolds:.2f}

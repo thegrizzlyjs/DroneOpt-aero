@@ -59,6 +59,7 @@ from droneopt.desktop.widgets import (
 )
 from droneopt.geometry_3d import (
     _fin_section_points_3d,
+    build_afterbody_preview_parts,
     naca4412_modified_coordinates,
     propeller_blade_chord,
     propeller_blade_pitch_rad,
@@ -956,6 +957,9 @@ class AerodynamicViewportStudio(QWidget):
         self.tail_cone_actor: Any = None
         self.prop_hub_actor: Any = None
         self.prop_blades_actor: Any = None
+        self.tail_booms_actor: Any = None
+        self.tail_empennage_actor: Any = None
+        self._propulsion_overlays: dict[str, Any] = {}
         self.propeller_actor: Any = None
         self.jet_nacelle_actor: Any = None
         self.internal_spars_actor: Any = None
@@ -1497,6 +1501,8 @@ class AerodynamicViewportStudio(QWidget):
             ("winglets", "winglets_actor", "studio_winglets", "#D4D8DF", {}),
             ("fins", "fins_actor", "studio_fins", "#D6DCE5", {}),
             ("tail_cone", "tail_cone_actor", "studio_tail_cone", "#B8C1CE", {}),
+            ("tail_booms", "tail_booms_actor", "studio_tail_booms", "#7C8BA0", {}),
+            ("tail_empennage", "tail_empennage_actor", "studio_tail_empennage", "#D6DCE5", {}),
             ("prop_hub", "prop_hub_actor", "studio_prop_hub", "#94A3B8", {"metallic": 0.35, "roughness": 0.4}),
             ("prop_blades", "prop_blades_actor", "studio_prop_blades", "#475569", {}),
             ("jet_nacelle", "jet_nacelle_actor", "studio_jet_nacelle", "#64748B", {"metallic": 0.4, "roughness": 0.35}),
@@ -1530,7 +1536,12 @@ class AerodynamicViewportStudio(QWidget):
             propeller=None,
         )
         winglets_mesh = _build_winglet_preview_mesh(pf, self._job.winglets, dihedral_deg=dihedral)
-        tail_mesh = _build_tail_preview_mesh(pf, self._job.tail)
+        tail = self._job.tail
+        tail_parts = (
+            build_afterbody_preview_parts(tail, float(pf.x_le[0] + pf.c[0]))
+            if tail.enabled and tail.afterbody is not None
+            else {"tail_cone": _build_tail_preview_mesh(pf, tail)}
+        )
         fins_mesh = _build_fins_preview_mesh(
             pf,
             self._job.fins,
@@ -1554,7 +1565,7 @@ class AerodynamicViewportStudio(QWidget):
             "wing": wing_mesh,
             "winglets": winglets_mesh,
             "fins": fins_mesh,
-            "tail_cone": tail_mesh,
+            **tail_parts,
             "prop_hub": prop_hub_mesh,
             "prop_blades": prop_blades_mesh,
             "jet_nacelle": jet_mesh,
@@ -1586,6 +1597,7 @@ class AerodynamicViewportStudio(QWidget):
         self.viewport_3d._clear_analysis_overlays()
         self._reset_tool_actor_refs()
         self.plotter.clear()
+        self._propulsion_overlays.clear()
         self.vlm_mesh_actor = None
         self.winglets_actor = None
         self.fins_actor = None
@@ -1612,6 +1624,8 @@ class AerodynamicViewportStudio(QWidget):
                 actor = None
             setattr(self, actor_attr, actor)
         self.propeller_actor = self.prop_blades_actor
+
+        self._build_propulsion_overlays(pf, mode)
 
         # Ossature interne X-Ray : longerons carbone, servos d'ailerons, batterie, moteur
         internal_meshes = self._build_internal_structure_meshes(design, pf)
@@ -1825,6 +1839,11 @@ class AerodynamicViewportStudio(QWidget):
         self.fins_actor = None
         self.tail_cone_actor = None
         self.prop_hub_actor = None
+        self.tail_booms_actor = None
+        self.tail_empennage_actor = None
+        for overlay in self._propulsion_overlays.values():
+            self._safe_remove_actor(overlay)
+        self._propulsion_overlays.clear()
         self.prop_blades_actor = None
         self.propeller_actor = None
         self.jet_nacelle_actor = None
@@ -1858,6 +1877,37 @@ class AerodynamicViewportStudio(QWidget):
         self.set_shading_mode("CFD Physics")
         return info
 
+    def _build_propulsion_overlays(self, pf: Any, mode: str) -> None:
+        """Create display-only propeller disk or civil EDF body marker."""
+        if self.plotter is None:
+            return
+        if mode == "propeller":
+            prop = self._job.propeller
+            placement = prop.mass_properties(pf, tail=self._job.tail)
+            angle = np.radians(prop.thrust_tilt_deg)
+            mesh = pv.Disc(
+                center=(placement["x_prop_m"], 0, placement["z_offset_m"]),
+                inner=prop.hub_diameter_m / 2, outer=prop.diameter_m / 2,
+                normal=(float(np.cos(angle)), 0, float(np.sin(angle))), c_res=64,
+            )
+            key, color = "actuator_disk", "#70A8E8"
+        elif mode == "jet" and self._job.jet.subtype == "edf":
+            jet = self._job.jet
+            placement = jet.mass_properties(pf, tail=self._job.tail)
+            center = (placement["x_jet_m"], 0, placement["z_jet_m"])
+            mesh = pv.Cylinder(
+                center=center, direction=(1, 0, 0),
+                radius=0.45 * jet.inlet_diameter_m, height=0.65 * jet.nacelle_length_m,
+            )
+            mesh.rotate_y(-jet.thrust_tilt_deg, point=center, inplace=True)
+            key, color = "engine_envelope", "#E87D0D"
+        else:
+            return
+        self._propulsion_overlays[key] = self.plotter.add_mesh(
+            mesh, name=f"studio_{key}", color=color, opacity=0.4,
+            pickable=False, reset_camera=False, render=False,
+        )
+
     def set_import_ghost(self, enabled: bool, payload: object) -> None:
         """Replace only the translucent import actor and leave the primary mesh intact."""
         if self.plotter is None:
@@ -1869,7 +1919,18 @@ class AerodynamicViewportStudio(QWidget):
                 color="#E87D0D" if payload.get("warning") else "#4772B3",
                 opacity=0.35, pickable=False, reset_camera=False, render=False,
             )
+        self._apply_import_ghost_shading()
+        self._apply_outliner_overrides()
         self.plotter.render()
+
+    def _apply_import_ghost_shading(self) -> None:
+        """Match global representation while preserving the ghost material and opacity."""
+        for actor in self._resolve_actors_for_key("import_ghost"):
+            prop = actor.GetProperty()
+            if self._shading_mode == "Wireframe":
+                prop.SetRepresentationToWireframe()
+            else:
+                prop.SetRepresentationToSurface()
 
     def _safe_remove_actor(self, actor_or_name: Any) -> None:
         """Remove a studio VTK actor cleanly without raising if absent."""
@@ -2356,6 +2417,8 @@ class AerodynamicViewportStudio(QWidget):
     def _resolve_actors_for_key(self, key: str) -> list[Any]:
         """Resolve all scene VTK actors matching an Outliner key or collection key."""
         k = str(key).strip().lower()
+        ghost = self.plotter.renderer.actors.get("studio_import_ghost") if self.plotter is not None else None
+        afterbody = [self.tail_cone_actor, self.tail_booms_actor, self.tail_empennage_actor]
         mapping = {
             "wing": [self.main_surface_actor],
             "wing_surfaces": [self.main_surface_actor, self.vlm_mesh_actor],
@@ -2375,18 +2438,24 @@ class AerodynamicViewportStudio(QWidget):
             ],
             "propeller": [self.prop_hub_actor, self.prop_blades_actor],
             "collection_propulsion": [
-                self.tail_cone_actor,
+                *self._propulsion_overlays.values(),
                 self.prop_hub_actor,
                 self.prop_blades_actor,
                 self.jet_nacelle_actor,
             ],
             "tail_cone": [self.tail_cone_actor],
-            "tail": [self.tail_cone_actor],
+            "tail": afterbody,
+            "collection_afterbody": afterbody,
+            "tail_booms": [self.tail_booms_actor],
+            "tail_empennage": [self.tail_empennage_actor],
+            "collection_import": [ghost],
+            "import_ghost": [ghost],
+            "engine_envelope": [self._propulsion_overlays.get("engine_envelope")],
             "prop_hub": [self.prop_hub_actor],
             "prop_blades": [self.prop_blades_actor],
             "jet_nacelle": [self.jet_nacelle_actor],
             "jet": [self.jet_nacelle_actor],
-            "actuator_disk": [self.prop_hub_actor, self.prop_blades_actor, self.jet_nacelle_actor],
+            "actuator_disk": [self._propulsion_overlays.get("actuator_disk")],
             "structure": list(self.internal_structure_actors),
             "internal_structure": list(self.internal_structure_actors),
             "spars": [self.internal_spars_actor],
@@ -2455,7 +2524,9 @@ class AerodynamicViewportStudio(QWidget):
         vis = bool(visible)
         leaf_children = {
             "collection_appendages": ("winglets", "fins"),
-            "collection_propulsion": ("tail_cone", "prop_hub", "prop_blades", "jet_nacelle"),
+            "collection_propulsion": ("prop_hub", "prop_blades", "jet_nacelle", "engine_envelope", "actuator_disk"),
+            "collection_afterbody": ("tail_cone", "tail_booms", "tail_empennage"),
+            "collection_import": ("import_ghost",),
             "collection_wing": ("wing_surfaces", "internal_structure", "cg_markers"),
             "collection_cfd": ("cfd_volume_mesh", "cfd_slices", "cfd_streamlines"),
         }
@@ -2468,6 +2539,11 @@ class AerodynamicViewportStudio(QWidget):
             "winglets",
             "fins",
             "tail_cone",
+            "tail_booms",
+            "tail_empennage",
+            "engine_envelope",
+            "actuator_disk",
+            "import_ghost",
             "prop_hub",
             "prop_blades",
             "jet_nacelle",
@@ -2490,7 +2566,9 @@ class AerodynamicViewportStudio(QWidget):
         wf = bool(wireframe)
         leaf_children = {
             "collection_appendages": ("winglets", "fins"),
-            "collection_propulsion": ("tail_cone", "prop_hub", "prop_blades", "jet_nacelle"),
+            "collection_propulsion": ("prop_hub", "prop_blades", "jet_nacelle", "engine_envelope", "actuator_disk"),
+            "collection_afterbody": ("tail_cone", "tail_booms", "tail_empennage"),
+            "collection_import": ("import_ghost",),
             "collection_wing": ("wing_surfaces",),
         }
         if k in leaf_children:
@@ -2681,6 +2759,14 @@ class AerodynamicViewportStudio(QWidget):
                         self.propeller_actor = self.prop_blades_actor
                 self._set_internal_structure_visibility(False)
 
+            for key, actor in self._propulsion_overlays.items():
+                actor.SetVisibility(norm == "X-Ray" or (key == "actuator_disk" and norm == "CFD Physics"))
+                if norm == "Wireframe":
+                    actor.GetProperty().SetRepresentationToWireframe()
+                else:
+                    actor.GetProperty().SetRepresentationToSurface()
+
+            self._apply_import_ghost_shading()
             self._apply_outliner_overrides()
             self.plotter.render()
 

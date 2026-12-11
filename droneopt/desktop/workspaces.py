@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import inspect
+import json
 import math
 import os
 import subprocess
@@ -1329,16 +1330,19 @@ class ExportFabPanel(QFrame):
 
         btns_box = QGroupBox("Livrables CAO, CFD & Homologation", self)
         btns_layout = QVBoxLayout(btns_box)
+        self.btn_export_json = QPushButton("Exporter projet DroneOpt v2 (.json)", btns_box)
         self.btn_export_stl = QPushButton("Exporter STL Binaire Étanche (.stl)", btns_box)
         self.btn_export_step = QPushButton("Exporter Solide B-Rep STEP (.step)", btns_box)
         self.btn_export_su2_pkg = QPushButton("Exporter Package SU2 Autonome (.zip)", btns_box)
         self.btn_export_md = QPushButton("Exporter Rapport Technique (.md)", btns_box)
         self.btn_export_pdf = QPushButton("Générer Dossier Technique PDF (.pdf)", btns_box)
+        self.btn_export_json.clicked.connect(lambda: self._run_export(self.export_project_json))
         self.btn_export_stl.clicked.connect(lambda: self._run_export(self.export_stl))
         self.btn_export_step.clicked.connect(lambda: self._run_export(self.export_step))
         self.btn_export_su2_pkg.clicked.connect(lambda: self._run_export(self.export_su2_package))
         self.btn_export_md.clicked.connect(lambda: self._run_export(self.export_markdown_report))
         self.btn_export_pdf.clicked.connect(lambda: self._run_export(self.export_pdf_report))
+        btns_layout.addWidget(self.btn_export_json)
         btns_layout.addWidget(self.btn_export_stl)
         btns_layout.addWidget(self.btn_export_step)
         btns_layout.addWidget(self.btn_export_su2_pkg)
@@ -1380,6 +1384,10 @@ class ExportFabPanel(QFrame):
 
     def set_job_config(self, job: JobConfig) -> None:
         """Update active JobConfig and recompute watertight CAD audit."""
+        if job.to_dict() != self._job.to_dict():
+            self._last_metrics = None
+            self._last_cfd_rows = None
+            self._last_cfd_case_dir = None
         self._job = job
         self.refresh_audit(job)
 
@@ -1428,6 +1436,19 @@ class ExportFabPanel(QFrame):
             self.lbl_status.setText(f"Audit géométrique indisponible : {exc}")
             self.last_audit = {}
         return dict(self.last_audit)
+
+    def export_project_json(self, filepath: Path | str | None = None) -> Path:
+        """Write the active aircraft as a reimportable DroneOpt v2 project."""
+        out_dir = Path(self.edit_output_dir.text().strip() or (Path("runs") / "exports"))
+        target = Path(filepath) if filepath is not None else out_dir / f"{self._job.name or 'drone'}.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        record = {"schema_version": "2.0", "kind": "aircraft", "name": self._job.name, "project": self._job.to_dict()}
+        target.write_text(json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        self.last_exported_path = target
+        self.lbl_status.setStyleSheet("")
+        self.lbl_status.setText(f"Projet v2 exporté : {target}")
+        self.exportCompleted.emit(str(target))
+        return target
 
     def export_stl(self, filepath: Path | str | None = None) -> Path:
         """Export watertight binary STL for the active design."""
@@ -2173,6 +2194,7 @@ class StudioWorkspaceManager(QWidget):
         if name in CIVIL_PRESETS:
             job = CIVIL_PRESETS[name]()
             self._clear_import_snapshot()
+            self._last_pareto_candidates.clear()
             self.properties_editor.set_job_config(job)
             self._on_job_edited(job)
             self.top_bar.lbl_project_title.setText(f"droneopt  |  {name}")
@@ -2180,6 +2202,7 @@ class StudioWorkspaceManager(QWidget):
     def _on_job_edited(self, updated_job: JobConfig) -> None:
         self._job = updated_job
         self._vlm_request_seq += 1
+        self._last_vlm_payload = None
         self._active_design_vector = None
         set_job = getattr(self.viewport_studio, "set_job_config", None)
         if callable(set_job):
@@ -2585,6 +2608,7 @@ class StudioWorkspaceManager(QWidget):
                 return None
             loaded = JobConfig.from_dict(spec.project)
             self._clear_import_snapshot()
+            self._last_pareto_candidates.clear()
             self._job = loaded
             self._active_design_vector = None
             self.properties_editor.set_job_config(loaded)
@@ -2638,6 +2662,7 @@ class StudioWorkspaceManager(QWidget):
             self._report_error("Import", str(exc))
             return
         self._import_snapshot = previous
+        self._last_pareto_candidates.clear()
         editor.rollback_button.setEnabled(True)
         self._set_status_message("Fiche appliquée · annulation disponible")
 
@@ -3060,6 +3085,7 @@ class StudioWorkspaceManager(QWidget):
             else Path("runs") / f"studio-cfd-{time.strftime('%Y%m%d-%H%M%S')}"
         )
         job_copy = JobConfig.from_dict(self._job.to_dict())
+        vlm_metrics = dict(self._last_vlm_payload) if self._last_vlm_payload and self._last_vlm_payload.get("valid") else None
         x_single = list(source[0].get("x", job_copy.start())) if not use_pareto else None
 
         def _cfd_task(
@@ -3083,7 +3109,7 @@ class StudioWorkspaceManager(QWidget):
                     job_copy,
                     x=x_single,
                     design_id=str(source[0].get("id") or "design_actuel"),
-                    metrics=self._last_vlm_payload if (self._last_vlm_payload and self._last_vlm_payload.get("valid")) else None,
+                    metrics=vlm_metrics,
                     output_dir=out_dir,
                     cfd_options=opts,
                     status_callback=lambda st: self._cfdStatusEvent.emit(0, str(source[0].get("id") or "design_actuel"), st),

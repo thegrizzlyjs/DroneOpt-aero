@@ -2059,22 +2059,35 @@ def build_tail_preview_mesh(
         return pv.PolyData()
 
     if cfg.afterbody is not None:
-        meshes = []
-        for rings in cfg.afterbody.components():
-            count, size, _ = rings.shape
-            faces = []
-            for k in range(count-1):
-                for i in range(size):
-                    j = (i+1) % size
-                    faces.extend([4, k*size+i, k*size+j, (k+1)*size+j, (k+1)*size+i])
-            faces.extend([size, *reversed(range(size)), size, *range((count-1)*size, count*size)])
-            points = rings.reshape(-1, 3) + np.array([x_te_root, 0, cfg.z_offset_m])
-            meshes.append(pv.PolyData(points, faces).triangulate())
-        return pv.merge(meshes)
+        return pv.merge(list(build_afterbody_preview_parts(cfg, x_te_root).values()))
     u = np.linspace(0.0, 1.0, 36 if cfg.style == "boom_pod" else 10)
     xs = float(x_te_root) + u * float(cfg.length_m)
     rs = cfg.radius_profile(u)
     return _build_revolved_polydata(xs, rs, float(cfg.z_offset_m), n_theta=int(n_theta))
+
+
+def build_afterbody_preview_parts(cfg: TailConfig, x_te_root: float) -> dict[str, pv.PolyData]:
+    """Build separate capped preview surfaces for the fairing, booms and empennage."""
+    advanced = cfg.afterbody
+    if not cfg.enabled or advanced is None:
+        return {}
+    boom_count = {"single_boom": 1, "twin_boom": 2}.get(advanced.architecture, 0)
+    groups: dict[str, list[pv.PolyData]] = {}
+    for index, rings in enumerate(advanced.components()):
+        key = "tail_cone" if index == 0 else "tail_booms" if index <= boom_count else "tail_empennage"
+        count, size, _ = rings.shape
+        faces = []
+        for station in range(count - 1):
+            for point in range(size):
+                next_point = (point + 1) % size
+                faces.extend([
+                    4, station*size+point, station*size+next_point,
+                    (station+1)*size+next_point, (station+1)*size+point,
+                ])
+        faces.extend([size, *reversed(range(size)), size, *range((count-1)*size, count*size)])
+        points = rings.reshape(-1, 3) + np.array([x_te_root, 0, cfg.z_offset_m])
+        groups.setdefault(key, []).append(pv.PolyData(points, faces).triangulate())
+    return {key: pv.merge(meshes) for key, meshes in groups.items()}
 
 
 def build_jet_preview_mesh(

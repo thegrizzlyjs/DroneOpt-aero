@@ -46,17 +46,35 @@ OUTLINER_COLLECTIONS_SPEC: tuple[tuple[str, str, str, str, tuple[tuple[str, str,
         ),
     ),
     (
-        "collection_propulsion",
-        "Collection Propulsion Pusher",
+        "collection_afterbody",
+        "Arrière-corps & Queue C2",
         "propulsion",
         "fa5s.folder",
         (
-            ("tail_cone", "Cône / Poutre de Queue", "propulsion", "fa5s.rocket"),
+            ("tail_cone", "Carénage arrière", "propulsion", "fa5s.cube"),
+            ("tail_booms", "Poutres", "propulsion", "fa5s.grip-lines"),
+            ("tail_empennage", "Empennage", "propulsion", "fa5s.shapes"),
+        ),
+    ),
+    (
+        "collection_propulsion",
+        "Propulsion intégrée",
+        "propulsion",
+        "fa5s.folder",
+        (
             ("prop_hub", "Cône de queue & Moyeu", "propulsion", "fa5s.cube"),
             ("prop_blades", "Pales d'Hélice", "propulsion", "fa5s.fan"),
             ("jet_nacelle", "Nacelle & Tuyère Réacteur", "propulsion", "fa5s.fire"),
+            ("engine_envelope", "Enveloppe moteur", "propulsion", "fa5s.cube"),
             ("actuator_disk", "Disque Actuateur CFD", "propulsion", "fa5s.wind"),
         ),
+    ),
+    (
+        "collection_import",
+        "Prévisualisation import",
+        "import_advanced",
+        "fa5s.folder",
+        (("import_ghost", "Surimpression 3D", "import_advanced", "fa5s.cube"),),
     ),
     (
         "collection_cfd",
@@ -165,7 +183,7 @@ class OutlinerEditor(QFrame):
         return self.tree.topLevelItemCount()
 
     def populate_from_job(self, job: JobConfig | None = None) -> None:
-        """Populate or refresh the 4 hierarchical collections from JobConfig."""
+        """Populate or refresh the scene collections from JobConfig."""
         if job is not None:
             self._job = job
 
@@ -225,6 +243,14 @@ class OutlinerEditor(QFrame):
             if job.fins.is_twin:
                 return "Dérives & Empennages (Double)"
             return "Dérives & Empennages (Simple)"
+        advanced = job.tail.afterbody
+        if job.tail.enabled and advanced is not None:
+            if item_key == "tail_booms" and advanced.architecture in {"single_boom", "twin_boom"}:
+                return "Poutres jumelles" if advanced.architecture == "twin_boom" else "Poutre centrale"
+            if item_key == "tail_empennage" and advanced.empennage_type != "none":
+                return f"Empennage · {advanced.empennage_type}"
+            if item_key == "tail_cone":
+                return f"Carénage · {advanced.profile_law}"
         if item_key == "tail_cone":
             if not job.tail.enabled:
                 return "Cône / Poutre de Queue"
