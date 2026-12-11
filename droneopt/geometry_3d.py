@@ -125,6 +125,7 @@ def _wing_design_to_dict(wing_design: WingDesign) -> dict[str, Any]:
         "span": float(wing_design.span),
         "chords": [float(v) for v in wing_design.chords],
         "sweeps": [float(v) for v in wing_design.sweeps],
+        "eta": None if wing_design.eta is None else wing_design.eta.tolist(),
         "twists": [float(v) for v in wing_design.twists],
         "camber": float(wing_design.camber),
         "reflex": float(wing_design.reflex),
@@ -190,6 +191,7 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
             twists=np.asarray(wd["twists"], dtype=float),
             camber=float(wd["camber"]),
             reflex=float(wd["reflex"]),
+            eta=wd.get("eta"),
         )
     mission = (
         Mission(thickness_ratio=float(payload["thickness_ratio"]))
@@ -867,6 +869,7 @@ def _normalize_design_inputs(
             twists=np.asarray(design.twists, dtype=float),
             camber=float(design.camber),
             reflex=float(design.reflex),
+            eta=getattr(design, "eta", None),
         )
     elif _is_dataclass_named(design, JobConfig):
         job_cfg = _coerce_job_config(design)
@@ -874,7 +877,7 @@ def _normalize_design_inputs(
             resolved_mission = _coerce_mission(job_cfg.mission)
         if resolved_winglets is None:
             resolved_winglets = _resolve_winglet_config(job_cfg.winglets)
-        wing_design = decode(job_cfg.start(), job_cfg.param_mode)
+        wing_design = decode(job_cfg.start(), job_cfg.param_mode, job_cfg.mission)
     elif isinstance(design, Mapping):
         if "mission" in design and resolved_mission is None and design["mission"] is not None:
             resolved_mission = _coerce_mission(design["mission"])
@@ -896,13 +899,14 @@ def _normalize_design_inputs(
                 mode = str(design.get("param_mode", job_cfg.param_mode))
             else:
                 mode = str(design.get("param_mode", param_mode))
-            wing_design = decode(design["x"], mode)
+            wing_design = decode(design["x"], mode, resolved_mission)
         elif {"span", "chords", "sweeps"}.issubset(design.keys()):
             wing_design = WingDesign(
                 span=float(design["span"]),
                 chords=np.asarray(design["chords"], dtype=float),
                 sweeps=np.asarray(design["sweeps"], dtype=float),
-                twists=np.asarray(design.get("twists", np.zeros(5)), dtype=float),
+                twists=np.asarray(design.get("twists", np.zeros_like(design["chords"])), dtype=float),
+                eta=design.get("eta"),
                 camber=float(design.get("camber", 0.015)),
                 reflex=float(design.get("reflex", 0.010)),
             )
@@ -911,14 +915,14 @@ def _normalize_design_inputs(
             mode_keys = keys_for(inferred_mode)
             if all(k in design for k in mode_keys):
                 vec = [float(design[k]) for k in mode_keys]
-                wing_design = decode(vec, inferred_mode)
+                wing_design = decode(vec, inferred_mode, resolved_mission)
             else:
                 raise ValueError(
                     "Dictionnaire de géométrie incomplet : fournissez WingDesign, 'x', "
                     "les clés de planform ('span', 'chords', 'sweeps') ou toutes les variables d'optimisation."
                 )
     elif isinstance(design, (Sequence, np.ndarray)) and not isinstance(design, (str, bytes)):
-        wing_design = decode(design, param_mode)
+        wing_design = decode(design, param_mode, resolved_mission)
     else:
         raise ValueError(
             f"Type de conception non pris en charge pour la reconstruction 3D : {type(design).__name__}."
@@ -1016,7 +1020,8 @@ def build_airplane_3d(
     y_full = np.concatenate([-p.y[:0:-1], p.y])
     x_le_full = np.concatenate([p.x_le[:0:-1], p.x_le])
     c_full = np.concatenate([p.c[:0:-1], p.c])
-    tw_full = np.concatenate([wing_design.twists[:0:-1], wing_design.twists])
+    twists = wing_design.twist_at(p.y)
+    tw_full = np.concatenate([twists[:0:-1], twists])
     z_le_full = np.abs(y_full) * float(np.tan(np.radians(resolved_dihedral)))
 
     xsecs = [
@@ -1215,6 +1220,7 @@ def _populate_occ_tail(
     tail_cfg: TailConfig,
     x_te_root: float,
     wing_chord_root: float,
+    root_airfoil: np.ndarray,
 ) -> list[tuple[int, int]]:
     """Construct solid OCC B-Rep volume for rear cone or boom-pod tail and optional pylon."""
     if not tail_cfg.enabled:
@@ -1225,6 +1231,40 @@ def _populate_occ_tail(
     r_root = 0.5 * float(tail_cfg.root_diameter_m)
     r_tip = 0.5 * float(tail_cfg.tip_diameter_m)
 
+    if tail_cfg.afterbody is not None:
+        occ = gmsh_mod.model.occ
+        volumes = []
+        for component, rings in enumerate(tail_cfg.afterbody.components()):
+            if component == 0:
+                # The leading collar sits inside the actual root airfoil. Use its
+                # ordinates at the attachment chord, including local camber.
+                fraction = max(.1, 1 - 2*ov/wing_chord_root)
+                le = int(np.argmin(root_airfoil[:, 0]))
+                upper, lower = root_airfoil[:le+1][::-1], root_airfoil[le:]
+                zu = wing_chord_root*np.interp(fraction, upper[:, 0], upper[:, 1])
+                zl = wing_chord_root*np.interp(fraction, lower[:, 0], lower[:, 1])
+                collar = rings[0].copy()
+                collar[:, 0] = -2*ov
+                collar[:, 2] *= .8*(zu-zl)/tail_cfg.afterbody.root_height_m
+                collar[:, 2] += (zu+zl)/2-z_tail
+                rings = np.concatenate(([collar], rings))
+
+            elif component > 0 and np.allclose(rings[0, :, 0], 0):
+                rings[0, :, 0] -= 2*ov
+            section_wires = []
+            for ring in rings:
+                pts = [occ.addPoint(x_te_root+x, y, z_tail+z) for x, y, z in ring]
+                if component == 0:
+                    curves = [occ.addSpline([*pts, pts[0]])]
+                else:
+                    # Split short boom and panel lofts at the four meridians.
+                    curves = []
+                    for indices in np.array_split(np.arange(len(pts)), 4):
+                        tags = [pts[i] for i in indices]
+                        curves.append(occ.addSpline([*tags, pts[(indices[-1] + 1) % len(pts)]]))
+                section_wires.append(occ.addWire(curves))
+            volumes.extend(occ.addThruSections(section_wires, makeSolid=True, makeRuled=False, maxDegree=3, continuity="C2"))
+        return volumes
     if tail_cfg.style == "cone":
         # Avoid placing a loft section edge directly on the wing TE line x=x_te_root
         r_ov = max(r_root + (r_root - r_tip) * (ov / max(length, 1e-6)), 0.004)
@@ -1415,9 +1455,14 @@ def _populate_fused_occ_aircraft(
     y_full = np.concatenate([-pf.y[:0:-1], pf.y])
     x_full = np.concatenate([pf.x_le[:0:-1], pf.x_le])
     c_full = np.concatenate([pf.c[:0:-1], pf.c])
-    tw_full = np.concatenate([wing_design.twists[:0:-1], wing_design.twists])
+    twists = wing_design.twist_at(pf.y)
+    tw_full = np.concatenate([twists[:0:-1], twists])
     z_full = np.abs(y_full) * float(np.tan(np.radians(dihedral_deg)))
 
+    if tail is not None and tail.enabled and tail.afterbody is not None:
+        # Recess the central trailing edge; keep the outer wing stations fixed.
+        width = tail.afterbody.root_width_m
+        c_full = c_full - tail.afterbody.notch_depth_m*np.exp(-(y_full/width)**2)
     wing_wires = [
         _add_airfoil_wire_occ(gmsh_mod, _wing_section_points_3d(af_xy, xk, yk, zk, ck, tk), le_idx_w)
         for xk, yk, zk, ck, tk in zip(x_full, y_full, z_full, c_full, tw_full)
@@ -1457,7 +1502,7 @@ def _populate_fused_occ_aircraft(
 
     tail_active = tail is not None and tail.enabled
     if tail_active and tail is not None:
-        tool_dimtags.extend(_populate_occ_tail(gmsh_mod, tail, x_te_root, c_root))
+        tool_dimtags.extend(_populate_occ_tail(gmsh_mod, tail, x_te_root, c_root, af_xy))
 
     if jet is not None and jet.enabled:
         tool_dimtags.extend(
@@ -1486,7 +1531,7 @@ def _populate_fused_occ_aircraft(
             y_pos = side * y_abs
             x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
             c_w = float(np.interp(y_abs, pf.y, pf.c))
-            tw_w = float(np.interp(y_abs, pf.y, wing_design.twists))
+            tw_w = float(wing_design.twist_at(y_abs))
             z_w_le = y_abs * tan_dih
             sec_w = _wing_section_points_3d(af_xy, x_w_le, y_pos, z_w_le, c_w, tw_w)
 
@@ -1597,7 +1642,7 @@ def build_single_fin_mesh(
     side = 0.0 if abs(y_val) < 1e-9 else (1.0 if y_val > 0.0 else -1.0)
     x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
     c_w = float(np.interp(y_abs, pf.y, pf.c))
-    tw_w = float(np.interp(y_abs, pf.y, wing_design.twists))
+    tw_w = float(wing_design.twist_at(y_abs))
     z_w_le = y_abs * float(np.tan(np.radians(resolved_dihedral)))
     sec_w = _wing_section_points_3d(af_xy, x_w_le, y_val, z_w_le, c_w, tw_w)
 
@@ -1717,6 +1762,7 @@ def _fused_mesh_cache_key(
         "span": float(wing_design.span),
         "chords": [float(v) for v in wing_design.chords],
         "sweeps": [float(v) for v in wing_design.sweeps],
+        "eta": None if wing_design.eta is None else wing_design.eta.tolist(),
         "twists": [float(v) for v in wing_design.twists],
         "camber": float(wing_design.camber),
         "reflex": float(wing_design.reflex),
@@ -2012,6 +2058,19 @@ def build_tail_preview_mesh(
     if not cfg.enabled:
         return pv.PolyData()
 
+    if cfg.afterbody is not None:
+        meshes = []
+        for rings in cfg.afterbody.components():
+            count, size, _ = rings.shape
+            faces = []
+            for k in range(count-1):
+                for i in range(size):
+                    j = (i+1) % size
+                    faces.extend([4, k*size+i, k*size+j, (k+1)*size+j, (k+1)*size+i])
+            faces.extend([size, *reversed(range(size)), size, *range((count-1)*size, count*size)])
+            points = rings.reshape(-1, 3) + np.array([x_te_root, 0, cfg.z_offset_m])
+            meshes.append(pv.PolyData(points, faces).triangulate())
+        return pv.merge(meshes)
     u = np.linspace(0.0, 1.0, 36 if cfg.style == "boom_pod" else 10)
     xs = float(x_te_root) + u * float(cfg.length_m)
     rs = cfg.radius_profile(u)

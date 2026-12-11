@@ -1,6 +1,7 @@
 """Variables de conception, paramètres de mission, contraintes et configuration d'un calcul."""
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, fields
@@ -8,6 +9,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+from scipy.interpolate import PchipInterpolator
+
+from .tail_design import AfterbodyTailConfig
 
 # Stations d'envergure (fraction de la demi-envergure) où la géométrie est définie.
 ETA = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
@@ -182,23 +186,36 @@ class WingDesign(_MappingDataclassMixin):
     twists: np.ndarray
     camber: float
     reflex: float
+    eta: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "span", _require_positive(self.span, "span"))
         chords = np.asarray(self.chords, dtype=float)
-        if chords.shape != (5,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
+        count = 5
+        if self.eta is not None:
+            eta = np.asarray(self.eta, dtype=float)
+            if eta.ndim != 1 or not 3 <= eta.size <= 7 or eta[0] != 0 or eta[-1] != 1 or not np.all(np.diff(eta) > 0):
+                raise ValueError("Expected 3 to 7 increasing stations from zero to one")
+            count = eta.size
+            object.__setattr__(self, "eta", eta)
+        if chords.shape != (count,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
             raise ValueError("Les 5 cordes doivent être strictement positives et finies.")
         sweeps = np.asarray(self.sweeps, dtype=float)
-        if sweeps.shape != (4,) or not np.all(np.isfinite(sweeps)) or not np.all((sweeps > -89.0) & (sweeps < 89.0)):
+        if sweeps.shape != (count - 1,) or not np.all(np.isfinite(sweeps)) or not np.all((sweeps > -89.0) & (sweeps < 89.0)):
             raise ValueError("Les 4 angles de flèche doivent être finis et compris entre -89° et 89°.")
         twists = np.asarray(self.twists, dtype=float)
-        if twists.shape != (5,) or not np.all(np.isfinite(twists)) or not np.all((twists >= -45.0) & (twists <= 45.0)):
+        if twists.shape != (count,) or not np.all(np.isfinite(twists)) or not np.all((twists >= -45.0) & (twists <= 45.0)):
             raise ValueError("Les 5 angles de vrillage doivent être finis et compris entre -45° et 45°.")
         object.__setattr__(self, "chords", chords)
         object.__setattr__(self, "sweeps", sweeps)
         object.__setattr__(self, "twists", twists)
         object.__setattr__(self, "camber", _require_range(self.camber, 0.0, 1.0, "camber"))
         object.__setattr__(self, "reflex", _require_range(self.reflex, 0.0, 1.0, "reflex"))
+
+    def twist_at(self, y):
+        """Interpolate washout in degrees at physical spanwise positions."""
+        stations = ETA if self.eta is None else self.eta
+        return np.interp(np.abs(y), stations*self.span/2, self.twists)
 
 
 @dataclass(frozen=True)
@@ -219,8 +236,8 @@ class Planform(_MappingDataclassMixin):
         y = np.asarray(self.y, dtype=float)
         c = np.asarray(self.c, dtype=float)
         x_le = np.asarray(self.x_le, dtype=float)
-        if y.shape != (5,) or c.shape != (5,) or x_le.shape != (5,):
-            raise ValueError("Les tableaux de stations de planform doivent avoir une longueur de 5.")
+        if y.ndim != 1 or y.size < 3 or c.shape != y.shape or x_le.shape != y.shape:
+            raise ValueError("Les tableaux de stations de planform doivent avoir la même longueur.")
         if not (np.all(np.isfinite(y)) and np.all(np.isfinite(c)) and np.all(np.isfinite(x_le))):
             raise ValueError("Les coordonnées de planform doivent être finies.")
         if not np.all(c > 0.0):
@@ -371,7 +388,7 @@ def default_vector(param_mode: str = "smooth") -> np.ndarray:
     return np.array([v.default for v in variables_for(param_mode)], dtype=float)
 
 
-def decode(x, param_mode: str = "smooth") -> WingDesign:
+def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> WingDesign:
     """Decode an optimization vector into a validated WingDesign instance.
 
     Args:
@@ -390,6 +407,11 @@ def decode(x, param_mode: str = "smooth") -> WingDesign:
     if len(x) != len(keys):
         raise ValueError(f"Expected {len(keys)} design variables, got {len(x)}")
     d = dict(zip(keys, (float(a) for a in x)))
+    if mission is not None and mission.planform_stations:
+        stations = np.asarray(mission.planform_stations, dtype=float)
+        eta, leading, chord, twist = stations.T
+        sweeps = np.degrees(np.arctan(np.diff(leading) / (np.diff(eta)*d["span"]/2)))
+        return WingDesign(d["span"], chord, sweeps, twist, d["camber"]/100, d["reflex"]/100, eta)
     if param_mode == "smooth":
         c0 = d["c0"]
         ratios = np.array([d["r1"], d["r2"], d["r3"], d["r4"]], dtype=float)
@@ -436,14 +458,21 @@ def planform(design: WingDesign | dict) -> Planform:
             span=design["span"],
             chords=design["chords"],
             sweeps=design["sweeps"],
-            twists=design.get("twists", np.zeros(5)),
+            twists=design.get("twists", np.zeros_like(design["chords"])),
+            eta=design.get("eta"),
             camber=design.get("camber", 0.0),
             reflex=design.get("reflex", 0.0),
         )
     h = design.span / 2.0
-    y = ETA * h
+    y = (ETA if design.eta is None else design.eta) * h
     c = design.chords
     x_le = np.concatenate([[0.0], np.cumsum(np.tan(np.radians(design.sweeps)) * np.diff(y))])
+    if design.eta is not None:
+        sampled = np.unique(np.concatenate([np.linspace(left, right, 7) for left, right in itertools.pairwise(y)]))
+        # Interpolate both edges so a local extremum of the trailing edge is preserved.
+        leading = PchipInterpolator(y, x_le)(sampled)
+        c = PchipInterpolator(y, x_le + c)(sampled) - leading
+        x_le, y = leading, sampled
     yy = np.linspace(0.0, h, 201)
     cc = np.interp(yy, y, c)
     xx = np.interp(yy, y, x_le)
@@ -492,8 +521,17 @@ class Mission:
     spar_knockdown: float = 4.7182      # longerons réels vs idéaux, étalonné sur l'aile MH 60
     web_fraction: float = 0.25
     misc_fraction: float = 0.15
+    planform_stations: list[list[float]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        """Validate mission scalars and optional [eta, leading edge, chord, twist] stations."""
+        if self.planform_stations:
+            stations = np.asarray(self.planform_stations, dtype=float)
+            if (stations.ndim != 2 or stations.shape[1] != 4 or not 3 <= len(stations) <= 7
+                    or not np.isfinite(stations).all() or stations[0, 0] != 0 or stations[-1, 0] != 1
+                    or stations[0, 1] != 0 or not np.all(np.diff(stations[:, 0]) > 0)
+                    or min(stations[:, 2]) <= 0):
+                raise ValueError("Invalid multi-station planform")
         numeric_fields = (
             self.fixed_mass_kg, self.battery_wh, self.battery_usable, self.v_cruise,
             self.alpha_deg, self.altitude_m, self.g, self.eta_total, self.p_avionics_w,
@@ -1679,7 +1717,17 @@ class TailConfig:
     root_overlap_m: float = 0.03
     mount_fins_on_tail: bool = False
 
+    afterbody: AfterbodyTailConfig | None = None
+
     def __post_init__(self) -> None:
+        """Restore serialized advanced sections and synchronize legacy dimensions."""
+        if isinstance(self.afterbody, dict):
+            self.afterbody = AfterbodyTailConfig(**self.afterbody)
+        if self.afterbody is not None:
+            self.enabled = self.afterbody.enabled
+            self.length_m = self.afterbody.length_m
+            self.root_diameter_m = max(self.afterbody.root_height_m, self.afterbody.root_width_m)
+            self.tip_diameter_m = max(self.afterbody.base_height_m, self.afterbody.base_width_m)
         self.enabled = bool(self.enabled)
         if self.style not in {"cone", "boom_pod"}:
             raise ValueError(
@@ -1730,6 +1778,8 @@ class TailConfig:
     def radius_profile(self, u: np.ndarray) -> np.ndarray:
         """Return outer radius r(u) (m) along dimensionless axial coordinate u in [0, 1]."""
         u_arr = np.clip(np.asarray(u, dtype=float), 0.0, 1.0)
+        if self.afterbody is not None:
+            return self.afterbody.axes(u_arr)[1]
         r_root = 0.5 * float(self.root_diameter_m)
         r_tip = 0.5 * float(self.tip_diameter_m)
         if self.style == "cone":
@@ -1764,6 +1814,8 @@ class TailConfig:
         """Compute exterior wetted surface area (m^2) of the tail body of revolution."""
         if not self.enabled:
             return 0.0
+        if self.afterbody is not None:
+            return self.afterbody.shell_properties(1, 1)["wetted_area_m2"]
         u = np.linspace(0.0, 1.0, 101)
         x = u * float(self.length_m)
         r = self.radius_profile(u)
@@ -1773,6 +1825,8 @@ class TailConfig:
 
     def max_diameter_m(self) -> float:
         """Return maximum outer diameter (m) along the tail body."""
+        if self.afterbody is not None:
+            return 2*max(float(axis.max()) for axis in self.afterbody.axes(np.linspace(0, 1, 101)))
         u = np.linspace(0.0, 1.0, 51)
         return float(2.0 * np.max(self.radius_profile(u)))
 
@@ -1782,7 +1836,7 @@ class TailConfig:
 
     def hoerner_form_factor(self) -> float:
         """Compute Raymer/Hoerner body-of-revolution form factor FF = 1 + 60/f^3 + f/400."""
-        f = max(1.5, self.fineness_ratio())
+        f = self.fineness_ratio() if self.afterbody is not None else max(1.5, self.fineness_ratio())
         return float(1.0 + 60.0 / (f**3) + f / 400.0)
 
     def x_tip_m(self, plan: Planform | Mapping[str, Any]) -> float:
@@ -1813,6 +1867,12 @@ class TailConfig:
                 "Izz_cg_kg_m2": 0.0,
             }
 
+        if self.afterbody is not None:
+            props = self.afterbody.shell_properties(self.effective_density_kg_m3, self.wall_thickness_m)
+            props["x_cg_m"] += x_te_root
+            props["z_cg_m"] += self.z_offset_m
+            props.update(x_tail_start_m=x_te_root, x_tail_end_m=x_te_root+self.length_m)
+            return props
         rho = self.effective_density_kg_m3
         u = np.linspace(0.0, 1.0, 101)
         x_rel = u * float(self.length_m)
@@ -1881,6 +1941,8 @@ class PropellerConfig:
     prop_mass_kg: float = 0.025
     esc_mass_kg: float = 0.035
     ground_clearance_min_m: float = 0.04
+    motor_kv_rpm_per_volt: float | None = None
+    folding: bool = False
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)

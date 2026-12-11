@@ -476,7 +476,7 @@ def _finalize_compromise_payload(
         )
         battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
         if rjob.winglets.enabled:
-            plan = planform(decode(chosen_x, rjob.param_mode))
+            plan = planform(decode(chosen_x, rjob.param_mode, rjob.mission))
             for comp in rjob.winglets.components(
                 float(plan["c"][-1]),
                 float(plan["x_le"][-1]),
@@ -492,7 +492,7 @@ def _finalize_compromise_payload(
                     }
                 )
         if rjob.fins.enabled:
-            plan = planform(decode(chosen_x, rjob.param_mode))
+            plan = planform(decode(chosen_x, rjob.param_mode, rjob.mission))
             for comp in rjob.fins.components(plan, rjob.mission.areal_structural_density):
                 mass_inventory_rows.append(
                     {
@@ -812,7 +812,7 @@ def load_cfd_postprocessing_data(
         rjob = job
         x_cg = float("nan")
 
-    pf = planform(decode(x, rjob.param_mode))
+    pf = planform(decode(x, rjob.param_mode, rjob.mission))
     if not np.isfinite(x_cg):
         x_cg = 0.30 * float(pf.c[0])
 
@@ -855,7 +855,7 @@ def build_vlm_vs_cfd_comparison(
         rjob = job
         x_cg = float("nan")
 
-    wing_design = decode(x, rjob.param_mode)
+    wing_design = decode(x, rjob.param_mode, rjob.mission)
     pf = planform(wing_design)
     if not np.isfinite(x_cg):
         x_cg = float(cfd_metrics.get("x_cg_m", 0.30 * float(pf.c[0])))
@@ -1006,7 +1006,7 @@ def prepare_3d_viewer_context(
             x_np_m = float("nan")
             markers_source = "estimate"
 
-    pf = planform(decode(x, rjob.param_mode))
+    pf = planform(decode(x, rjob.param_mode, rjob.mission))
     if markers_source == "estimate" or not (np.isfinite(x_cg_m) and np.isfinite(x_np_m)):
         x_np_m = float(pf.x_mac_le + 0.25 * pf.mac)
         x_cg_m = float(x_np_m - rjob.constraints.sm_min * pf.mac)
@@ -1240,7 +1240,7 @@ def build_cfd_batch_candidates(
             design_id = str(item.get("id") or item.get("design_id") or f"pareto_{idx + 1:02d}")
             design_obj = item.get("design")
             if design_obj is None and all(k in item for k in var_keys):
-                design_obj = decode([float(item[k]) for k in var_keys], job.param_mode)
+                design_obj = decode([float(item[k]) for k in var_keys], job.param_mode, job.mission)
             elif design_obj is None:
                 design_obj = dict(item)
 
@@ -1557,7 +1557,7 @@ def run_single_design_cfd(
 
     cand = CandidateResult(
         id=design_id,
-        design=decode(x_vec, job.param_mode),
+        design=decode(x_vec, job.param_mode, job.mission),
         cl=cl_val if np.isfinite(cl_val) else 0.25,
         cd=cd_val if np.isfinite(cd_val) else 0.015,
         efficiency=eff_val if np.isfinite(eff_val) else 0.0,
@@ -1652,7 +1652,7 @@ def export_assembly_stl(
 
     prop = getattr(job, "propeller", None)
     if include_propeller and prop_mode == "propeller" and prop is not None and prop.enabled:
-        pf = planform(decode(vec, job.param_mode))
+        pf = planform(decode(vec, job.param_mode, job.mission))
         x_te_root = float(pf.x_le[0]) + float(pf.c[0])
         prop_mesh = build_propeller_3d_assembly(prop, x_te_root=x_te_root, tail=job.tail)
         combined = pv.merge([airframe, prop_mesh], merge_points=False).extract_surface(
@@ -1771,7 +1771,7 @@ def build_certification_report_markdown(
 ) -> str:
     """Render a technical certification dossier summary in Markdown."""
     vec = np.asarray(x if x is not None else job.start(), dtype=float)
-    design = decode(vec, job.param_mode)
+    design = decode(vec, job.param_mode, job.mission)
     pf = planform(design)
     prop_mode = job.active_propulsion_mode
     active_prop = job.propeller if prop_mode == "propeller" else None

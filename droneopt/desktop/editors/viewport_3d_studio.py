@@ -1512,7 +1512,7 @@ class AerodynamicViewportStudio(QWidget):
         if self.plotter is None:
             return
         vec = np.asarray(vector, dtype=float)
-        design = decode(vec, self._job.param_mode)
+        design = decode(vec, self._job.param_mode, self._job.mission)
         pf = planform(design)
         total_mass, x_cg_val, z_cg_val = self._compute_mass_and_cg_compat(pf)
         x_np_est = float(pf.x_mac_le + 0.25 * pf.mac)

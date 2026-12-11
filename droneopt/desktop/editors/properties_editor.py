@@ -1355,7 +1355,10 @@ class PropertiesEditor(QFrame):
 
         tail_style: Any = self.combo_tail_style.currentText() or "cone"
         tail_mat: Any = self.combo_tail_material.currentText() or "carbon_composite"
+        if job.tail.afterbody is not None:
+            job.tail.afterbody.enabled = self.sec_tail.is_section_enabled
         job.tail = TailConfig(
+            afterbody=job.tail.afterbody,
             enabled=self.sec_tail.is_section_enabled,
             style=tail_style,
             length_m=float(self.sliders["tail_length"].value),
@@ -1373,6 +1376,7 @@ class PropertiesEditor(QFrame):
         diam = float(self.sliders["prop_diameter"].value)
         hub_d = min(float(self.sliders["prop_hub_diameter"].value), 0.45 * diam)
         job.propeller = PropellerConfig(
+            folding=job.propeller.folding, motor_kv_rpm_per_volt=job.propeller.motor_kv_rpm_per_volt,
             enabled=(prop_mode == "propeller"),
             diameter_m=diam,
             pitch_m=float(self.sliders["prop_pitch"].value),
@@ -1491,7 +1495,7 @@ class PropertiesEditor(QFrame):
             self.lbl_jet_perf.setText("Réacteur : inactif")
 
         try:
-            pf = planform(decode(self._job.start(), self._job.param_mode))
+            pf = planform(decode(self._job.start(), self._job.param_mode, self._job.mission))
             if self._job.tail.enabled:
                 tp = self._job.tail.mass_properties(pf)
                 self.lbl_tail_mass.setText(

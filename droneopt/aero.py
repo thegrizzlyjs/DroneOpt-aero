@@ -140,7 +140,13 @@ def tail_profile_cd0(plan: dict | Any, mission: Mission, V, tail: TailConfig | N
     s_ref = float(plan["S"])
     mach, beta = _compressibility_beta_array(V, mission.altitude_m)
     ff_eff = (1.0 + (ff - 1.0) / beta) if np.any(mach > 0.3) else ff
-    return ff_eff * q_interf * cf * (s_wet / max(s_ref, 1e-12))
+    skin = ff_eff * q_interf * cf * (s_wet / max(s_ref, 1e-12))
+    if tail.afterbody is not None:
+        root, base = tail.afterbody.areas(np.array([0., 1.]))
+        # Hoerner base coefficient on frontal area, converted to wing reference area.
+        base_drag = .029 * (base/root)**1.5 / np.sqrt(np.maximum(skin*s_ref/root, 1e-12))
+        return skin + base_drag*root/s_ref + tail.afterbody.upsweep_cd0(s_ref)
+    return skin
 
 
 def jet_nacelle_cd0(plan: dict | Any, mission: Mission, V, jet: JetConfig | None) -> np.ndarray:
@@ -302,12 +308,14 @@ def stall_estimate(design: Mapping[str, Any], plan: Mapping[str, Any], mission: 
     S = plan["S"]
     y = np.linspace(0.0, h, 61)
     c = np.interp(y, plan["y"], plan["c"])
-    tw = np.interp(y, plan["y"], design["twists"])
+    eta = design.get("eta")
+    station_y = plan["y"] if eta is None else np.asarray(eta)*h
+    tw = np.interp(y, station_y, design["twists"])
     c_ell = 4.0 * S / (np.pi * plan["span"]) * np.sqrt(np.clip(1.0 - (y / h) ** 2, 0.0, None))
     s = 0.5 * (c + c_ell) / c
 
     tw_mean = trapz(tw * c, y) / trapz(c, y)
-    sweep_loc = np.interp(y[:-1], plan["y"][:-1], design["sweeps"])
+    sweep_loc = np.interp(y[:-1], station_y[:-1], design["sweeps"])
     cos_l = np.cos(np.radians(np.append(sweep_loc, sweep_loc[-1])))
     cl_base = TWIST_EFFECT_PER_DEG * cos_l * (tw - tw_mean)
 
@@ -340,7 +348,7 @@ def spanwise_lift_distribution(x_vec, job, cl_cruise: float) -> tuple[np.ndarray
     """Compute spanwise stations, local cruise cl, and Reynolds-adjusted clmax."""
     from .config import decode, planform
 
-    d = decode(x_vec, job.param_mode)
+    d = decode(x_vec, job.param_mode, job.mission)
     p = planform(d)
     st = stall_estimate(d, p, job.mission)
     cl = spanwise_cl(st, cl_cruise)
@@ -407,6 +415,13 @@ def _vlm(airplane, V, alpha, beta, atm, res: Resolution) -> dict:
     )
     r = vlm.run()
     out = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in r.items() if np.size(v) == 1}
+    derivatives = getattr(airplane, "afterbody_derivatives", None)
+    if derivatives is not None:
+        normal, pitch, yaw = derivatives
+        out["CL"] += normal*np.radians(a_val)
+        out["Cm"] += pitch*np.radians(a_val)
+        out["CY"] -= normal*np.radians(b_val)
+        out["Cn"] += yaw*np.radians(b_val)
     for req_key in ("CL", "Cm", "CD", "Cn", "Cl", "CY"):
         if req_key not in out or not np.isfinite(out[req_key]):
             raise ValueError(f"Divergence VLM : coefficient {req_key!r} manquant ou non fini.")

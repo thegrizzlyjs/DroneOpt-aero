@@ -379,7 +379,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
     m["error"] = ""
     m["warnings"] = []
     try:
-        d = decode(x, job.param_mode)
+        d = decode(x, job.param_mode, job.mission)
         plan = planform(d)
         if job.propeller.enabled and job.jet.enabled:
             raise ValueError("Les propulsions hélice et réacteur ne peuvent pas être actives simultanément.")
@@ -389,6 +389,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
         jet_active = prop_mode == "jet" and job.jet.enabled
         tail_cfg = job.tail
         tail_active = tail_cfg.enabled
+        if tail_active and tail_cfg.afterbody is not None:
+            m["warnings"].extend(tail_cfg.afterbody.warnings())
 
         if prop_active:
             validate_propeller_clearance(job.propeller, tail=tail_cfg)
@@ -418,6 +420,9 @@ def evaluate_design(x, job: JobConfig) -> dict:
         tail_inertia_cg = (0.0, 0.0, 0.0)
         if tail_active:
             tail_props = tail_cfg.mass_properties(plan)
+            if tail_cfg.afterbody is not None:
+                m["afterbody_volume_m3"] = tail_props["volume_m3"]
+                m["effective_tail_horizontal_m2"], m["effective_tail_vertical_m2"] = tail_cfg.afterbody.effective_tail_areas()
             tail_mass = float(tail_props["mass_kg"])
             tail_components = tail_cfg.components(plan)
             tail_inertia_cg = (

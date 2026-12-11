@@ -68,6 +68,7 @@ from droneopt.desktop.workspace_state import (
 from droneopt.desktop.workspace_state import (
     save_workspace_state as persist_workspace_state,
 )
+from droneopt.presets import CIVIL_PRESETS
 from droneopt.selection import rank_pareto_with_cfd
 from droneopt.service import (
     DEFAULT_MIN_TE_THICKNESS,
@@ -1005,6 +1006,9 @@ class WorkspaceTopBar(QFrame):
         self.lbl_project_title.setObjectName("TopBarProjectTitle")
         self.lbl_project_title.setStyleSheet("color: #E6E6E6; font-weight: 700; font-size: 12px;")
         layout.addWidget(self.lbl_project_title)
+        self.preset_selector = QComboBox(self)
+        self.preset_selector.addItems(["Préréglages", *CIVIL_PRESETS])
+        layout.addWidget(self.preset_selector)
 
         io_btn_style = (
             "QPushButton { background-color: #2B2B2B; border: 1px solid #222222;"
@@ -1373,7 +1377,7 @@ class ExportFabPanel(QFrame):
         """Compute live trailing-edge thickness, volume, and manifold metrics."""
         target = job if job is not None else self._job
         try:
-            design = decode(target.start(), target.param_mode)
+            design = decode(target.start(), target.param_mode, target.mission)
             pf = planform(design)
             sig = inspect.signature(build_fast_aircraft_preview_mesh)
             preview_kwargs: dict[str, Any] = {
@@ -2020,6 +2024,7 @@ class StudioWorkspaceManager(QWidget):
         self.timeline_editor.geometryMorphRequested.connect(self._on_timeline_geometry_morph)
         self.timeline_editor.cfdParticlePayloadRequested.connect(self._on_timeline_cfd_particles)
 
+        self.top_bar.preset_selector.textActivated.connect(self._apply_civil_preset)
         self.top_bar.openProjectRequested.connect(lambda: self.load_project())
         self.top_bar.saveProjectRequested.connect(lambda: self.save_project())
         self.top_bar.toggleLogsRequested.connect(self.toggle_solver_console)
@@ -2143,6 +2148,14 @@ class StudioWorkspaceManager(QWidget):
                 )
             except Exception as exc:
                 self._report_error("Isosurface", str(exc))
+
+    def _apply_civil_preset(self, name: str) -> None:
+        """Load a fresh civil preset into all Studio editors."""
+        if name in CIVIL_PRESETS:
+            job = CIVIL_PRESETS[name]()
+            self.properties_editor.set_job_config(job)
+            self._on_job_edited(job)
+            self.top_bar.lbl_project_title.setText(f"droneopt  |  {name}")
 
     def _on_job_edited(self, updated_job: JobConfig) -> None:
         self._job = updated_job

@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from .config import ETA, JobConfig, decode, keys_for, planform
+from .config import JobConfig, decode, keys_for, planform
 from .structure import converge_mass
 
 CN_BETA_WARNING_THRESHOLD = 0.001
@@ -34,7 +34,7 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
     """Construct an AeroSandbox airplane directly from the decoded design."""
     import aerosandbox as asb
 
-    design = decode(x, job.param_mode)
+    design = decode(x, job.param_mode, job.mission)
     plan = planform(design)
     airfoil = asb.Airfoil(
         name="independent-validation-section",
@@ -46,10 +46,10 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
         asb.WingXSec(
             xyz_le=[float(plan["x_le"][i]), float(plan["y"][i]), 0.0],
             chord=float(plan["c"][i]),
-            twist=float(design["twists"][i]),
+            twist=float(design.twist_at(plan["y"][i])),
             airfoil=airfoil,
         )
-        for i in range(len(ETA))
+        for i in range(len(plan["y"]))
     ]
     wing = asb.Wing(name="Validation wing", symmetric=True, xsecs=sections)
     wings = [wing]
@@ -486,9 +486,9 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
                 "y_m": float(plan["y"][i]),
                 "x_le_m": float(plan["x_le"][i]),
                 "chord_m": float(plan["c"][i]),
-                "twist_deg": float(design["twists"][i]),
+                "twist_deg": float(design.twist_at(plan["y"][i])),
             }
-            for i in range(len(ETA))
+            for i in range(len(plan["y"]))
         ],
         "mass_breakdown_input": mass_breakdown,
     }
