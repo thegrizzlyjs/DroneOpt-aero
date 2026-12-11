@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import math
 from typing import Any
 
@@ -13,6 +12,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -43,9 +43,10 @@ from droneopt.config import (
 )
 from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.widgets import CollapsibleSection, StudioDragSlider
-from droneopt.service import compute_mass_and_cg
+from droneopt.structure import AircraftMassBreakdown, compute_mass_and_cg
 
 from .import_advanced_editor import ImportAdvancedEditor, import_rail_icon
+from .mass_inventory_editor import MassInventoryEditor
 from .outliner_editor import OutlinerEditor
 
 PROPERTIES_TABS_SPEC: tuple[tuple[str, str, str], ...] = (
@@ -548,9 +549,12 @@ class PropertiesEditor(QFrame):
         sec_struct.add_widget(self._make_slider("spar_knockdown", "Facteur knockdown", 4.718, 1.0, 15.0, 0.1, "", decimals=2))
 
         sec_cg = CollapsibleSection("Répartition des Masses & Marge Statique", expanded=True)
-        self.chk_mass_breakdown = QCheckBox("Activer inventaire massique détaillé")
+        self.chk_mass_breakdown = QCheckBox("Activer l’inventaire massique")
         self.chk_mass_breakdown.stateChanged.connect(lambda _s: self._on_control_edited())
         sec_cg.add_widget(self.chk_mass_breakdown)
+        edit_inventory = QPushButton("Modifier l’inventaire par composant…")
+        edit_inventory.clicked.connect(self._edit_mass_inventory)
+        sec_cg.add_widget(edit_inventory)
         sec_cg.add_widget(self._make_slider("battery_mass_kg", "Masse batterie", 0.70, 0.05, 5.0, 0.02, "kg", decimals=3))
         sec_cg.add_widget(self._make_slider("battery_x", "Batterie X", 0.055, 0.05, 0.25, 0.005, "m", decimals=3))
         self.lbl_total_mass = QLabel("Masse totale : — kg")
@@ -1017,6 +1021,12 @@ class PropertiesEditor(QFrame):
         endur = metrics.get("endurance_min")
         sm = metrics.get("static_margin_pct")
         mass = metrics.get("mass_kg")
+        if self._job.mass_breakdown.uses_detailed_inventory:
+            mac = metrics.get("mac_m")
+            neutral = metrics.get("x_np_m")
+            center = metrics.get("physical_cg_x_m")
+            if mac and neutral is not None and center is not None:
+                sm = (float(neutral) - float(center)) / float(mac) * 100
         parts: list[str] = []
         if cl is not None and math.isfinite(float(cl)):
             parts.append(f"CL={float(cl):.3f}")
@@ -1454,49 +1464,37 @@ class PropertiesEditor(QFrame):
         self._job = job
         self._refresh_derived_readouts()
 
-    def _compute_live_mass_cg(self, pf: Any) -> tuple[float, float]:
-        """Compute total mass and longitudinal CG seamlessly across pre-merge and post-merge backends."""
+    def _edit_mass_inventory(self) -> None:
+        """Apply the validated draft and notify the shared Studio model."""
+        dialog = MassInventoryEditor(self._job.mass_breakdown, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        inventory = dialog.inventory
+        dialog.deleteLater()
+        if not accepted:
+            return
+        self._job.mass_breakdown = inventory
+        self.chk_mass_breakdown.blockSignals(True)
+        try:
+            self.chk_mass_breakdown.setChecked(inventory.enabled)
+        finally:
+            self.chk_mass_breakdown.blockSignals(False)
+        self._refresh_derived_readouts()
+        self.jobChanged.emit(self._job)
+
+    def _compute_live_mass_cg(self, pf: Any) -> AircraftMassBreakdown:
+        """Compute mass and CG using the active mass model."""
         job = self._job
-        sig_params = inspect.signature(compute_mass_and_cg).parameters
-        active_prop = job.propeller if job.active_propulsion_mode == "propeller" else None
-        active_jet = job.jet if job.active_propulsion_mode == "jet" else None
-
-        if "tail" in sig_params or "jet" in sig_params:
-            kwargs: dict[str, Any] = {"propeller": active_prop}
-            if "tail" in sig_params:
-                kwargs["tail"] = job.tail
-            if "jet" in sig_params:
-                kwargs["jet"] = active_jet
-            mb = compute_mass_and_cg(pf, job.fins, job.mission, **kwargs)
-            return float(mb.total_mass), float(mb.x_cg)
-
-        mb = compute_mass_and_cg(pf, job.fins, job.mission, propeller=active_prop)
-        total_m = float(mb.total_mass)
-        mx = total_m * float(mb.x_cg)
-
-        if job.tail.enabled:
-            t_props = job.tail.mass_properties(pf)
-            m_tail = float(t_props["mass_kg"])
-            total_m += m_tail
-            mx += m_tail * float(t_props["x_cg_m"])
-            if job.fins.enabled and job.fins.is_single and job.tail.mount_fins_on_tail:
-                f_no_tail = job.fins.mass_properties(pf, job.mission.areal_structural_density)
-                f_tail = job.fins.mass_properties(
-                    pf, job.mission.areal_structural_density, tail=job.tail
-                )
-                mx += float(f_tail["mass_total_kg"]) * (
-                    float(f_tail["x_cg_fin_m"]) - float(f_no_tail["x_cg_fin_m"])
-                )
-
-        if active_jet is not None and active_jet.enabled:
-            for comp in active_jet.components(pf, tail=job.tail):
-                total_m += float(comp.mass_kg)
-                mx += float(comp.mass_kg) * float(comp.x_m)
-
-        x_cg = mx / max(total_m, 1e-9)
-        return float(total_m), float(x_cg)
+        return compute_mass_and_cg(
+            pf, job.fins, job.mission, tail=job.tail,
+            propeller=job.propeller if job.active_propulsion_mode == "propeller" else None,
+            jet=job.jet if job.active_propulsion_mode == "jet" else None,
+            mass_breakdown=job.mass_breakdown,
+        )
 
     def _refresh_derived_readouts(self) -> None:
+        detailed = self._job.mass_breakdown.uses_detailed_inventory
+        for key in ("battery_mass_kg", "battery_x", "fixed_mass_kg"):
+            self.sliders[key].setEnabled(not detailed)
         t_c, rho = _isa_atmosphere(self._job.mission.altitude_m)
         self.lbl_isa_info.setText(f"ISA : {t_c:.1f} °C | ρ = {rho:.3f} kg/m³")
 
@@ -1518,11 +1516,15 @@ class PropertiesEditor(QFrame):
             else:
                 self.lbl_tail_mass.setText("Queue : inactive")
 
-            total_mass, x_cg = self._compute_live_mass_cg(pf)
+            mass = self._compute_live_mass_cg(pf)
+            x_cg = mass.x_cg
             x_np_est = float(pf.x_mac_le + 0.25 * pf.mac)
             sm_pct = float((x_np_est - x_cg) / max(pf.mac, 1e-6) * 100.0)
-            self.lbl_total_mass.setText(f"Masse totale : {total_mass:.3f} kg")
-            self.lbl_xcg.setText(f"Centre de gravité X_cg : {x_cg * 1e3:.1f} mm")
+            self.lbl_total_mass.setText(f"Masse totale : {mass.total_mass:.3f} kg")
+            cg_text = f"X {x_cg * 1e3:.1f} mm"
+            if detailed:
+                cg_text += f" · Y {mass.y_cg * 1e3:.1f} mm · Z {mass.z_cg * 1e3:.1f} mm"
+            self.lbl_xcg.setText(f"Centre de gravité · {cg_text}")
             color = "#6BBF4E" if 3.0 <= sm_pct <= 8.0 else ("#E87D0D" if 0.0 <= sm_pct <= 12.0 else "#E05252")
             self.lbl_static_margin.setText(f"Marge statique SM : {sm_pct:.2f} %")
             self.lbl_static_margin.setStyleSheet(

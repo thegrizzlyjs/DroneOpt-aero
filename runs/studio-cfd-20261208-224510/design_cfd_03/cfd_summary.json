@@ -1,8 +1,0 @@
-{
-  "design_id": "#003",
-  "status": "FAILED",
-  "converged": false,
-  "cauchy_converged": false,
-  "error_message": "RuntimeError: SU2_CFD s'est terminé avec le code d'erreur 1. (  Errorcode: 1 | NOTE: invoking MPI_ABORT causes Open MPI to kill all MPI processes. | You may or may not see output from other processes, depending on | exactly when Open MPI kills them. | --------------------------------------------------------------------------)",
-  "execution_time_sec": 27.499279975891113
-}

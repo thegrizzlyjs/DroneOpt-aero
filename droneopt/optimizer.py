@@ -39,15 +39,8 @@ def _eval_row(x: np.ndarray) -> dict:
     return evaluate_design(x, _STATE["job"])
 
 
-def _write_json(path: Path, data: dict) -> None:
-    """Atomically write a JSON progress file through a temporary path.
-
-    Args:
-        path: Final JSON path.
-        data: JSON-serializable dictionary.
-    """
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+def _atomic_replace_temp(tmp: Path, path: Path) -> None:
+    """Atomically move *tmp* over *path*, retrying transient locks and cleaning up on failure."""
     try:
         for attempt in range(10):
             try:
@@ -63,6 +56,37 @@ def _write_json(path: Path, data: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Atomically write a JSON progress file through a temporary path.
+
+    Args:
+        path: Final JSON path.
+        data: JSON-serializable dictionary.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    _atomic_replace_temp(tmp, path)
+
+
+def _write_csv(path: Path, df: pd.DataFrame) -> None:
+    """Atomically write a CSV file through a temporary path so readers never see truncation.
+
+    Args:
+        path: Final CSV path.
+        df: DataFrame to serialize.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    try:
+        df.to_csv(tmp, index=False)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _atomic_replace_temp(tmp, path)
 
 
 def latin_hypercube(n: int, lo: np.ndarray, hi: np.ndarray, seed: int) -> np.ndarray:
@@ -143,7 +167,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
         res_single = evaluate_design(template, job_eval)
         _record_batch(template.reshape(1, -1), [res_single])
         df = pd.DataFrame(history)
-        df.to_csv(outdir / "history.csv", index=False)
+        _write_csv(outdir / "history.csv", df)
         _write_json(
             progress_path,
             {
@@ -199,7 +223,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
                 "n_feasible": int(sum(h["feasible"] for h in history)),
             })
             if algorithm.n_gen % 5 == 0:
-                pd.DataFrame(history).to_csv(outdir / "history.csv", index=False)
+                _write_csv(outdir / "history.csv", pd.DataFrame(history))
             limit = job.algo.time_limit_min * 60
             if stop_path.exists() or (limit > 0 and elapsed > limit):
                 algorithm.termination.force_termination = True
@@ -223,7 +247,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             pool.join()
 
     df = pd.DataFrame(history)
-    df.to_csv(outdir / "history.csv", index=False)
+    _write_csv(outdir / "history.csv", df)
     prev = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {}
     prev.update(status=status, elapsed_s=time.time() - t_start, evals=state["evals"],
                 n_valid=int(df["valid"].sum()) if len(df) else 0,

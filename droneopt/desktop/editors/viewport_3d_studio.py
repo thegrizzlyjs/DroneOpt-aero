@@ -1520,7 +1520,13 @@ class AerodynamicViewportStudio(QWidget):
         vec = np.asarray(vector, dtype=float)
         design = decode(vec, self._job.param_mode, self._job.mission)
         pf = planform(design)
-        total_mass, x_cg_val, z_cg_val = self._compute_mass_and_cg_compat(pf)
+        if self._job.mass_breakdown.uses_detailed_inventory:
+            balance = compute_mass_and_cg(pf, self._job)
+            total_mass = balance.total_mass
+            x_cg_val, y_cg_val, z_cg_val = balance.x_cg, balance.y_cg, balance.z_cg
+        else:
+            total_mass, x_cg_val, z_cg_val = self._compute_mass_and_cg_compat(pf)
+            y_cg_val = 0.0
         x_np_est = float(pf.x_mac_le + 0.25 * pf.mac)
         sm_est = float((x_np_est - x_cg_val) / max(pf.mac, 1e-6) * 100.0)
 
@@ -1671,7 +1677,7 @@ class AerodynamicViewportStudio(QWidget):
 
         # Sphères normalisées CG (X_cg jaune/noir) et Foyer Neutre (X_np rouge brillant)
         marker_r = max(0.010, 0.014 * float(pf.span))
-        self.cg_position = (float(x_cg_val), 0.0, float(z_cg_val))
+        self.cg_position = (float(x_cg_val), float(y_cg_val), float(z_cg_val))
         self.np_position = (float(x_np_est), 0.0, 0.0)
         self.cg_actor = self.plotter.add_mesh(
             pv.Sphere(radius=marker_r, center=self.cg_position),
@@ -1733,13 +1739,17 @@ class AerodynamicViewportStudio(QWidget):
             return
 
         x_cg_raw = _to_finite(metrics.get("x_cg_m"))
+        y_cg, z_cg = 0.0, self.cg_position[2]
+        if self._job.mass_breakdown.uses_detailed_inventory:
+            x_cg_raw = _to_finite(metrics.get("physical_cg_x_m"))
+            y_cg, z_cg = self.cg_position[1:]
         x_np_raw = _to_finite(metrics.get("x_np_m"))
         span_raw = _to_finite(metrics.get("span_m")) or _to_finite(metrics.get("span")) or 1.6
         marker_r = max(0.010, 0.014 * span_raw)
         changed_scene = False
 
         if x_cg_raw is not None:
-            self.cg_position = (x_cg_raw, 0.0, self.cg_position[2])
+            self.cg_position = (x_cg_raw, y_cg, z_cg)
             self.cg_actor = self.plotter.add_mesh(
                 pv.Sphere(radius=marker_r, center=self.cg_position),
                 color="#FACC15",

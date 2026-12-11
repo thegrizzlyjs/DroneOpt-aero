@@ -14,7 +14,7 @@ from .aero import (
 )
 from .config import OBJECTIVES, JetConfig, JobConfig, PropellerConfig, TailConfig, decode, planform
 from .geometry import build_airplane
-from .structure import converge_mass
+from .structure import compute_base_wing_mass, converge_mass
 
 CONSTRAINT_NAMES = [
     "Marge statique trop faible",
@@ -404,9 +404,14 @@ def evaluate_design(x, job: JobConfig) -> dict:
 
         mass_breakdown = job.mass_breakdown
         mass_inventory_enabled = mass_breakdown.enabled
+        detailed = mass_breakdown.uses_detailed_inventory
+        inventory_properties = (
+            compute_base_wing_mass(plan, mission, mass_breakdown=mass_breakdown)
+            if detailed else None
+        )
         winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
         winglet_components = []
-        if job.winglets.enabled:
+        if job.winglets.enabled and not detailed:
             half_span = float(plan["span"]) / 2.0
             winglet_mass, winglet_x, winglet_y, winglet_z = job.winglets.mass_properties(
                 float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
@@ -417,7 +422,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
 
         fin_mass = 0.0
         fin_components = []
-        if job.fins.enabled:
+        if job.fins.enabled and not detailed:
             fin_props = job.fins.mass_properties(plan, mission.areal_structural_density, tail=tail_cfg)
             fin_mass = float(fin_props["mass_total_kg"])
             fin_components = job.fins.components(plan, mission.areal_structural_density, tail=tail_cfg)
@@ -430,17 +435,18 @@ def evaluate_design(x, job: JobConfig) -> dict:
             if tail_cfg.afterbody is not None:
                 m["afterbody_volume_m3"] = tail_props["volume_m3"]
                 m["effective_tail_horizontal_m2"], m["effective_tail_vertical_m2"] = tail_cfg.afterbody.effective_tail_areas()
-            tail_mass = float(tail_props["mass_kg"])
-            tail_components = tail_cfg.components(plan)
-            tail_inertia_cg = (
-                float(tail_props["Ixx_cg_kg_m2"]),
-                float(tail_props["Iyy_cg_kg_m2"]),
-                float(tail_props["Izz_cg_kg_m2"]),
-            )
+            if not detailed:
+                tail_mass = float(tail_props["mass_kg"])
+                tail_components = tail_cfg.components(plan)
+                tail_inertia_cg = (
+                    float(tail_props["Ixx_cg_kg_m2"]),
+                    float(tail_props["Iyy_cg_kg_m2"]),
+                    float(tail_props["Izz_cg_kg_m2"]),
+                )
 
         prop_mass = 0.0
         prop_components = []
-        if prop_active:
+        if prop_active and not detailed:
             prop_props = job.propeller.mass_properties(plan, tail=tail_cfg)
             prop_mass = float(prop_props["total_mass_kg"])
             prop_components = job.propeller.components(plan, tail=tail_cfg)
@@ -449,7 +455,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         jet_fuel_mass = 0.0
         jet_total_mass = 0.0
         jet_components = []
-        if jet_active:
+        if jet_active and not detailed:
             jet_props = job.jet.mass_properties(plan, tail=tail_cfg)
             jet_dry_mass = float(jet_props["dry_mass_kg"])
             jet_fuel_mass = float(jet_props["fuel_mass_kg"])
@@ -484,13 +490,17 @@ def evaluate_design(x, job: JobConfig) -> dict:
             + jet_total_mass
         )
 
-        mass, st = converge_mass(
-            plan,
-            mission,
-            fixed_mass_kg=fixed_mass,
-            structure_mass_override_kg=structure_override,
-            structure_cg_m=structure_cg,
-        )
+        if inventory_properties is not None:
+            mass = inventory_properties.total_mass
+            st = {"total": mass_breakdown.category_totals_kg()["airframe"]}
+        else:
+            mass, st = converge_mass(
+                plan,
+                mission,
+                fixed_mass_kg=fixed_mass,
+                structure_mass_override_kg=structure_override,
+                structure_cg_m=structure_cg,
+            )
         W = mass * mission.g
         rho, _ = isa(mission.altitude_m)
         V = mission.v_cruise
@@ -532,7 +542,16 @@ def evaluate_design(x, job: JobConfig) -> dict:
         battery_position_feasible = float("nan")
         ixx_kg_m2 = iyy_kg_m2 = izz_kg_m2 = ixz_kg_m2 = float("nan")
         cg_res = None
-        if mass_inventory_enabled:
+        if inventory_properties is not None:
+            physical_cg_x = inventory_properties.x_cg
+            physical_cg_y = inventory_properties.y_cg
+            physical_cg_z = inventory_properties.z_cg
+            cg_error_mac = abs(physical_cg_x - float(a["x_cg"])) / float(plan["mac"])
+            ixx_kg_m2 = inventory_properties.i_xx
+            iyy_kg_m2 = inventory_properties.i_yy
+            izz_kg_m2 = inventory_properties.i_zz
+            ixz_kg_m2 = inventory_properties.i_xz
+        elif mass_inventory_enabled:
             cg_extra_list = [*fin_components, *tail_components, *prop_components, *jet_components]
             cg_extra = cg_extra_list if cg_extra_list else None
             cg_res = mass_breakdown.solve_cg_alignment(
@@ -667,7 +686,11 @@ def evaluate_design(x, job: JobConfig) -> dict:
         if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
         optional_metrics = {"cnb", "clb"}
-        if not mass_inventory_enabled:
+        if detailed:
+            optional_metrics.update({
+                "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
+            })
+        elif not mass_inventory_enabled:
             optional_metrics.update({
                 "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
                 "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
@@ -681,7 +704,14 @@ def evaluate_design(x, job: JobConfig) -> dict:
             })
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
         m["mass_inventory_enabled"] = mass_inventory_enabled
-        m["mass_data_provisional"] = mass_breakdown.source_is_provisional
+        m["mass_data_provisional"] = (
+            any(item.provisional for item in mass_breakdown.components())
+            if detailed else mass_breakdown.source_is_provisional
+        )
+        if detailed and cg_error_mac > job.constraints.cg_tolerance_mac:
+            m["warnings"].append(
+                f"CG de l’inventaire écarté du CG de trim de {cg_error_mac:.1%} CMA."
+            )
         if cg_res is not None and not cg_res.battery_fits_bay:
             m["warnings"].append(
                 "La batterie dépasse les dimensions physiques de sa baie."

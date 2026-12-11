@@ -46,6 +46,7 @@ from .cfd_runner import (
 )
 from .config import (
     EFFORT_PRESETS,
+    MASS_INVENTORY_CATEGORIES,
     OBJECTIVES,
     BatteryBay,
     JobConfig,
@@ -101,7 +102,7 @@ DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
 
 METRIC_LABELS: dict[str, tuple[str, str, int]] = {
     "mass_kg": ("Masse totale", "kg", 3),
-    "struct_mass_kg": ("Masse de l'aile", "kg", 3),
+    "struct_mass_kg": ("Masse structurelle", "kg", 3),
     "area_m2": ("Surface", "m²", 3),
     "aspect_ratio": ("Allongement", "", 1),
     "wing_loading_Npm2": ("Charge alaire", "N/m²", 1),
@@ -293,6 +294,22 @@ def read_progress(run_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def read_history_csv(
+    path: Path | str,
+    *,
+    usecols: Sequence[str] | Callable[[str], bool] | None = None,
+) -> pd.DataFrame:
+    """Read an optimization history CSV safely without mmap or mixed-type warnings."""
+    csv_path = Path(path)
+    with csv_path.open("rb") as fh:
+        return pd.read_csv(
+            fh,
+            usecols=usecols,
+            low_memory=False,
+            memory_map=False,
+        )
+
+
 def read_run_log_tail(run_dir: Path, max_chars: int = 1500) -> str:
     """Return the trailing characters of a run's log.txt if present."""
     log = run_dir / "log.txt"
@@ -476,6 +493,7 @@ def _finalize_compromise_payload(
         mass_inventory_rows = rjob.mass_breakdown.to_rows(
             battery_x_override_m=recomputed.get("battery_x_opt_m")
         )
+    if rjob.mass_breakdown.enabled and not rjob.mass_breakdown.uses_detailed_inventory:
         battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
         if rjob.winglets.enabled:
             plan = planform(decode(chosen_x, rjob.param_mode, rjob.mission))
@@ -1778,14 +1796,7 @@ def build_certification_report_markdown(
     prop_mode = job.active_propulsion_mode
     active_prop = job.propeller if prop_mode == "propeller" else None
     active_jet = job.jet if prop_mode == "jet" else None
-    mb = compute_mass_and_cg(
-        pf,
-        job.fins,
-        job.mission,
-        tail=job.tail,
-        propeller=active_prop,
-        jet=active_jet,
-    )
+    mb = compute_mass_and_cg(pf, job)
     prop = active_prop
     ev = dict(metrics) if metrics is not None else evaluate_design(vec, job)
 
@@ -1807,6 +1818,37 @@ def build_certification_report_markdown(
         if job.tail.enabled
         else "- **Queue arrière** : Désactivée"
     )
+    inventory = job.mass_breakdown
+    if inventory.uses_detailed_inventory:
+        mass_lines = [
+            f"- **Masse installée** : {mb.total_mass:.6f} kg",
+            f"- **Centre de gravité (X, Y, Z)** : "
+            f"({mb.x_cg * 1e3:.1f}, {mb.y_cg * 1e3:.1f}, {mb.z_cg * 1e3:.1f}) mm",
+            "",
+            "| Ensemble | Composant | Qté | Masse du lot (kg) | X (mm) | Y (mm) | Z (mm) | Estimé |",
+            "|---|---|---:|---:|---:|---:|---:|---|",
+        ]
+        for item in inventory.items:
+            if not item.installed:
+                continue
+            name = " ".join(item.name.split()).replace("|", "&#124;")
+            mass_lines.append(
+                f"| {MASS_INVENTORY_CATEGORIES[item.category]} | {name} | {item.quantity} | "
+                f"{item.mass_kg:.6f} | {item.x_m * 1e3:.1f} | {item.y_m * 1e3:.1f} | "
+                f"{item.z_m * 1e3:.1f} | {'oui' if item.provisional else 'non'} |"
+            )
+        mass_lines.append("")
+    else:
+        mass_lines = [
+            f"- **Masse structurelle aile** : {mb.wing_mass:.3f} kg",
+            f"- **Masse queue** : {mb.tail_mass:.3f} kg",
+            f"- **Masse hélice** : {mb.propeller_mass:.3f} kg",
+            f"- **Masse réacteur / EDF (sec + carburant)** : {mb.jet_mass + mb.fuel_mass:.3f} kg",
+            f"- **Masse moteur** : {mb.motor_mass:.3f} kg",
+            f"- **Masse ESC** : {mb.esc_mass:.3f} kg",
+            f"- **Masse totale estimée** : {mb.total_mass:.3f} kg",
+            f"- **Position $X_{{CG}}$** : {mb.x_cg * 1e3:.1f} mm",
+        ]
 
     lines = [
         f"# Dossier Technique d'Homologation — {job.name}",
@@ -1823,14 +1865,7 @@ def build_certification_report_markdown(
         propulsion_line,
         "",
         "## 2. Bilan de Masse, Centrage & Inerties",
-        f"- **Masse structurelle aile** : {mb.wing_mass:.3f} kg",
-        f"- **Masse queue** : {mb.tail_mass:.3f} kg",
-        f"- **Masse hélice** : {mb.propeller_mass:.3f} kg",
-        f"- **Masse réacteur / EDF (sec + carburant)** : {mb.jet_mass + mb.fuel_mass:.3f} kg",
-        f"- **Masse moteur** : {mb.motor_mass:.3f} kg",
-        f"- **Masse ESC** : {mb.esc_mass:.3f} kg",
-        f"- **Masse totale estimée** : {mb.total_mass:.3f} kg",
-        f"- **Position $X_{{CG}}$** : {mb.x_cg * 1e3:.1f} mm",
+        *mass_lines,
         f"- **Inerties $(I_{{xx}}, I_{{yy}}, I_{{zz}})$** : ({mb.i_xx:.4f}, {mb.i_yy:.4f}, {mb.i_zz:.4f}) kg·m²",
         "",
         "## 3. Polaires & Performances Aérodynamiques",

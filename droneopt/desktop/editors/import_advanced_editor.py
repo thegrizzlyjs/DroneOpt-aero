@@ -413,6 +413,12 @@ class ImportAdvancedEditor(QWidget):
 
     def _candidate(self, values: dict[str, float]) -> JobConfig:
         """Validate a detached configuration before dispatching it to the Studio."""
+        if self.spec is not None and self.spec.kind == "hardware" and self.spec.project is not None:
+            candidate = JobConfig.from_dict(self.job.to_dict())
+            candidate.apply_hardware_dict(
+                self.spec.project, source_path=str(self._path) if self._path else None
+            )
+            return candidate
         if not values:
             raise ValueError("Aucune destination active.")
         data = self.job.to_dict()
@@ -468,13 +474,16 @@ class ImportAdvancedEditor(QWidget):
             issues.extend(f"{d.severity} · {d.message}" for d in diagnostics)
             blocked = any(d.severity == "ERROR" for d in diagnostics)
             candidate = None
-            if values:
+            hardware = self.spec is not None and self.spec.kind == "hardware"
+            if values or hardware:
                 try:
                     candidate = self._candidate(values)
+                    if hardware:
+                        issues.append(f"Masse de l’inventaire : {candidate.mass_breakdown.fixed_mass_kg():.3f} kg")
                 except (TypeError, ValueError, AssertionError) as exc:
                     issues.append(str(exc))
                     blocked = True
-            unsupported_pose = any(self.adjustments[key].value for key in ("y", "roll", "yaw"))
+            unsupported_pose = not hardware and any(self.adjustments[key].value for key in ("y", "roll", "yaw"))
             if unsupported_pose:
                 issues.append(
                     "Y, Roll et Yaw sont disponibles en aperçu. Ramener ces valeurs à zéro avant l’injection."
@@ -490,7 +499,10 @@ class ImportAdvancedEditor(QWidget):
             )
             self._prepared_job = candidate if self.apply_button.isEnabled() else None
             self.diagnostic_log.setPlainText("\n".join(issues))
-            if self.ghost_checkbox.isChecked() and candidate is not None and candidate.active_propulsion_mode == "jet":
+            if (
+                not hardware and self.ghost_checkbox.isChecked()
+                and candidate is not None and candidate.active_propulsion_mode == "jet"
+            ):
                 self._preview_ghost(candidate, blocked or bad_rows or bool(diagnostics))
             else:
                 self.ghostPreviewToggled.emit(False, None)

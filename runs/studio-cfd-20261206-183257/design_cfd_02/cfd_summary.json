@@ -1,8 +1,0 @@
-{
-  "design_id": "#002",
-  "status": "FAILED",
-  "converged": false,
-  "cauchy_converged": false,
-  "error_message": "RuntimeError: SU2_CFD s'est terminé avec le code d'erreur 1.",
-  "execution_time_sec": 23.10473084449768
-}

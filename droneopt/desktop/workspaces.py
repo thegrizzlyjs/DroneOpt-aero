@@ -84,6 +84,7 @@ from droneopt.service import (
     list_completed_runs,
     load_run_analysis,
     parse_progress_metrics,
+    read_history_csv,
     read_progress,
     read_run_log_tail,
     run_pareto_cfd_batch,
@@ -1960,6 +1961,7 @@ class StudioWorkspaceManager(QWidget):
         self._active_nsga2_proc: subprocess.Popen[Any] | None = None
         self._active_nsga2_log: Any = None
         self._last_pareto_candidates: list[dict[str, Any]] = []
+        self._last_hist_csv_sig: tuple[int, int, int] | None = None
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(250)
         self._poll_timer.timeout.connect(self._poll_nsga2_progress)
@@ -2800,7 +2802,11 @@ class StudioWorkspaceManager(QWidget):
             return
         conv_rows: list[dict[str, Any]] = []
         for gen_val, grp in hist_df.groupby("gen", sort=True):
-            valid_grp = grp[grp["valid"]] if "valid" in grp.columns else grp
+            if "valid" in grp.columns:
+                valid_mask = grp["valid"].fillna(False).astype(bool)
+                valid_grp = grp[valid_mask]
+            else:
+                valid_grp = grp
             if valid_grp.empty or "finesse" not in valid_grp.columns:
                 mean_ld = 0.0
                 best_ld = 0.0
@@ -2844,6 +2850,7 @@ class StudioWorkspaceManager(QWidget):
 
         self._active_run_dir = run_dir
         self._nsga2_log_offset = 0
+        self._last_hist_csv_sig = None
         self.append_log(f"[NSGA-II] Démarrage run -> {run_dir}")
         self._set_status_message(f"NSGA-II lancé ({run_dir.name})")
         self._set_solver_state("RUNNING", progress=0, message="NSGA-II en cours...")
@@ -2891,11 +2898,22 @@ class StudioWorkspaceManager(QWidget):
                 message=f"Gén {pm['gen']}/{pm['n_gen']} | Valides: {pm['n_valid']}",
             )
             hist_csv = run_dir / "history.csv"
-            if hist_csv.is_file():
-                try:
-                    self._sync_analytics_from_history(pd.read_csv(hist_csv))
-                except Exception:
-                    pass
+            try:
+                st = hist_csv.stat()
+            except OSError:
+                st = None
+            if st is not None and st.st_size > 0:
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                if sig != self._last_hist_csv_sig:
+                    try:
+                        hist_df = read_history_csv(
+                            hist_csv,
+                            usecols=lambda col: col in {"gen", "valid", "finesse"},
+                        )
+                        self._sync_analytics_from_history(hist_df)
+                        self._last_hist_csv_sig = sig
+                    except Exception:
+                        pass
 
         log_file = run_dir / "log.txt"
         if log_file.is_file():
@@ -2924,6 +2942,7 @@ class StudioWorkspaceManager(QWidget):
     def _on_nsga2_finished(self, ok: bool, run_dir: Path, err: str = "") -> None:
         if self._poll_timer.isActive():
             self._poll_timer.stop()
+        self._last_hist_csv_sig = None
         if not ok:
             self._set_solver_state("ERROR", message=f"Erreur : {err[:48]}")
             self._report_error("NSGA-II", err or "Échec du processus d'optimisation")
@@ -2932,7 +2951,7 @@ class StudioWorkspaceManager(QWidget):
         hist_csv = run_dir / "history.csv"
         if hist_csv.is_file():
             try:
-                hist_df = pd.read_csv(hist_csv)
+                hist_df = read_history_csv(hist_csv)
                 analysis = load_run_analysis(run_dir, hist_df)
                 self._sync_analytics_from_history(hist_df)
 
@@ -2986,7 +3005,7 @@ class StudioWorkspaceManager(QWidget):
             return []
         run_dir = completed[0]
         try:
-            hist_df = pd.read_csv(run_dir / "history.csv")
+            hist_df = read_history_csv(run_dir / "history.csv")
             analysis = load_run_analysis(run_dir, hist_df)
             self._sync_analytics_from_history(hist_df)
             front_df = analysis["front"]

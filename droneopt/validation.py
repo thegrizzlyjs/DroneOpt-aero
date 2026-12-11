@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from .config import JobConfig, decode, keys_for, planform
-from .structure import converge_mass
+from .structure import compute_base_wing_mass, converge_mass
 
 CN_BETA_WARNING_THRESHOLD = 0.001
 
@@ -235,6 +235,31 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
         result["status"] = "not_enabled"
         return result
 
+    if inventory.uses_detailed_inventory:
+        mass = compute_base_wing_mass(plan, job.mission, mass_breakdown=inventory)
+        provisional = any(item.provisional for item in inventory.components())
+        cg_error_mac = abs(mass.x_cg - cg_trim_x_m) / float(plan["mac"])
+        return {
+            **result,
+            "mode": "detailed",
+            "status": "provisional_estimate" if provisional else "measured_hardware",
+            "source_is_provisional": provisional,
+            "category_totals_kg": inventory.category_totals_kg(),
+            "estimated_total_mass_kg": mass.total_mass,
+            "optimization_mass_kg": design_mass_kg,
+            "mass_difference_kg": mass.total_mass - design_mass_kg,
+            "physical_cg_x_m": mass.x_cg,
+            "physical_cg_y_m": mass.y_cg,
+            "physical_cg_z_m": mass.z_cg,
+            "trim_cg_x_m": cg_trim_x_m,
+            "cg_error_mac": cg_error_mac,
+            "cg_aligned": cg_error_mac <= job.constraints.cg_tolerance_mac,
+            "inertia_kg_m2": {
+                "Ixx_kg_m2": mass.i_xx, "Iyy_kg_m2": mass.i_yy, "Izz_kg_m2": mass.i_zz,
+                "Ixz_kg_m2": mass.i_xz,
+            },
+        }
+
     winglet_mass = 0.0
     winglet_x = winglet_y = winglet_z = 0.0
     winglet_components = []
@@ -403,8 +428,8 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
         float(plan["x_mac_le"] + 0.15 * plan["mac"]),
         float(plan["x_mac_le"] + 0.30 * plan["mac"]),
     ]
-    if mass_breakdown is None:
-        mass_breakdown = None
+    if mass_breakdown is None and job.mass_breakdown.uses_detailed_inventory:
+        mass_breakdown = {"components": mass_inventory["components"]}
 
     return {
         "engine": "AeroSandbox VortexLatticeMethod",
@@ -616,7 +641,7 @@ def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray
     import pandas as pd
 
     job = JobConfig.from_json(str(run_dir / "job.json"))
-    history = pd.read_csv(run_dir / "history.csv")
+    history = pd.read_csv(run_dir / "history.csv", low_memory=False, memory_map=False)
     candidates = history[history["valid"].astype(bool)]
     if "feasible" in candidates:
         feasible = candidates[candidates["feasible"].astype(bool)]
@@ -636,6 +661,7 @@ def _markdown_report(report: dict) -> str:
     sensitivity = report["sensitivity"]
     winglets = report.get("winglets", {})
     mass_inventory = report.get("mass_inventory", {"enabled": False})
+    detailed_inventory = mass_inventory.get("mode") == "detailed"
     cn_beta = stability["cn_beta_per_rad"]
     is_fragile = bool(
         stability["cn_beta_warning"]
@@ -709,6 +735,9 @@ def _markdown_report(report: dict) -> str:
         "## Inventaire massique configuré",
         "",
         (
+            f"- Masse installée d’après la nomenclature : "
+            f"{mass_inventory['estimated_total_mass_kg']:.3f} kg."
+            if detailed_inventory else
             f"- Statut : **{mass_inventory['status']}**; masse des composants listés "
             f"{sum(row['mass_kg'] for row in mass_inventory['components']):.3f} kg, "
             f"structure calculée {mass_inventory['structure_mass_kg']:.3f} kg, "
@@ -718,6 +747,10 @@ def _markdown_report(report: dict) -> str:
             "- Aucun inventaire configuré dans le job."
         ),
         (
+            f"- CG physique (X, Y, Z) : ({mass_inventory['physical_cg_x_m']:.5f}, "
+            f"{mass_inventory['physical_cg_y_m']:.5f}, {mass_inventory['physical_cg_z_m']:.5f}) m. "
+            f"Écart du CG de trim : {mass_inventory['cg_error_mac']:.1%} CMA."
+            if detailed_inventory else
             f"- CG physique estimé : x={mass_inventory['physical_cg_x_m']:.5f} m; "
             f"CG trim indépendant : x={mass_inventory['trim_cg_x_m']:.5f} m; "
             f"écart={mass_inventory['cg_error_mac']:.1%} CMA. "

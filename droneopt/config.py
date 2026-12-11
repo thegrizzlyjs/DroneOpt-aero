@@ -630,6 +630,59 @@ class MassComponent:
         self.z_m = new_z
 
 
+MASS_INVENTORY_CATEGORIES = {
+    "airframe": "Cellule",
+    "controls": "Commandes",
+    "electric_propulsion": "Propulsion électrique",
+    "power": "Alimentation",
+    "avionics": "Électronique embarquée",
+    "wiring": "Câblage",
+    "landing_protection": "Atterrissage et protection",
+    "civil_payload": "Charge utile civile",
+    "assembly_finish": "Assemblage et finition",
+    "variable": "Éléments variables",
+}
+
+
+@dataclass(frozen=True)
+class MassInventoryItem:
+    """A lot of identical parts represented at their common center of mass."""
+
+    category: str
+    name: str
+    unit_mass_kg: float
+    x_m: float
+    y_m: float = 0.0
+    z_m: float = 0.0
+    quantity: int = 1
+    installed: bool = True
+    provisional: bool = True
+
+    def __post_init__(self) -> None:
+        """Reject unknown categories and invalid quantities or physical values."""
+        if not isinstance(self.category, str) or self.category not in MASS_INVENTORY_CATEGORIES:
+            raise ValueError(f"Ensemble massique inconnu : {self.category!r}")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Le nom du composant est obligatoire.")
+        if type(self.quantity) is not int or self.quantity < 1:
+            raise ValueError("La quantité doit être un entier positif.")
+        if not isinstance(self.installed, bool) or not isinstance(self.provisional, bool):
+            raise ValueError("Les états installé et estimé doivent être booléens.")
+        mass = _require_positive(self.unit_mass_kg, "Masse unitaire")
+        try:
+            _require_positive(mass * self.quantity, "Masse du lot")
+        except OverflowError as exc:
+            raise ValueError("Masse du lot hors limites numériques.") from exc
+        object.__setattr__(self, "unit_mass_kg", mass)
+        for axis in ("x_m", "y_m", "z_m"):
+            object.__setattr__(self, axis, _require_finite(getattr(self, axis), axis))
+
+    @property
+    def mass_kg(self) -> float:
+        """Return the combined mass of the lot in kilograms."""
+        return self.unit_mass_kg * self.quantity
+
+
 @dataclass
 class BatteryComponent(MassComponent):
     """Battery mass properties and installation envelope."""
@@ -775,12 +828,21 @@ class MassBreakdown:
     propeller_mass: float = 0.0
     motor_mass: float = 0.0
     esc_mass: float = 0.0
+    detailed: bool = False
+    items: list[MassInventoryItem] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
         """Validate inventory structure, component types, and battery/structure bounds."""
+        if not isinstance(self.detailed, bool):
+            raise ValueError("Le mode détaillé doit être booléen.")
+        if any(not isinstance(item, MassInventoryItem) for item in self.items):
+            raise ValueError("Chaque ligne doit être un composant d’inventaire détaillé.")
+        if self.detailed:
+            total = sum(item.mass_kg for item in self.items if item.installed)
+            _require_positive(total, "Masse totale installée de l’inventaire détaillé")
         if not isinstance(self.battery, BatteryComponent):
             raise ValueError("La batterie doit être une instance de BatteryComponent.")
         if self.battery_bay is not None:
@@ -817,12 +879,27 @@ class MassBreakdown:
         if travel_lo > travel_hi:
             raise ValueError("La plage utile du centre batterie dans sa baie est vide (x_min > x_max).")
 
+    @property
+    def uses_detailed_inventory(self) -> bool:
+        """Return whether the installed items define the aircraft mass."""
+        return self.enabled and self.detailed
+
+    def category_totals_kg(self) -> dict[str, float]:
+        """Sum installed masses by category."""
+        totals = dict.fromkeys(MASS_INVENTORY_CATEGORIES, 0.0)
+        for item in self.items:
+            if item.installed:
+                totals[item.category] += item.mass_kg
+        return totals
+
     def non_battery_components(self) -> list[MassComponent]:
         """Return all fixed-position non-structural components excluding the battery."""
         return [self.motor, self.esc, self.receiver, *self.servos, self.other]
 
-    def components(self) -> list[MassComponent]:
-        """Return all non-structural components."""
+    def components(self) -> list[MassComponent | MassInventoryItem]:
+        """Return the installed detailed items or historical component list."""
+        if self.uses_detailed_inventory:
+            return [item for item in self.items if item.installed]
         return [self.battery, *self.non_battery_components()]
 
     def battery_travel_bounds_m(self) -> tuple[float, float]:
@@ -951,6 +1028,12 @@ class MassBreakdown:
                     "Z (m)": component.z_m,
                 }
             )
+            if isinstance(component, MassInventoryItem):
+                rows[-1].update(
+                    Ensemble=MASS_INVENTORY_CATEGORIES[component.category],
+                    Quantité=component.quantity,
+                    Estimé=component.provisional,
+                )
         return rows
 
     @staticmethod
@@ -965,7 +1048,13 @@ class MassBreakdown:
             return data[fr_key] if fr_key in data else data.get(en_key)
 
         provisional = bool(data.get("source_is_provisional", False))
+        detailed = data.get("detailed", False)
+        items = [MassInventoryItem(**item) for item in data.get("items", [])]
         bay_raw = pick("baie_batterie", "battery_bay")
+        if detailed and bay_raw is None:
+            return MassBreakdown(
+                enabled=True, detailed=detailed, items=items, hardware_config_path=source_path
+            )
         if not isinstance(bay_raw, dict):
             raise ValueError("La configuration matériel doit définir 'baie_batterie' (x_min_m, x_max_m, width_m, height_m).")
         bay = BatteryBay(
@@ -1075,6 +1164,8 @@ class MassBreakdown:
             manual_wing_structure_cg_x_m=manual_x,
             manual_wing_structure_cg_y_m=manual_y,
             manual_wing_structure_cg_z_m=manual_z,
+            detailed=detailed,
+            items=items,
         )
 
     @staticmethod
@@ -1104,6 +1195,8 @@ class MassBreakdown:
 
         return {
             "schema_version": 1,
+            "detailed": self.uses_detailed_inventory,
+            "items": [asdict(item) for item in self.items],
             "source_is_provisional": bool(self.source_is_provisional),
             "cg_tolerance_mac": float(cg_tolerance_mac),
             "baie_batterie": {
@@ -1147,10 +1240,13 @@ class MassBreakdown:
 
     def update_from_rows(self, rows: list[dict[str, Any]]) -> None:
         """Validate and apply edited tabular rows to the non-structural components."""
+        if self.uses_detailed_inventory:
+            raise ValueError("Modifiez les lignes dans l’éditeur d’inventaire détaillé.")
         comps = self.components()
         if len(rows) != len(comps):
             raise ValueError(f"Attendu {len(comps)} composants, reçu {len(rows)}.")
         for component, row in zip(comps, rows):
+            assert isinstance(component, MassComponent)
             component.update(
                 mass_kg=float(row["Masse (kg)"]),
                 x_m=float(row["X (m)"]),
@@ -1159,11 +1255,15 @@ class MassBreakdown:
             )
 
     def fixed_mass_kg(self) -> float:
+        """Return the installed inventory mass in kilograms."""
         return float(sum(component.mass_kg for component in self.components()))
 
     def fixed_cg(self) -> tuple[float, float, float]:
+        """Return the installed inventory center in the aircraft coordinate system."""
         components = self.components()
         mass = self.fixed_mass_kg()
+        if mass <= 0.0 or not np.isfinite(mass):
+            raise ValueError("La masse totale de l’inventaire doit être positive et finie.")
         return (
             float(sum(component.mass_kg * component.x_m for component in components) / mass),
             float(sum(component.mass_kg * component.y_m for component in components) / mass),
@@ -2467,13 +2567,14 @@ class JobConfig:
     ) -> None:
         """Apply a validated external hardware inventory to this job configuration."""
         breakdown = MassBreakdown.from_hardware_dict(data, source_path=source_path)
-        self.mass_breakdown = breakdown
-        self.mission.fixed_mass_kg = breakdown.fixed_mass_kg()
-        self.constraints.check_physical_cg = True
         if "cg_tolerance_mac" in data:
             self.constraints.cg_tolerance_mac = _require_positive(
                 data["cg_tolerance_mac"], "cg_tolerance_mac"
             )
+        self.mass_breakdown = breakdown
+        if not breakdown.uses_detailed_inventory:
+            self.mission.fixed_mass_kg = breakdown.fixed_mass_kg()
+        self.constraints.check_physical_cg = True
 
     def load_hardware_json(self, path: str | Path) -> None:
         """Load an external hardware JSON file and synchronize mission/constraints."""
@@ -2613,6 +2714,7 @@ class JobConfig:
                 servo if isinstance(servo, MassComponent) else MassComponent(**servo)
                 for servo in data.get("servos", MassBreakdown().servos)
             ]
+            data["items"] = [MassInventoryItem(**item) for item in data.get("items", [])]
             names = {f.name for f in fields(MassBreakdown)}
             return MassBreakdown(**{k: v for k, v in data.items() if k in names})
 

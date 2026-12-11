@@ -263,6 +263,20 @@ def compute_base_wing_mass(
     pf = _resolve_planform(wing_geom)
     mission_obj = mission or Mission()
 
+    if mass_breakdown is not None and mass_breakdown.uses_detailed_inventory:
+        mass = mass_breakdown.fixed_mass_kg()
+        cg = mass_breakdown.fixed_cg()
+        inertia = mass_breakdown.compute_inertia(
+            cg_m=cg, structure_mass_kg=0.0, structure_cg_m=cg
+        )
+        totals = mass_breakdown.category_totals_kg()
+        return AircraftMassBreakdown(
+            total_mass=mass, wing_mass=0.0, payload_mass=totals["civil_payload"],
+            fin_mass=0.0, x_cg=cg[0], y_cg=cg[1], z_cg=cg[2],
+            i_xx=inertia.Ixx_kg_m2, i_yy=inertia.Iyy_kg_m2,
+            i_zz=inertia.Izz_kg_m2, i_xz=inertia.Ixz_kg_m2,
+        )
+
     if mass_breakdown is not None and mass_breakdown.enabled:
         payload_mass = float(mass_breakdown.fixed_mass_kg())
         px, py, pz = mass_breakdown.fixed_cg()
@@ -445,6 +459,8 @@ def compute_mass_breakdown(
         payload_z_cg_m=payload_z_cg_m,
         mass_breakdown=mass_breakdown,
     )
+    if mass_breakdown is not None and mass_breakdown.uses_detailed_inventory:
+        return base
 
     prop_cfg = propeller if propeller is not None else propeller_config
     tail_cfg = tail if tail is not None else tail_config

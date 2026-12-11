@@ -29,6 +29,10 @@ def _normalize_record(data: Any) -> dict[str, Any]:
     """Wrap unversioned DroneOpt data while preserving its original fields."""
     if not isinstance(data, dict):
         raise ValueError("La fiche doit contenir un objet.")
+    if data.get("schema_version") == 1 and (
+        "baie_batterie" in data or "battery_bay" in data or data.get("detailed") is True
+    ):
+        return {"kind": "hardware", "project": data}
     if data.get("schema_version", "2.0") != "2.0":
         raise ValueError("Version de fiche non prise en charge.")
     structured_fields = {"kind", "aircraft", "motor", "records", "performance", "blade", "airfoil", "project"}
