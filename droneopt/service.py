@@ -127,12 +127,9 @@ METRIC_LABELS: dict[str, tuple[str, str, int]] = {
 # --------------------------------------------------------------------------- #
 # Configuration & inventaire massique
 # --------------------------------------------------------------------------- #
-def import_job_config_bytes(raw_bytes: bytes) -> JobConfig:
-    """Decode UTF-8 JSON bytes and return a strictly validated JobConfig."""
-    import_data = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(import_data, dict):
-        raise ValueError("Le fichier JSON doit contenir un objet de configuration.")
-    return JobConfig.from_dict(import_data)
+def import_job_config_bytes(raw_bytes: bytes, filename: str = "project.json") -> JobConfig:
+    """Import a UTF-8 project through the shared JSON/YAML ingestion pipeline."""
+    return JobConfig.from_project_bytes(raw_bytes, filename)
 
 
 def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
@@ -162,8 +159,8 @@ def apply_mass_inventory_rows(job: JobConfig, rows: list[dict[str, Any]]) -> str
 
 
 def load_hardware_config_file(job: JobConfig, path: Path) -> None:
-    """Load an external hardware JSON file into job."""
-    job.load_hardware_json(path)
+    """Load a legacy or versioned hardware inventory."""
+    import_hardware_config_bytes(job, path.read_bytes(), path.name)
 
 
 def import_hardware_config_bytes(
@@ -171,9 +168,14 @@ def import_hardware_config_bytes(
     raw_bytes: bytes,
     source_name: str = DEFAULT_HARDWARE_CONFIG_NAME,
 ) -> None:
-    """Decode UTF-8 JSON bytes and apply an external hardware configuration to job."""
-    data = json.loads(raw_bytes.decode("utf-8"))
-    job.apply_hardware_dict(data, source_path=source_name)
+    """Apply a validated inventory from a JSON or YAML datasheet."""
+    from .io.datasheet_importer import import_datasheet
+
+    filename = source_name if Path(source_name).suffix else DEFAULT_HARDWARE_CONFIG_NAME
+    spec = import_datasheet(raw_bytes, filename)
+    if spec.draft or spec.project is None or spec.kind not in {"aircraft", "hardware"}:
+        raise ValueError("Le fichier ne contient pas d’inventaire applicable.")
+    job.apply_hardware_dict(spec.project, source_path=source_name)
 
 
 def export_hardware_config_json(job: JobConfig) -> str:

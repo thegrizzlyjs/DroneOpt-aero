@@ -2664,17 +2664,21 @@ class JobConfig:
         )
 
     @staticmethod
+    def from_project_bytes(raw: bytes, filename: str) -> JobConfig:
+        """Import a legacy or normalized project without applying unreviewed drafts."""
+        from .io.datasheet_importer import import_datasheet
+
+        spec = import_datasheet(raw, filename)
+        if spec.draft or spec.kind != "aircraft" or spec.project is None:
+            raise ValueError("Le fichier ne contient pas de projet DroneOpt applicable.")
+        return JobConfig.from_dict(spec.project)
+
+    @staticmethod
     def from_json(path: str) -> JobConfig:
-        """Load a job configuration from a UTF-8 JSON file.
-
-        Args:
-            path: Source file path.
-
-        Returns:
-            A deserialized JobConfig instance.
-        """
-        with open(path, encoding="utf-8") as f:
-            return JobConfig.from_dict(json.load(f))
+        """Load a legacy JSON or normalized JSON/YAML project from disk."""
+        source = Path(path)
+        # Some integrations supply extensionless legacy JSON files.
+        return JobConfig.from_project_bytes(source.read_bytes(), source.name if source.suffix else "project.json")
 
 
 OptimizationConfig = JobConfig

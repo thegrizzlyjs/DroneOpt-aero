@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -68,6 +70,8 @@ from droneopt.desktop.workspace_state import (
 from droneopt.desktop.workspace_state import (
     save_workspace_state as persist_workspace_state,
 )
+from droneopt.io.datasheet_importer import import_datasheet
+from droneopt.io.validators import NormalizedDatasheetSpec, physical_diagnostics
 from droneopt.presets import CIVIL_PRESETS
 from droneopt.selection import rank_pareto_with_cfd
 from droneopt.service import (
@@ -2548,7 +2552,7 @@ class StudioWorkspaceManager(QWidget):
                 self,
                 "Charger un projet DroneOpt",
                 ".",
-                "Projets DroneOpt (*.json);;Tous les fichiers (*)",
+                "Projets et fiches (*.json *.yaml *.yml *.csv *.tsv *.dat *.txt *.pdf);;Tous les fichiers (*)",
             )
             if not picked:
                 return None
@@ -2556,7 +2560,12 @@ class StudioWorkspaceManager(QWidget):
         else:
             target = Path(filepath)
         try:
-            loaded = JobConfig.from_json(str(target))
+            filename = target.name if target.suffix else "project.json"
+            spec = import_datasheet(target.read_bytes(), filename)
+            if spec.draft or spec.kind != "aircraft" or spec.project is None:
+                self._preview_datasheet(target, spec)
+                return None
+            loaded = JobConfig.from_dict(spec.project)
             self._job = loaded
             self._active_design_vector = None
             self.properties_editor.set_job_config(loaded)
@@ -2570,6 +2579,41 @@ class StudioWorkspaceManager(QWidget):
         except Exception as exc:
             self._report_error("Projet", f"Échec chargement {target}: {exc}")
             return None
+
+    def _preview_datasheet(self, path: Path, spec: NormalizedDatasheetSpec) -> None:
+        """Show the normalized mapping and source text before a draft is used."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"{'Brouillon à vérifier' if spec.draft else 'Fiche technique'} — {path.name}")
+        dialog.resize(780, 500)
+        layout = QVBoxLayout(dialog)
+        data = spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+        rows: list[tuple[str, str]] = [("Fidélité", spec.fidelity), ("Type", spec.kind)]
+        for section in ("motor", "aircraft"):
+            rows.extend((f"{section}.{key}", str(value)) for key, value in data.get(section, {}).items())
+        for key in ("performance", "blade", "records"):
+            if key in data:
+                rows.append((key, f"{len(data[key])} lignes"))
+        if spec.airfoil is not None:
+            rows.append(("Profil", f"{spec.airfoil.layout} · {len(spec.airfoil.coordinates)} points"))
+        rows.extend((f"{item.severity} · {item.code}", item.message) for item in physical_diagnostics(spec))
+        table = QTableWidget(len(rows), 2, dialog)
+        table.setHorizontalHeaderLabels(["Champ", "Valeur normalisée ou diagnostic"])
+        for index, (field, value) in enumerate(rows):
+            table.setItem(index, 0, QTableWidgetItem(field))
+            table.setItem(index, 1, QTableWidgetItem(value))
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table)
+        original = spec.unmapped.get("pdf_text")
+        if isinstance(original, str):
+            source = QPlainTextEdit(original, dialog)
+            source.setReadOnly(True)
+            layout.addWidget(source)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=dialog)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def evaluate_vlm(self, *, synchronous: bool = False) -> dict[str, Any] | WorkerRunnable:
         """Evaluate VLM flight point, structural CG/SM, and 2D/3D polars off the UI thread."""
