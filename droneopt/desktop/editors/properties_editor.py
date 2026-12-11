@@ -510,6 +510,10 @@ class PropertiesEditor(QFrame):
         self.combo_jet_subtype.addItems(["micro_turbine", "edf"])
         self.combo_jet_subtype.currentIndexChanged.connect(lambda _i: self._on_jet_subtype_changed())
         self.sec_jet.add_widget(self.combo_jet_subtype)
+        self.chk_edf_momentum = QCheckBox("Modèle EDF à puissance de jet constante")
+        self.chk_edf_momentum.setObjectName("CheckEdfConstantJetPower")
+        self.chk_edf_momentum.toggled.connect(self._on_jet_subtype_changed)
+        self.sec_jet.add_widget(self.chk_edf_momentum)
         self.sec_jet.add_widget(self._make_slider("jet_thrust", "Poussée statique", 18.0, 0.5, 500.0, 0.5, "N"))
         self.sec_jet.add_widget(self._make_slider("jet_inlet_diam", "Diamètre entrée", 0.056, 0.010, 0.40, 0.002, "m", decimals=3))
         self.sec_jet.add_widget(self._make_slider("jet_exhaust_diam", "Diamètre tuyère", 0.042, 0.010, 0.35, 0.002, "m", decimals=3))
@@ -813,6 +817,7 @@ class PropertiesEditor(QFrame):
             self.sec_jet.set_section_enabled(active_mode == "jet")
             if self.combo_jet_subtype.findText(jet.subtype) >= 0:
                 self.combo_jet_subtype.setCurrentText(jet.subtype)
+            self.chk_edf_momentum.setChecked(jet.edf_constant_jet_power)
             self.sliders["jet_thrust"].set_value_silent(jet.thrust_static_n)
             self.sliders["jet_inlet_diam"].set_value_silent(jet.inlet_diameter_m)
             self.sliders["jet_exhaust_diam"].set_value_silent(jet.exhaust_diameter_m)
@@ -1078,6 +1083,7 @@ class PropertiesEditor(QFrame):
         self.sec_prop.setVisible(mode == "propeller")
         self.sec_jet.setVisible(mode == "jet")
         is_edf = self.combo_jet_subtype.currentText() == "edf"
+        self.chk_edf_momentum.setVisible(is_edf)
         self.sliders["jet_edf_efficiency"].setVisible(is_edf)
         self.sliders["jet_tsfc"].setVisible(not is_edf)
         self.sliders["jet_fuel_mass"].setVisible(not is_edf)
@@ -1396,6 +1402,8 @@ class PropertiesEditor(QFrame):
         job.jet = JetConfig(
             enabled=(prop_mode == "jet"),
             subtype=jet_sub,
+            edf_constant_jet_power=self.chk_edf_momentum.isChecked(),
+            exhaust_velocity_ms=job.jet.exhaust_velocity_ms,
             thrust_static_n=float(self.sliders["jet_thrust"].value),
             exhaust_diameter_m=float(self.sliders["jet_exhaust_diam"].value),
             inlet_diameter_m=float(self.sliders["jet_inlet_diam"].value),

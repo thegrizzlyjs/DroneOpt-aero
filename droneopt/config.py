@@ -11,6 +11,7 @@ from typing import Any, Literal
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
+from .propulsion import constant_power_edf, edf_jet_power_for_thrust
 from .tail_design import AfterbodyTailConfig
 
 # Stations d'envergure (fraction de la demi-envergure) où la géométrie est définie.
@@ -2082,6 +2083,7 @@ class JetConfig:
     z_offset_m: float = 0.045
     thrust_tilt_deg: float = 0.0
     altitude_lapse_exp: float = 0.70
+    edf_constant_jet_power: bool = False
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
@@ -2163,8 +2165,39 @@ class JetConfig:
         v_inf = _require_non_negative(v_inf_ms, "v_inf_ms")
         return float(self.static_mass_flow_kg_s(rho_air) * v_inf)
 
-    def available_thrust_n(self, v_inf_ms: float, rho_air: float = RHO_SEA_LEVEL_ISA) -> float:
-        """Return net available thrust T_net(V_inf, rho) = mdot(rho) * max(0, V_e - V_inf) in N."""
+    @property
+    def uses_edf_momentum(self) -> bool:
+        """Indicate whether this EDF uses the constant kinetic power model."""
+        return self.subtype == "edf" and self.edf_constant_jet_power
+
+    def _edf_effective_exit_area_m2(self) -> float:
+        """Calibrate the effective flow area from sea-level static thrust and exit speed."""
+        exit_speed = self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
+        return self.thrust_static_n / (RHO_SEA_LEVEL_ISA * exit_speed**2)
+
+    def edf_electric_power_w(self, thrust_n: float, speed_ms: float, rho_air: float = RHO_SEA_LEVEL_ISA) -> float:
+        """Return EDF electrical power at a requested net axial thrust."""
+        if self.uses_edf_momentum:
+            jet_power = edf_jet_power_for_thrust(thrust_n, speed_ms, rho_air, self._edf_effective_exit_area_m2())
+        else:
+            jet_power = thrust_n * speed_ms
+        return jet_power / self.edf_efficiency
+
+    def available_thrust_n(
+        self,
+        v_inf_ms: float,
+        rho_air: float = RHO_SEA_LEVEL_ISA,
+        *,
+        edf_power_limit_w: float | None = None,
+    ) -> float:
+        """Return net axial thrust, subject to the optional EDF electrical budget."""
+        if self.uses_edf_momentum:
+            jet_power = 0.5 * self.thrust_static_n * self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
+            if edf_power_limit_w is not None:
+                limit = _require_non_negative(edf_power_limit_w, "edf_power_limit_w")
+                jet_power = min(jet_power, limit * self.edf_efficiency)
+            point = constant_power_edf(v_inf_ms, rho_air, self._edf_effective_exit_area_m2(), jet_power)
+            return point.thrust_n
         v_inf = _require_non_negative(v_inf_ms, "v_inf_ms")
         v_e = self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
         mdot = self.static_mass_flow_kg_s(rho_air)

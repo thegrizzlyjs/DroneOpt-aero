@@ -143,7 +143,7 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
             tilt_cos = max(0.1, float(np.cos(np.radians(jet_cfg.thrust_tilt_deg))))
             if jet_cfg.subtype == "micro_turbine":
                 return drag / tilt_cos
-            return drag * V / (float(jet_cfg.edf_efficiency) * tilt_cos) + mission.p_avionics_w
+            return jet_cfg.edf_electric_power_w(drag / tilt_cos, V, rho) + mission.p_avionics_w
         if prop_cfg is not None:
             perf = propeller_momentum_performance(prop_cfg, drag, V, rho)
             tilt_cos = max(0.1, float(np.cos(np.radians(prop_cfg.thrust_tilt_deg))))
@@ -204,7 +204,12 @@ def vmax_estimate(
         cd = profile_cd0(plan, mission, V, fins=fins, tail=tail, jet=jet) + CD_i_factor * CL**2
         drag = q * plan["S"] * cd
         tilt_cos = max(0.1, float(np.cos(np.radians(jet.thrust_tilt_deg))))
-        t_avail = np.array([jet.available_thrust_n(float(v), rho) * tilt_cos for v in V], dtype=float)
+        if jet.uses_edf_momentum:
+            electric_budget = max(0.0, mission.p_max_elec_w - mission.p_avionics_w)
+            t_avail = np.array([jet.available_thrust_n(float(v), rho, edf_power_limit_w=electric_budget) for v in V])
+            t_avail *= tilt_cos
+        else:
+            t_avail = np.array([jet.available_thrust_n(float(v), rho) * tilt_cos for v in V], dtype=float)
         ok = drag <= t_avail
         if not ok[0]:
             return float(mission.v_cruise * 0.999)
@@ -343,7 +348,7 @@ def _propulsion_rate_and_endurance(
                 opt_rate = float(mdot_f)
             return opt_rate, power_w, endurance_min
 
-        power_w = float(drag_n * speed_ms / (float(jet_cfg.edf_efficiency) * tilt_cos) + mission.p_avionics_w)
+        power_w = jet_cfg.edf_electric_power_w(drag_n / tilt_cos, speed_ms, rho_air) + mission.p_avionics_w
         endurance_min = float(60.0 * mission.battery_wh * mission.battery_usable / max(power_w, 1e-9))
         return power_w, power_w, endurance_min
 
@@ -394,6 +399,8 @@ def evaluate_design(x, job: JobConfig) -> dict:
 
         if prop_active:
             validate_propeller_clearance(job.propeller, tail=tail_cfg)
+            if job.propeller.x_clearance_m < 0.15 * float(plan.c[0]):
+                m["warnings"].append("Risque de bruit hélice : dégagement inférieur à 15 % de la corde locale.")
 
         mass_breakdown = job.mass_breakdown
         mass_inventory_enabled = mass_breakdown.enabled

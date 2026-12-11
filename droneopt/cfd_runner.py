@@ -1465,7 +1465,12 @@ def _render_su2_config(
             a_disk = math.pi * ((0.5 * float(prop_cfg.diameter_m)) ** 2 - (0.5 * float(prop_cfg.hub_diameter_m)) ** 2)
             thrust_n = dp_pa * max(1e-6, a_disk)
 
-            if eff_type == "VARIABLES_JUMP":
+            disk_data = ""
+            if eff_type == "VARIABLE_LOAD":
+                jump_line = ""
+                disk_data = "SYSTEM_MEASUREMENTS= SI\nACTDISK_FILENAME= ActuatorDisk.dat\n"
+                disk_tuple = "( actdisk_inlet, actdisk_outlet, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 )"
+            elif eff_type == "VARIABLES_JUMP":
                 if jump_mode == "RATIO":
                     pt_ratio = max(1.0, (float(bc.p_inf_pa) + dp_pa) / max(1000.0, float(bc.p_inf_pa)))
                     jump_line = "ACTDISK_JUMP= RATIO\n"
@@ -1485,7 +1490,7 @@ def _render_su2_config(
                 f"\n% Disque actuateur helice (ACTDISK_TYPE= {eff_type}, DELTA_P_PA= {dp_pa:.6f})\n"
                 f"ACTDISK_DOUBLE_SURFACE= YES\n"
                 f"ACTDISK_TYPE= {eff_type}\n"
-                f"{jump_line}"
+                f"{jump_line}{disk_data}"
                 f"MARKER_ACTDISK= {disk_tuple}\n"
             )
     elif marker_set is not None:
