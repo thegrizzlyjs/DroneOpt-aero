@@ -1,17 +1,21 @@
 """Pipeline and AeroSandbox integration tests: python -m pytest tests -q."""
-import os, sys, tempfile
+import sys
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.dirname(__file__))
+_TEST_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_TEST_DIR.parent))
+sys.path.insert(0, str(_TEST_DIR))
 
-from droneopt.config import JobConfig, WingletConfig, default_vector, decode, planform, N_VAR, OBJECTIVES
-from droneopt.structure import converge_mass
-from droneopt.aero import profile_cd0, stall_estimate, isa
-from droneopt.evaluate import evaluate_design, min_power_speed, N_CONS, constraint_vector
+from droneopt.aero import isa, profile_cd0, stall_estimate
+from droneopt.config import JobConfig, WingletConfig, decode, default_vector, planform
+from droneopt.evaluate import N_CONS, constraint_vector, evaluate_design, min_power_speed
 from droneopt.geometry import airfoil_coordinates, wing_triangles, write_stl
-from droneopt.selection import pareto_mask, rank_designs, pareto_front
+from droneopt.selection import pareto_mask, rank_designs
+from droneopt.structure import converge_mass
 
 
 def test_planform_matches_trapezoid():
@@ -321,12 +325,12 @@ def test_min_power_speed_respects_required_stall_margin():
     mass, _ = converge_mass(plan, job.mission)
     CL_cruise = (mass * job.mission.g) / (0.5 * isa(job.mission.altitude_m)[0] * job.mission.v_cruise**2 * plan["S"])
     speed = min_power_speed(
-        dict(
-            plan=plan,
-            W=mass * job.mission.g,
-            CD_i_factor=result["CDi"] / CL_cruise**2,
-            vstall_ms=result["vstall_ms"],
-        ),
+        {
+            "plan": plan,
+            "W": mass * job.mission.g,
+            "CD_i_factor": result["CDi"] / CL_cruise**2,
+            "vstall_ms": result["vstall_ms"],
+        },
         job,
     )
     assert speed >= result["vstall_ms"] * job.constraints.stall_margin - 1e-6
@@ -344,12 +348,12 @@ def test_pareto_and_ranking():
     """Verify Pareto masking and objective-preference ranking behavior."""
     F = np.array([[1, 5], [2, 4], [3, 3], [3, 5], [5, 1]], float)
     assert pareto_mask(F).tolist() == [True, True, True, False, True]
-    df = pd.DataFrame(dict(endurance_min=[60, 50, 40], static_margin_pct=[6, 10, 14],
-                           vmax_ms=[25, 25, 25], vstall_ms=[8, 8, 8], feasible=True))
+    df = pd.DataFrame({"endurance_min": [60, 50, 40], "static_margin_pct": [6, 10, 14],
+                           "vmax_ms": [25, 25, 25], "vstall_ms": [8, 8, 8], "feasible": True})
     objs = ["endurance", "stability"]
-    top = rank_designs(df, objs, dict(endurance=10, stability=0.1)).iloc[0]
+    top = rank_designs(df, objs, {"endurance": 10, "stability": 0.1}).iloc[0]
     assert top["endurance_min"] == 60
-    top = rank_designs(df, objs, dict(endurance=0.1, stability=10)).iloc[0]
+    top = rank_designs(df, objs, {"endurance": 0.1, "stability": 10}).iloc[0]
     assert top["static_margin_pct"] == 14
 
 
@@ -364,8 +368,9 @@ def test_stl_is_closed_manifold():
             edges[e] = edges.get(e, 0) + 1
     assert set(edges.values()) == {2}, set(edges.values())
     with tempfile.TemporaryDirectory() as d:
-        write_stl(os.path.join(d, "a.stl"), tris)
-        assert os.path.getsize(os.path.join(d, "a.stl")) == 84 + 50 * len(tris)
+        stl_file = Path(d) / "a.stl"
+        write_stl(str(stl_file), tris)
+        assert stl_file.stat().st_size == 84 + 50 * len(tris)
 
 
 def test_airfoil_has_reflex():
@@ -373,7 +378,8 @@ def test_airfoil_has_reflex():
     c = airfoil_coordinates(0.0, 0.02, 0.12, n=121)
     n = (len(c) + 1) // 2
     up, lo = c[:n][::-1], c[n - 1:]          # extrados LE->TE, intrados LE->TE
-    yc = lambda xq: 0.5 * (np.interp(xq, up[:, 0], up[:, 1]) + np.interp(xq, lo[:, 0], lo[:, 1]))
+    def yc(xq):
+        return 0.5 * (np.interp(xq, up[:, 0], up[:, 1]) + np.interp(xq, lo[:, 0], lo[:, 1]))
     assert yc(0.7) < -0.002                  # creux de la ligne de cambrure...
     assert yc(0.99) > yc(0.9)                # ...qui remonte vers le bord de fuite : réflexe
 

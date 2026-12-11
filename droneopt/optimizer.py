@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .config import JobConfig, keys_for
-from .evaluate import evaluate_design, N_CONS, METRIC_KEYS
+from .evaluate import METRIC_KEYS, N_CONS, PENALTY, evaluate_design
 
 _STATE: dict = {}
 
@@ -39,6 +39,25 @@ def _eval_row(x: np.ndarray) -> dict:
     return evaluate_design(x, _STATE["job"])
 
 
+def _atomic_replace_temp(tmp: Path, path: Path) -> None:
+    """Atomically move *tmp* over *path*, retrying transient locks and cleaning up on failure."""
+    try:
+        for attempt in range(10):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.015)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _write_json(path: Path, data: dict) -> None:
     """Atomically write a JSON progress file through a temporary path.
 
@@ -46,9 +65,28 @@ def _write_json(path: Path, data: dict) -> None:
         path: Final JSON path.
         data: JSON-serializable dictionary.
     """
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
-    tmp.replace(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    _atomic_replace_temp(tmp, path)
+
+
+def _write_csv(path: Path, df: pd.DataFrame) -> None:
+    """Atomically write a CSV file through a temporary path so readers never see truncation.
+
+    Args:
+        path: Final CSV path.
+        df: DataFrame to serialize.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    try:
+        df.to_csv(tmp, index=False)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _atomic_replace_temp(tmp, path)
 
 
 def latin_hypercube(n: int, lo: np.ndarray, hi: np.ndarray, seed: int) -> np.ndarray:
@@ -99,13 +137,57 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
     lo, hi, x0, frozen = job.lower(), job.upper(), job.start(), job.frozen()
     free = np.where(~frozen & (hi > lo))[0]
     template = x0.astype(float)          # variables figées : valeur de départ
-    n_workers = job.algo.n_workers or max(1, (os.cpu_count() or 2) - 1)
+    n_workers = int(job.algo.n_workers) if job.algo.n_workers > 0 else max(1, (os.cpu_count() or 2) - 1)
     t_start = time.time()
     history: list[dict] = []
     state = {"gen": 0, "evals": 0}
+    job_eval = JobConfig.from_dict(job.to_dict())
 
-    ctx = mp.get_context("spawn")
-    pool = ctx.Pool(n_workers, initializer=_init_worker, initargs=(job.to_dict(),))
+    def _record_batch(full: np.ndarray, results: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+        """Convert evaluation dicts to finite pymoo F/G arrays and append history rows."""
+        F_raw = np.asarray([r["F"] for r in results], dtype=float)
+        G_raw = np.asarray([r["g"] for r in results], dtype=float)
+        F = np.nan_to_num(F_raw, nan=PENALTY, posinf=PENALTY, neginf=PENALTY)
+        G = np.nan_to_num(G_raw, nan=PENALTY, posinf=PENALTY, neginf=PENALTY)
+        for x, r, g_row in zip(full, results, G):
+            row = {k: float(v) for k, v in zip(var_keys, x)}
+            row.update({k: r[k] for k in METRIC_KEYS})
+            row.update(
+                valid=bool(r["valid"]),
+                feasible=bool(r["feasible"] and np.all(g_row <= 1e-9)),
+                gen=state["gen"],
+                gmax=float(np.max(g_row)),
+                error=r["error"],
+            )
+            history.append(row)
+        state["evals"] += len(full)
+        return F, G
+
+    if len(free) == 0:
+        res_single = evaluate_design(template, job_eval)
+        _record_batch(template.reshape(1, -1), [res_single])
+        df = pd.DataFrame(history)
+        _write_csv(outdir / "history.csv", df)
+        _write_json(
+            progress_path,
+            {
+                "status": "done",
+                "gen": 1,
+                "n_gen": 1,
+                "evals": 1,
+                "feasible_in_pop": int(df["feasible"].sum()),
+                "pop": 1,
+                "elapsed_s": time.time() - t_start,
+                "n_valid": int(df["valid"].sum()),
+                "n_feasible": int(df["feasible"].sum()),
+            },
+        )
+        return
+
+    pool = None
+    if n_workers > 1:
+        ctx = mp.get_context("spawn")
+        pool = ctx.Pool(n_workers, initializer=_init_worker, initargs=(job.to_dict(),))
 
     class DroneProblem(Problem):
         """Pymoo problem adapter that evaluates complete aircraft designs."""
@@ -119,17 +201,11 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             """Evaluate a batch, record history, and populate pymoo objective arrays."""
             full = np.tile(template, (len(X), 1))
             full[:, free] = X
-            results = pool.map(_eval_row, list(full), chunksize=max(1, len(full) // (4 * n_workers)))
-            F = np.array([r["F"] for r in results])
-            G = np.array([r["g"] for r in results])
-            for x, r in zip(full, results):
-                row = {k: float(v) for k, v in zip(var_keys, x)}
-                row.update({k: r[k] for k in METRIC_KEYS})
-                row.update(valid=r["valid"], feasible=r["feasible"], gen=state["gen"],
-                           gmax=float(np.max(r["g"])), error=r["error"])
-                history.append(row)
-            state["evals"] += len(full)
-            out["F"], out["G"] = F, G
+            if pool is not None:
+                results = pool.map(_eval_row, list(full), chunksize=max(1, len(full) // (4 * n_workers)))
+            else:
+                results = [evaluate_design(row, job_eval) for row in full]
+            out["F"], out["G"] = _record_batch(full, results)
 
     class Progress(Callback):
         """Pymoo callback that writes progress, history, and stop-request state."""
@@ -140,14 +216,14 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             pop = algorithm.pop
             feas = int(np.sum(pop.get("feasible"))) if pop.get("feasible") is not None else 0
             elapsed = time.time() - t_start
-            _write_json(progress_path, dict(
-                status="running", gen=algorithm.n_gen, n_gen=job.algo.n_gen, evals=state["evals"],
-                feasible_in_pop=feas, pop=len(pop), elapsed_s=elapsed,
-                n_valid=int(sum(h["valid"] for h in history)),
-                n_feasible=int(sum(h["feasible"] for h in history)),
-            ))
+            _write_json(progress_path, {
+                "status": "running", "gen": algorithm.n_gen, "n_gen": job.algo.n_gen, "evals": state["evals"],
+                "feasible_in_pop": feas, "pop": len(pop), "elapsed_s": elapsed,
+                "n_valid": int(sum(h["valid"] for h in history)),
+                "n_feasible": int(sum(h["feasible"] for h in history)),
+            })
             if algorithm.n_gen % 5 == 0:
-                pd.DataFrame(history).to_csv(outdir / "history.csv", index=False)
+                _write_csv(outdir / "history.csv", pd.DataFrame(history))
             limit = job.algo.time_limit_min * 60
             if stop_path.exists() or (limit > 0 and elapsed > limit):
                 algorithm.termination.force_termination = True
@@ -158,20 +234,21 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
         X0 = latin_hypercube(pop, lo[free], hi[free], job.algo.seed)
         X0[0] = x0[free]                                  # le design de départ fait partie de la population initiale
         algo = NSGA2(pop_size=pop, sampling=X0, eliminate_duplicates=True)
-        _write_json(progress_path, dict(status="running", gen=0, n_gen=job.algo.n_gen, evals=0,
-                                        feasible_in_pop=0, pop=pop, elapsed_s=0.0, n_valid=0, n_feasible=0))
+        _write_json(progress_path, {"status": "running", "gen": 0, "n_gen": job.algo.n_gen, "evals": 0,
+                                        "feasible_in_pop": 0, "pop": pop, "elapsed_s": 0.0, "n_valid": 0, "n_feasible": 0})
         minimize(problem, algo, get_termination("n_gen", job.algo.n_gen),
                  seed=job.algo.seed, callback=Progress(), verbose=False)
         status = "stopped" if stop_path.exists() else "done"
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         status = f"error: {type(e).__name__}: {e}"
     finally:
-        pool.close()
-        pool.join()
+        if pool is not None:
+            pool.close()
+            pool.join()
 
     df = pd.DataFrame(history)
-    df.to_csv(outdir / "history.csv", index=False)
-    prev = json.loads(progress_path.read_text()) if progress_path.exists() else {}
+    _write_csv(outdir / "history.csv", df)
+    prev = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {}
     prev.update(status=status, elapsed_s=time.time() - t_start, evals=state["evals"],
                 n_valid=int(df["valid"].sum()) if len(df) else 0,
                 n_feasible=int(df["feasible"].sum()) if len(df) else 0)

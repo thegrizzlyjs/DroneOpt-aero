@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/OFPMOPS.iml" filepath="$PROJECT_DIR$/.idea/OFPMOPS.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/droneopt.iml" filepath="$PROJECT_DIR$/.idea/droneopt.iml" />
     </modules>
   </component>
 </project>

@@ -1,6 +1,8 @@
 """Étalonnage de Mission sur l'aile MH 60 de référence."""
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from .aero import isa, profile_cd0, stall_estimate
@@ -8,8 +10,7 @@ from .config import JobConfig, decode, planform
 from .evaluate import evaluate_design
 from .structure import converge_mass
 
-
-REFERENCE = {
+REFERENCE: dict[str, Any] = {
     "name": "MH 60 flying wing",
     "span_m": 2.00,
     "root_chord_m": 0.45,

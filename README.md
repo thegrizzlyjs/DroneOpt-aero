@@ -1,6 +1,6 @@
 # DroneOpt — optimisation d'aile volante
 
-DroneOpt configure et optimise une aile volante par algorithme multi-objectifs NSGA-II (`pymoo`), avec évaluation aérodynamique VLM (`AeroSandbox`). L'application Streamlit permet de suivre le calcul, comparer les solutions du front de Pareto, examiner la géométrie en 3D et exporter le design retenu.
+DroneOpt configure et optimise une aile volante par algorithme multi-objectifs NSGA-II (`pymoo`), avec évaluation aérodynamique VLM (`AeroSandbox`). Le Studio 3D natif PySide6 permet de suivre le calcul, comparer les solutions du front de Pareto, examiner la géométrie en 3D et exporter le design retenu.
 
 ## Fonctionnalités
 
@@ -23,17 +23,13 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-Lancer l'interface dans un navigateur :
+Lancez le Studio 3D en fenêtre native.
 
 ```bash
-streamlit run app.py
+python -m droneopt
 ```
 
-Sur macOS, le lanceur suivant ouvre aussi l'application dans une fenêtre native :
-
-```bash
-python run_desktop.py
-```
+Le script `python run_desktop.py` ouvre aussi le Studio. Pour installer la prise en charge PDF optionnelle avec uv, utilisez `uv sync --extra pdf`.
 
 ## Parcours conseillé
 
@@ -63,7 +59,7 @@ Remplacez `runs/NOM_DU_RUN` par le dossier du calcul. Le critère peut être `en
 La suite couvre l'interface, les calculs, les exports 3D, la portabilité et le pipeline CFD. Pour les exécutions sans écran (comme dans la CI) :
 
 ```bash
-PYVISTA_OFF_SCREEN=true VTK_SILENT_OUTPUT=1 python -m pytest tests/ -v
+QT_QPA_PLATFORM=offscreen PYVISTA_OFF_SCREEN=true VTK_SILENT_OUTPUT=1 python -m pytest tests/ -v
 ```
 
 La CI exécute également ces tests sous Linux, macOS et Windows avec Python 3.11. Sur Linux, PyVista/Gmsh peuvent nécessiter les bibliothèques système OpenGL/X11 utilisées dans `.github/workflows/ci.yml`.
@@ -72,8 +68,7 @@ La CI exécute également ces tests sous Linux, macOS et Windows avec Python 3.1
 
 | Fichier | Rôle |
 |---|---|
-| `app.py` | Interface Streamlit : projet, optimisation, compromis, 3D/CAO, CFD et export |
-| `run_desktop.py` | Lanceur macOS en fenêtre native |
+| `droneopt/__main__.py`, `run_desktop.py` | Lanceurs du Studio 3D natif |
 | `droneopt/config.py` | Mission, géométrie, paramètres, contraintes, masses, winglets et objectifs |
 | `droneopt/aero.py` | Modèle aérodynamique VLM, traînée de profil et estimation du décrochage |
 | `droneopt/structure.py` | Estimation de masse et dimensionnement simplifié de la structure |
@@ -85,7 +80,6 @@ La CI exécute également ces tests sous Linux, macOS et Windows avec Python 3.1
 | `droneopt/cfd_runner.py` | Préparation, exécution, suivi et lecture des cas CFD |
 | `droneopt/validation.py` | Validation VLM indépendante et analyse de sensibilité |
 | `droneopt/service.py` | Orchestration entre interface, calculs, runs, CFD et exports |
-| `droneopt/plots.py` | Graphiques et tableaux de métriques |
 | `tests/` | Tests unitaires et d'intégration |
 
 ## Hypothèses et limites

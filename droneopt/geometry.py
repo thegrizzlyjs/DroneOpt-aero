@@ -5,7 +5,7 @@ import struct
 
 import numpy as np
 
-from .config import AirfoilProfile, decode, planform, ETA, WingletConfig
+from .config import AirfoilProfile, FinConfig, TailConfig, WingletConfig, decode, planform
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -35,11 +35,79 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     return np.column_stack([X, Y])
 
 
+def build_fin_wing(plan, fins: FinConfig, *, tail: TailConfig | None = None):
+    """Build an AeroSandbox vertical stabilizer wing (single/central or symmetric twin fins)."""
+    import aerosandbox as asb
+
+    fin_airfoil = asb.Airfoil(name=fins.airfoil_name.lower())
+    half_span = float(plan["span"]) / 2.0
+    dx_sweep = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
+    tip_chord = float(fins.resolved_tip_chord_m)
+
+    if fins.is_single:
+        if tail is not None and tail.enabled and tail.mount_fins_on_tail:
+            x_te_center = float(plan["x_le"][0]) + float(plan["c"][0])
+            x_root_le = x_te_center + float(tail.length_m) - float(fins.root_chord_m)
+            z_base = float(tail.z_offset_m) + 0.5 * float(tail.tip_diameter_m)
+        else:
+            x_wing_le = float(np.interp(0.0, plan["y"], plan["x_le"]))
+            c_wing_local = float(np.interp(0.0, plan["y"], plan["c"]))
+            x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+            z_base = 0.0
+        return asb.Wing(
+            name="FinCentral",
+            symmetric=False,
+            xsecs=[
+                asb.WingXSec(
+                    xyz_le=[x_root_le, 0.0, z_base],
+                    chord=float(fins.root_chord_m),
+                    twist=0.0,
+                    airfoil=fin_airfoil,
+                ),
+                asb.WingXSec(
+                    xyz_le=[x_root_le + dx_sweep, 0.0, z_base + float(fins.height_m)],
+                    chord=tip_chord,
+                    twist=0.0,
+                    airfoil=fin_airfoil,
+                ),
+            ],
+        )
+
+    y_wing = float(fins.resolve_y_offset_m(half_span))
+    x_wing_le = float(np.interp(y_wing, plan["y"], plan["x_le"]))
+    c_wing_local = float(np.interp(y_wing, plan["y"], plan["c"]))
+    x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+    cant_rad = float(np.radians(fins.cant_deg))
+    dy_tip = float(fins.height_m) * float(np.sin(cant_rad))
+    dz_tip = float(fins.height_m) * float(np.cos(cant_rad))
+    y_root = max(y_wing, 1e-3) if (y_wing == 0.0 and abs(fins.cant_deg) < 1e-6) else y_wing
+    return asb.Wing(
+        name="FinTwin",
+        symmetric=True,
+        xsecs=[
+            asb.WingXSec(
+                xyz_le=[x_root_le, y_root, 0.0],
+                chord=float(fins.root_chord_m),
+                twist=float(fins.toe_in_deg),
+                airfoil=fin_airfoil,
+            ),
+            asb.WingXSec(
+                xyz_le=[x_root_le + dx_sweep, y_root + dy_tip, dz_tip],
+                chord=tip_chord,
+                twist=float(fins.toe_in_deg),
+                airfoil=fin_airfoil,
+            ),
+        ],
+    )
+
+
 def build_airplane(
     x_vec,
     mission,
     param_mode: str = "smooth",
     winglets: WingletConfig | None = None,
+    fins: FinConfig | None = None,
+    tail: TailConfig | None = None,
 ):
     """Build an AeroSandbox airplane model and return its planform and design.
 
@@ -48,20 +116,23 @@ def build_airplane(
         mission: Mission configuration used for wing thickness.
         param_mode: "smooth" or "legacy" geometry encoding.
         winglets: Optional winglet geometry; omitted to preserve the original airplane.
+        fins: Optional vertical fin geometry; omitted when disabled.
+        tail: Optional rear tail geometry used when mounting single fins on the tail tip.
 
     Returns:
         A tuple of (AeroSandbox airplane, planform dictionary, decoded design).
     """
     import aerosandbox as asb
 
-    d = decode(x_vec, param_mode)
+    d = decode(x_vec, param_mode, mission)
     p = planform(d)
+    twists = d.twist_at(p.y)
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio)
     af = asb.Airfoil(name="custom", coordinates=coords)
     xsecs = [
         asb.WingXSec(xyz_le=[float(p["x_le"][i]), float(p["y"][i]), 0.0],
-                     chord=float(p["c"][i]), twist=float(d["twists"][i]), airfoil=af)
-        for i in range(len(ETA))
+                     chord=float(p["c"][i]), twist=float(twists[i]), airfoil=af)
+        for i in range(len(p.y))
     ]
     wing = asb.Wing(name="Aile", symmetric=True, xsecs=xsecs)
     x_ref = 0.30 * float(p["c"][0])
@@ -96,7 +167,24 @@ def build_airplane(
             ],
         )
         wings.append(winglet)
-    return asb.Airplane(name="aile_volante", wings=wings, xyz_ref=[x_ref, 0.0, 0.0]), p, d
+    if fins is not None and fins.enabled:
+        wings.append(build_fin_wing(p, fins, tail=tail))
+    advanced = tail.afterbody if tail is not None and tail.enabled else None
+    if advanced is not None and tail is not None:
+        origin = np.array([p.c[0], 0., tail.z_offset_m])
+        for root, tip in advanced.panels():
+            if tip[1] < root[1]:
+                root, tip = tip, root
+                chords = [.75*advanced.panel_chord_m, advanced.panel_chord_m]
+            else:
+                chords = [advanced.panel_chord_m, .75*advanced.panel_chord_m]
+            wings.append(asb.Wing(name="Empennage", xsecs=[
+                asb.WingXSec(xyz_le=point+origin, chord=chord, airfoil=asb.Airfoil("naca0010"))
+                for point, chord in zip((root, tip), chords)]))
+    airplane = asb.Airplane(name="aile_volante", wings=wings, xyz_ref=[x_ref, 0.0, 0.0])
+    if advanced is not None:
+        airplane.afterbody_derivatives = advanced.barrowman_derivatives(p.c[0], x_ref, p.S, p.mac, p.span)
+    return airplane, p, d
 
 
 def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
@@ -110,11 +198,12 @@ def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
     Returns:
         A list of dictionaries containing station, span, leading edge, chord, and twist.
     """
-    d = decode(x_vec, param_mode)
+    d = decode(x_vec, param_mode, mission)
     p = planform(d)
-    return [dict(station=i, y_m=float(p["y"][i]), x_le_m=float(p["x_le"][i]),
-                 chord_m=float(p["c"][i]), twist_deg=float(d["twists"][i]))
-            for i in range(len(ETA))]
+    twists = d.twist_at(p.y)
+    return [{"station": i, "y_m": float(p["y"][i]), "x_le_m": float(p["x_le"][i]),
+                 "chord_m": float(p["c"][i]), "twist_deg": float(twists[i])}
+            for i in range(len(p.y))]
 
 
 # --------------------------------------------------------------------------- #
@@ -135,30 +224,31 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
     """
     assert n_pts >= 3
     assert n_sub >= 1
-    d = decode(x_vec, param_mode)
+    d = decode(x_vec, param_mode, mission)
     p = planform(d)
+    twists = d.twist_at(p.y)
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio, n_pts)
     if np.allclose(coords[0], coords[-1], atol=1e-9):   # bord de fuite vif : point dupliqué -> maillage dégénéré
         coords = coords[:-1]
 
     # Sous-division spanwise pour un rendu lisse (interpolation linéaire de la géométrie)
-    y_half = np.linspace(0.0, p["span"] / 2.0, n_sub * (len(ETA) - 1) + 1)
+    y_half = np.linspace(0.0, p["span"] / 2.0, n_sub * (len(p.y) - 1) + 1)
     c = np.interp(y_half, p["y"], p["c"])
     xle = np.interp(y_half, p["y"], p["x_le"])
-    tw = np.interp(y_half, p["y"], d["twists"])
+    tw = np.interp(y_half, p["y"], twists)
     y_all = np.concatenate([-y_half[:0:-1], y_half])
     c_all = np.concatenate([c[:0:-1], c])
     xle_all = np.concatenate([xle[:0:-1], xle])
     tw_all = np.concatenate([tw[:0:-1], tw])
 
-    rings = []
+    rings_list = []
     for yk, ck, xk, tk in zip(y_all, c_all, xle_all, tw_all):
         px, pz = coords[:, 0] * ck, coords[:, 1] * ck
         th = np.radians(tk)   # positif = cabré : le bord de fuite descend
         xr = px * np.cos(th) + pz * np.sin(th)
         zr = pz * np.cos(th) - px * np.sin(th)
-        rings.append(np.column_stack([xk + xr, np.full_like(xr, yk), zr]))
-    rings = np.array(rings)            # (K, N, 3)
+        rings_list.append(np.column_stack([xk + xr, np.full_like(xr, yk), zr]))
+    rings = np.array(rings_list)            # (K, N, 3)
     K, N, _ = rings.shape
 
     tris = []
@@ -176,9 +266,9 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
     return np.array(tris)
 
 
-def planform_outline(x_vec, param_mode: str = "smooth") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def planform_outline(x_vec, param_mode: str = "smooth", mission=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build mirrored spanwise, leading-edge, and trailing-edge coordinates for a planform."""
-    p = planform(decode(x_vec, param_mode))
+    p = planform(decode(x_vec, param_mode, mission))
     y = np.concatenate([-p.y[::-1], p.y[1:]])
     le = np.concatenate([p.x_le[::-1], p.x_le[1:]])
     te = le + np.concatenate([p.c[::-1], p.c[1:]])

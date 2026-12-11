@@ -6,10 +6,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
+from typing import Any
+
 import numpy as np
 import pytest
 import pyvista as pv
-from streamlit.testing.v1 import AppTest
 
 from droneopt.config import JobConfig, WingletConfig, default_vector
 from droneopt.geometry_3d import (
@@ -192,42 +193,6 @@ def test_vlm_vs_cfd_comparison_and_viewer_context():
     assert comp["cfd_metrics"]["finesse"] == pytest.approx(10.0)
 
 
-def test_app_cfd_postprocessing_toggles_and_comparison_table():
-    """Streamlit app enables Cp colormap, streamlines, friction vectors, and shows VLM vs CFD table."""
-    app_path = Path(__file__).parents[1] / "app.py"
-    app = AppTest.from_file(str(app_path), default_timeout=30).run()
-    assert not app.exception
-
-    # VLM vs CFD comparison dataframe is rendered
-    matching_dfs = [
-        df.value
-        for df in app.dataframe
-        if "Grandeur" in df.value.columns and "CFD (RANS)" in df.value.columns
-    ]
-    assert len(matching_dfs) == 1
-    assert list(matching_dfs[0]["Grandeur"]) == [
-        "Portance (CL)",
-        "Traînée (CD)",
-        "Finesse (L/D)",
-        "Moment de tangage (Cm)",
-    ]
-
-    # Toggle advanced CFD overlays in sidebar without error
-    app.toggle(key="viewer3d.show_cp").set_value(True).run()
-    assert not app.exception
-    app.selectbox(key="viewer3d.scalar_field").set_value("Mach").run()
-    assert not app.exception
-    app.selectbox(key="viewer3d.cmap").set_value("jet").run()
-    assert not app.exception
-    app.toggle(key="viewer3d.show_grid").set_value(False).run()
-    assert not app.exception
-    app.toggle(key="viewer3d.show_streamlines").set_value(True).run()
-    assert not app.exception
-    app.toggle(key="viewer3d.show_friction").set_value(True).run()
-    assert not app.exception
-    assert app.get_by_key("viewer3d.open_native_btn") is not None
-
-
 def test_select_cfd_result_file_prioritizes_volume_over_surface_fallback(tmp_path: Path):
     """select_cfd_result_file prioritizes flow.vtu and falls back to surface_flow.vtu or flow_solution.vtu."""
     results_dir = tmp_path / "case_a" / "results"
@@ -361,7 +326,7 @@ def test_recommend_render_strategy_and_native_cfd_plotter_and_launcher(tmp_path:
     finally:
         plotter.close()
 
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def fake_popen(cmd, **kwargs):
         captured["cmd"] = cmd

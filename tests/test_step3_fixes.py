@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pytest
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT))
@@ -138,7 +137,7 @@ def test_winglets_have_real_yz_coordinates_and_contribute_to_global_inertia(tmp_
     row["feasible"] = True
     hist = pd.DataFrame([row])
     analysis = load_run_analysis(run_dir, hist)
-    comp = select_compromise(analysis, {k: 1.0 for k in job_wl.objectives}, "tchebycheff", {})
+    comp = select_compromise(analysis, dict.fromkeys(job_wl.objectives, 1.0), "tchebycheff", {})
     assert comp is not None
     srv_wl_rows = [r for r in comp["mass_inventory_rows"] if "Winglets" in r["Composant"]]
     assert len(srv_wl_rows) == 2

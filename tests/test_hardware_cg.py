@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT))
@@ -145,15 +144,3 @@ def test_job_config_round_trip_with_battery_bay_and_legacy_compat():
     legacy_job = JobConfig.from_dict(legacy_dict)
     assert legacy_job.mass_breakdown.battery_bay is None
     assert legacy_job.mass_breakdown.enabled
-
-
-def test_app_loads_config_materiel_button():
-    """The Streamlit UI loads config_materiel.json via its dedicated button without error."""
-    app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
-    assert not app.exception
-
-    app.button(key="load_default_hardware_btn").click().run()
-    assert not app.exception
-    assert app.session_state["job"].mass_breakdown.enabled
-    assert not app.session_state["job"].mass_breakdown.source_is_provisional
-    assert app.get_by_key("bay.x_max_m") is not None

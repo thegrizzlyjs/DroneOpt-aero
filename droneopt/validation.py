@@ -5,11 +5,12 @@ import argparse
 import csv
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from .config import ETA, JobConfig, decode, keys_for, planform
-from .structure import converge_mass
+from .config import JobConfig, decode, keys_for, planform
+from .structure import compute_base_wing_mass, converge_mass
 
 CN_BETA_WARNING_THRESHOLD = 0.001
 
@@ -33,7 +34,7 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
     """Construct an AeroSandbox airplane directly from the decoded design."""
     import aerosandbox as asb
 
-    design = decode(x, job.param_mode)
+    design = decode(x, job.param_mode, job.mission)
     plan = planform(design)
     airfoil = asb.Airfoil(
         name="independent-validation-section",
@@ -45,10 +46,10 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
         asb.WingXSec(
             xyz_le=[float(plan["x_le"][i]), float(plan["y"][i]), 0.0],
             chord=float(plan["c"][i]),
-            twist=float(design["twists"][i]),
+            twist=float(design.twist_at(plan["y"][i])),
             airfoil=airfoil,
         )
-        for i in range(len(ETA))
+        for i in range(len(plan["y"]))
     ]
     wing = asb.Wing(name="Validation wing", symmetric=True, xsecs=sections)
     wings = [wing]
@@ -168,7 +169,7 @@ def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: lis
     if len(movable) > 1:
         raise ValueError("Un seul composant mobile est pris en charge pour le bilan de CG.")
 
-    result = {
+    result: dict[str, Any] = {
         "status": "mass_mismatch" if not mass_matches else "evaluated",
         "component_mass_kg": float(total),
         "design_mass_kg": float(design_mass_kg),
@@ -215,7 +216,7 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
                                design_mass_kg: float) -> dict:
     """Recompute and report the job's configured inventory without claiming measurements."""
     inventory = job.mass_breakdown
-    result = {
+    result: dict[str, Any] = {
         "enabled": bool(inventory.enabled),
         "source_is_provisional": bool(inventory.source_is_provisional),
         "components": [
@@ -233,6 +234,31 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
     if not inventory.enabled:
         result["status"] = "not_enabled"
         return result
+
+    if inventory.uses_detailed_inventory:
+        mass = compute_base_wing_mass(plan, job.mission, mass_breakdown=inventory)
+        provisional = any(item.provisional for item in inventory.components())
+        cg_error_mac = abs(mass.x_cg - cg_trim_x_m) / float(plan["mac"])
+        return {
+            **result,
+            "mode": "detailed",
+            "status": "provisional_estimate" if provisional else "measured_hardware",
+            "source_is_provisional": provisional,
+            "category_totals_kg": inventory.category_totals_kg(),
+            "estimated_total_mass_kg": mass.total_mass,
+            "optimization_mass_kg": design_mass_kg,
+            "mass_difference_kg": mass.total_mass - design_mass_kg,
+            "physical_cg_x_m": mass.x_cg,
+            "physical_cg_y_m": mass.y_cg,
+            "physical_cg_z_m": mass.z_cg,
+            "trim_cg_x_m": cg_trim_x_m,
+            "cg_error_mac": cg_error_mac,
+            "cg_aligned": cg_error_mac <= job.constraints.cg_tolerance_mac,
+            "inertia_kg_m2": {
+                "Ixx_kg_m2": mass.i_xx, "Iyy_kg_m2": mass.i_yy, "Izz_kg_m2": mass.i_zz,
+                "Ixz_kg_m2": mass.i_xz,
+            },
+        }
 
     winglet_mass = 0.0
     winglet_x = winglet_y = winglet_z = 0.0
@@ -368,7 +394,6 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     cls = np.array([point["CL"] for point in polar])
     cds_vlm = np.array([point["CD"] for point in polar])
     cds = cds_vlm + cd0_model
-    cms = np.array([point["Cm"] for point in polar])
     if cl_required < np.min(cls) or cl_required > np.max(cls):
         raise ValueError(
             f"CL de croisière requis ({cl_required:.4g}) hors de la polaire "
@@ -403,8 +428,8 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
         float(plan["x_mac_le"] + 0.15 * plan["mac"]),
         float(plan["x_mac_le"] + 0.30 * plan["mac"]),
     ]
-    if mass_breakdown is None:
-        mass_breakdown = None
+    if mass_breakdown is None and job.mass_breakdown.uses_detailed_inventory:
+        mass_breakdown = {"components": mass_inventory["components"]}
 
     return {
         "engine": "AeroSandbox VortexLatticeMethod",
@@ -486,9 +511,9 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
                 "y_m": float(plan["y"][i]),
                 "x_le_m": float(plan["x_le"][i]),
                 "chord_m": float(plan["c"][i]),
-                "twist_deg": float(design["twists"][i]),
+                "twist_deg": float(design.twist_at(plan["y"][i])),
             }
-            for i in range(len(ETA))
+            for i in range(len(plan["y"]))
         ],
         "mass_breakdown_input": mass_breakdown,
     }
@@ -522,13 +547,12 @@ def _static_margin_at_mass(airplane, job: JobConfig, plan: dict, x_ref: float,
 def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_ms: float,
                          baseline: dict) -> dict:
     """Evaluate endurance robustness to parasite drag, mass, and CG perturbations."""
-    from scipy.optimize import minimize_scalar
     import aerosandbox as asb
+    from scipy.optimize import minimize_scalar
 
     airplane, _, plan, x_ref = build_native_airplane(np.asarray(x, dtype=float), job)
     rho = float(asb.Atmosphere(altitude=job.mission.altitude_m).density())
     speed_cruise = float(job.mission.v_cruise)
-    q_cruise = 0.5 * rho * speed_cruise**2
     cl_cruise = float(baseline["cruise"]["cl_required"])
     cd_i_factor = float(baseline["cruise"]["cd_vlm"]) / cl_cruise**2
     mac = float(plan["mac"])
@@ -617,7 +641,7 @@ def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray
     import pandas as pd
 
     job = JobConfig.from_json(str(run_dir / "job.json"))
-    history = pd.read_csv(run_dir / "history.csv")
+    history = pd.read_csv(run_dir / "history.csv", low_memory=False, memory_map=False)
     candidates = history[history["valid"].astype(bool)]
     if "feasible" in candidates:
         feasible = candidates[candidates["feasible"].astype(bool)]
@@ -637,6 +661,7 @@ def _markdown_report(report: dict) -> str:
     sensitivity = report["sensitivity"]
     winglets = report.get("winglets", {})
     mass_inventory = report.get("mass_inventory", {"enabled": False})
+    detailed_inventory = mass_inventory.get("mode") == "detailed"
     cn_beta = stability["cn_beta_per_rad"]
     is_fragile = bool(
         stability["cn_beta_warning"]
@@ -710,6 +735,9 @@ def _markdown_report(report: dict) -> str:
         "## Inventaire massique configuré",
         "",
         (
+            f"- Masse installée d’après la nomenclature : "
+            f"{mass_inventory['estimated_total_mass_kg']:.3f} kg."
+            if detailed_inventory else
             f"- Statut : **{mass_inventory['status']}**; masse des composants listés "
             f"{sum(row['mass_kg'] for row in mass_inventory['components']):.3f} kg, "
             f"structure calculée {mass_inventory['structure_mass_kg']:.3f} kg, "
@@ -719,6 +747,10 @@ def _markdown_report(report: dict) -> str:
             "- Aucun inventaire configuré dans le job."
         ),
         (
+            f"- CG physique (X, Y, Z) : ({mass_inventory['physical_cg_x_m']:.5f}, "
+            f"{mass_inventory['physical_cg_y_m']:.5f}, {mass_inventory['physical_cg_z_m']:.5f}) m. "
+            f"Écart du CG de trim : {mass_inventory['cg_error_mac']:.1%} CMA."
+            if detailed_inventory else
             f"- CG physique estimé : x={mass_inventory['physical_cg_x_m']:.5f} m; "
             f"CG trim indépendant : x={mass_inventory['trim_cg_x_m']:.5f} m; "
             f"écart={mass_inventory['cg_error_mac']:.1%} CMA. "
@@ -765,7 +797,7 @@ def _markdown_report(report: dict) -> str:
         "Les variations de CG ne modifient pas l'autonomie dans ce modèle sans gouvernes ni "
         "traînée de compensation; elles ne font que déplacer la marge statique.",
         "",
-        f"## Bilan",
+        "## Bilan",
         "",
         f"**Design {'fragile' if is_fragile else 'robuste dans les perturbations testées'}** : "
         + (

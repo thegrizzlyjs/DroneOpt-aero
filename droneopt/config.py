@@ -1,22 +1,47 @@
 """Variables de conception, paramètres de mission, contraintes et configuration d'un calcul."""
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, asdict, fields, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+from scipy.interpolate import PchipInterpolator
+
+from .propulsion import constant_power_edf, edf_jet_power_for_thrust
+from .tail_design import AfterbodyTailConfig
 
 # Stations d'envergure (fraction de la demi-envergure) où la géométrie est définie.
 ETA = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
 
-trapz = getattr(np, "trapezoid", None) or np.trapz
+trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")  # noqa: B009
 
 ParamMode = Literal["smooth", "legacy"]
 EnduranceSpeedMode = Literal["fixed", "optimal"]
 StructureMode = Literal["estimated", "manual"]
+FinLayout = Literal["central", "single", "twin"]
+TailStyle = Literal["cone", "boom_pod"]
+TailMaterial = Literal[
+    "carbon_composite",
+    "fiberglass",
+    "pla_printed",
+    "petg_printed",
+    "aluminum",
+]
+PropulsionMode = Literal["propeller", "jet", "none"]
+JetSubtype = Literal["micro_turbine", "edf"]
+
+RHO_SEA_LEVEL_ISA: float = 1.225
+TAIL_MATERIAL_DENSITIES_KG_M3: dict[str, float] = {
+    "carbon_composite": 1550.0,
+    "fiberglass": 1850.0,
+    "pla_printed": 1240.0,
+    "petg_printed": 1270.0,
+    "aluminum": 2700.0,
+}
 
 
 def _require_finite(value: float, name: str) -> float:
@@ -66,120 +91,20 @@ def _require_range(
 class _MappingDataclassMixin(Mapping[str, Any]):
     """Read-only mapping interface over dataclass fields for backward compatibility."""
 
+    def _field_names(self) -> tuple[str, ...]:
+        """Return declared dataclass field names for this instance."""
+        return tuple(f.name for f in fields(self))  # type: ignore[arg-type]
+
     def __getitem__(self, key: str) -> Any:
-        if key in self.__dataclass_fields__:
+        if key in self._field_names():
             return getattr(self, key)
         raise KeyError(key)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self.__dataclass_fields__)
+        return iter(self._field_names())
 
     def __len__(self) -> int:
-        return len(self.__dataclass_fields__)
-
-
-class _DictAccessMixin:
-    """Provide read-only mapping-style access on typed dataclasses for compatibility."""
-
-    def __getitem__(self, key: str) -> Any:
-        return getattr(self, key)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return getattr(self, key, default)
-
-    def __contains__(self, key: object) -> bool:
-        return isinstance(key, str) and hasattr(self, key)
-
-
-@dataclass(frozen=True)
-class AirfoilProfile(_DictAccessMixin):
-    """Strict specification for a cambered reflex airfoil section."""
-
-    camber: float
-    reflex: float
-    thickness_ratio: float = 0.1008
-    n_points: int = 60
-
-    def __post_init__(self) -> None:
-        if not np.isfinite(self.camber) or not 0.0 <= self.camber <= 1.0:
-            raise ValueError(f"La cambrure du profil doit être comprise entre 0 et 1 (reçu {self.camber}).")
-        if not np.isfinite(self.reflex) or not 0.0 <= self.reflex <= 1.0:
-            raise ValueError(f"Le réflexe du profil doit être compris entre 0 et 1 (reçu {self.reflex}).")
-        if not np.isfinite(self.thickness_ratio) or not 0.0 < self.thickness_ratio < 1.0:
-            raise ValueError(f"L'épaisseur relative doit être dans ]0, 1[ (reçu {self.thickness_ratio}).")
-        if not isinstance(self.n_points, (int, np.integer)) or int(self.n_points) < 3:
-            raise ValueError(f"Le nombre de points du profil doit être >= 3 (reçu {self.n_points}).")
-        object.__setattr__(self, "camber", float(self.camber))
-        object.__setattr__(self, "reflex", float(self.reflex))
-        object.__setattr__(self, "thickness_ratio", float(self.thickness_ratio))
-        object.__setattr__(self, "n_points", int(self.n_points))
-
-
-@dataclass(frozen=True)
-class WingDesign(_DictAccessMixin):
-    """Strict decoded wing geometry and airfoil section parameters."""
-
-    span: float
-    chords: np.ndarray
-    sweeps: np.ndarray
-    twists: np.ndarray
-    camber: float
-    reflex: float
-
-    def __post_init__(self) -> None:
-        if not np.isfinite(self.span) or self.span <= 0.0:
-            raise ValueError(f"L'envergure doit être strictement positive et finie (reçu {self.span}).")
-        chords = np.asarray(self.chords, dtype=float)
-        sweeps = np.asarray(self.sweeps, dtype=float)
-        twists = np.asarray(self.twists, dtype=float)
-        if chords.shape != (5,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
-            raise ValueError("Les 5 cordes doivent être strictement positives et finies.")
-        if sweeps.shape != (4,) or not np.all(np.isfinite(sweeps)) or not np.all((-89.0 < sweeps) & (sweeps < 89.0)):
-            raise ValueError("Les 4 flèches doivent être finies et comprises dans ]-89°, 89°[.")
-        if twists.shape != (5,) or not np.all(np.isfinite(twists)) or not np.all((-45.0 <= twists) & (twists <= 45.0)):
-            raise ValueError("Les 5 vrillages doivent être finis et compris entre -45° et 45°.")
-        AirfoilProfile(camber=float(self.camber), reflex=float(self.reflex))
-        object.__setattr__(self, "span", float(self.span))
-        object.__setattr__(self, "chords", chords)
-        object.__setattr__(self, "sweeps", sweeps)
-        object.__setattr__(self, "twists", twists)
-        object.__setattr__(self, "camber", float(self.camber))
-        object.__setattr__(self, "reflex", float(self.reflex))
-
-
-@dataclass(frozen=True)
-class Planform(_DictAccessMixin):
-    """Derived wing planform coordinates and aerodynamic reference quantities."""
-
-    y: np.ndarray
-    c: np.ndarray
-    x_le: np.ndarray
-    S: float
-    mac: float
-    x_mac_le: float
-    span: float
-    AR: float
-    taper: float
-
-    def __post_init__(self) -> None:
-        for name, val in (
-            ("S", self.S),
-            ("mac", self.mac),
-            ("span", self.span),
-            ("AR", self.AR),
-            ("taper", self.taper),
-        ):
-            if not np.isfinite(val) or val <= 0.0:
-                raise ValueError(f"La grandeur géométrique {name} doit être strictement positive et finie.")
-        if not np.isfinite(self.x_mac_le):
-            raise ValueError("x_mac_le doit être fini.")
-        for name in ("y", "c", "x_le"):
-            arr = np.asarray(getattr(self, name), dtype=float)
-            if arr.ndim != 1 or len(arr) != len(ETA) or not np.all(np.isfinite(arr)):
-                raise ValueError(f"Le tableau {name} de la géométrie en plan est invalide.")
-            object.__setattr__(self, name, arr)
-        if not np.all(self.c > 0.0):
-            raise ValueError("Toutes les cordes du planform doivent être strictement positives.")
+        return len(self._field_names())
 
 
 # --------------------------------------------------------------------------- #
@@ -262,23 +187,36 @@ class WingDesign(_MappingDataclassMixin):
     twists: np.ndarray
     camber: float
     reflex: float
+    eta: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "span", _require_positive(self.span, "span"))
         chords = np.asarray(self.chords, dtype=float)
-        if chords.shape != (5,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
+        count = 5
+        if self.eta is not None:
+            eta = np.asarray(self.eta, dtype=float)
+            if eta.ndim != 1 or not 3 <= eta.size <= 7 or eta[0] != 0 or eta[-1] != 1 or not np.all(np.diff(eta) > 0):
+                raise ValueError("Expected 3 to 7 increasing stations from zero to one")
+            count = eta.size
+            object.__setattr__(self, "eta", eta)
+        if chords.shape != (count,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
             raise ValueError("Les 5 cordes doivent être strictement positives et finies.")
         sweeps = np.asarray(self.sweeps, dtype=float)
-        if sweeps.shape != (4,) or not np.all(np.isfinite(sweeps)) or not np.all((sweeps > -89.0) & (sweeps < 89.0)):
+        if sweeps.shape != (count - 1,) or not np.all(np.isfinite(sweeps)) or not np.all((sweeps > -89.0) & (sweeps < 89.0)):
             raise ValueError("Les 4 angles de flèche doivent être finis et compris entre -89° et 89°.")
         twists = np.asarray(self.twists, dtype=float)
-        if twists.shape != (5,) or not np.all(np.isfinite(twists)) or not np.all((twists >= -45.0) & (twists <= 45.0)):
+        if twists.shape != (count,) or not np.all(np.isfinite(twists)) or not np.all((twists >= -45.0) & (twists <= 45.0)):
             raise ValueError("Les 5 angles de vrillage doivent être finis et compris entre -45° et 45°.")
         object.__setattr__(self, "chords", chords)
         object.__setattr__(self, "sweeps", sweeps)
         object.__setattr__(self, "twists", twists)
         object.__setattr__(self, "camber", _require_range(self.camber, 0.0, 1.0, "camber"))
         object.__setattr__(self, "reflex", _require_range(self.reflex, 0.0, 1.0, "reflex"))
+
+    def twist_at(self, y):
+        """Interpolate washout in degrees at physical spanwise positions."""
+        stations = ETA if self.eta is None else self.eta
+        return np.interp(np.abs(y), stations*self.span/2, self.twists)
 
 
 @dataclass(frozen=True)
@@ -299,8 +237,8 @@ class Planform(_MappingDataclassMixin):
         y = np.asarray(self.y, dtype=float)
         c = np.asarray(self.c, dtype=float)
         x_le = np.asarray(self.x_le, dtype=float)
-        if y.shape != (5,) or c.shape != (5,) or x_le.shape != (5,):
-            raise ValueError("Les tableaux de stations de planform doivent avoir une longueur de 5.")
+        if y.ndim != 1 or y.size < 3 or c.shape != y.shape or x_le.shape != y.shape:
+            raise ValueError("Les tableaux de stations de planform doivent avoir la même longueur.")
         if not (np.all(np.isfinite(y)) and np.all(np.isfinite(c)) and np.all(np.isfinite(x_le))):
             raise ValueError("Les coordonnées de planform doivent être finies.")
         if not np.all(c > 0.0):
@@ -314,6 +252,23 @@ class Planform(_MappingDataclassMixin):
         object.__setattr__(self, "span", _require_positive(self.span, "span"))
         object.__setattr__(self, "AR", _require_positive(self.AR, "AR"))
         object.__setattr__(self, "taper", _require_positive(self.taper, "taper"))
+
+    def get_y_at_span(self, span_fraction: float) -> float:
+        """Return spanwise Y coordinate (m) for a signed fraction in [-1.0, 1.0]."""
+        eta = _require_range(span_fraction, -1.0, 1.0, "span_fraction")
+        return float(eta * (float(self.span) / 2.0))
+
+    def get_x_at_span(self, span_fraction: float) -> float:
+        """Return leading-edge X coordinate (m) at normalized spanwise station |eta| in [0, 1]."""
+        eta_abs = abs(_require_range(span_fraction, -1.0, 1.0, "span_fraction"))
+        y_abs = eta_abs * (float(self.span) / 2.0)
+        return float(np.interp(y_abs, self.y, self.x_le))
+
+    def get_chord_at_span(self, span_fraction: float) -> float:
+        """Return local wing chord (m) at normalized spanwise station |eta| in [0, 1]."""
+        eta_abs = abs(_require_range(span_fraction, -1.0, 1.0, "span_fraction"))
+        y_abs = eta_abs * (float(self.span) / 2.0)
+        return float(np.interp(y_abs, self.y, self.c))
 
 
 @dataclass(frozen=True)
@@ -434,7 +389,7 @@ def default_vector(param_mode: str = "smooth") -> np.ndarray:
     return np.array([v.default for v in variables_for(param_mode)], dtype=float)
 
 
-def decode(x, param_mode: str = "smooth") -> WingDesign:
+def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> WingDesign:
     """Decode an optimization vector into a validated WingDesign instance.
 
     Args:
@@ -453,6 +408,11 @@ def decode(x, param_mode: str = "smooth") -> WingDesign:
     if len(x) != len(keys):
         raise ValueError(f"Expected {len(keys)} design variables, got {len(x)}")
     d = dict(zip(keys, (float(a) for a in x)))
+    if mission is not None and mission.planform_stations:
+        stations = np.asarray(mission.planform_stations, dtype=float)
+        eta, leading, chord, twist = stations.T
+        sweeps = np.degrees(np.arctan(np.diff(leading) / (np.diff(eta)*d["span"]/2)))
+        return WingDesign(d["span"], chord, sweeps, twist, d["camber"]/100, d["reflex"]/100, eta)
     if param_mode == "smooth":
         c0 = d["c0"]
         ratios = np.array([d["r1"], d["r2"], d["r3"], d["r4"]], dtype=float)
@@ -499,14 +459,21 @@ def planform(design: WingDesign | dict) -> Planform:
             span=design["span"],
             chords=design["chords"],
             sweeps=design["sweeps"],
-            twists=design.get("twists", np.zeros(5)),
+            twists=design.get("twists", np.zeros_like(design["chords"])),
+            eta=design.get("eta"),
             camber=design.get("camber", 0.0),
             reflex=design.get("reflex", 0.0),
         )
     h = design.span / 2.0
-    y = ETA * h
+    y = (ETA if design.eta is None else design.eta) * h
     c = design.chords
     x_le = np.concatenate([[0.0], np.cumsum(np.tan(np.radians(design.sweeps)) * np.diff(y))])
+    if design.eta is not None:
+        sampled = np.unique(np.concatenate([np.linspace(left, right, 7) for left, right in itertools.pairwise(y)]))
+        # Interpolate both edges so a local extremum of the trailing edge is preserved.
+        leading = PchipInterpolator(y, x_le)(sampled)
+        c = PchipInterpolator(y, x_le + c)(sampled) - leading
+        x_le, y = leading, sampled
     yy = np.linspace(0.0, h, 201)
     cc = np.interp(yy, y, c)
     xx = np.interp(yy, y, x_le)
@@ -531,6 +498,7 @@ class Mission:
     battery_wh: float = 60.0
     battery_usable: float = 0.85
     v_cruise: float = 16.0             # m/s
+    alpha_deg: float = 3.0             # angle d'attaque de référence (°)
     endurance_speed_mode: str = "fixed"
     altitude_m: float = 100.0
     g: float = 9.81
@@ -554,16 +522,25 @@ class Mission:
     spar_knockdown: float = 4.7182      # longerons réels vs idéaux, étalonné sur l'aile MH 60
     web_fraction: float = 0.25
     misc_fraction: float = 0.15
+    planform_stations: list[list[float]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        """Validate mission scalars and optional [eta, leading edge, chord, twist] stations."""
+        if self.planform_stations:
+            stations = np.asarray(self.planform_stations, dtype=float)
+            if (stations.ndim != 2 or stations.shape[1] != 4 or not 3 <= len(stations) <= 7
+                    or not np.isfinite(stations).all() or stations[0, 0] != 0 or stations[-1, 0] != 1
+                    or stations[0, 1] != 0 or not np.all(np.diff(stations[:, 0]) > 0)
+                    or min(stations[:, 2]) <= 0):
+                raise ValueError("Invalid multi-station planform")
         numeric_fields = (
             self.fixed_mass_kg, self.battery_wh, self.battery_usable, self.v_cruise,
-            self.altitude_m, self.g, self.eta_total, self.p_avionics_w, self.p_max_elec_w,
-            self.thickness_ratio, self.laminar_fraction, self.excess_drag, self.extra_cda_m2,
-            self.cl_max_section, self.oswald_efficiency, self.ultimate_load_factor,
-            self.relief_factor, self.skin_density_kg_m2, self.cap_density, self.cap_sigma_pa,
-            self.cap_E_pa, self.cap_min_area_m2, self.max_tip_deflection, self.spar_knockdown,
-            self.web_fraction, self.misc_fraction,
+            self.alpha_deg, self.altitude_m, self.g, self.eta_total, self.p_avionics_w,
+            self.p_max_elec_w, self.thickness_ratio, self.laminar_fraction, self.excess_drag,
+            self.extra_cda_m2, self.cl_max_section, self.oswald_efficiency,
+            self.ultimate_load_factor, self.relief_factor, self.skin_density_kg_m2,
+            self.cap_density, self.cap_sigma_pa, self.cap_E_pa, self.cap_min_area_m2,
+            self.max_tip_deflection, self.spar_knockdown, self.web_fraction, self.misc_fraction,
         )
         if not all(np.isfinite(v) for v in numeric_fields):
             raise ValueError("Tous les paramètres numériques de Mission doivent être finis.")
@@ -571,6 +548,8 @@ class Mission:
             raise ValueError("Masse fixe, capacité et fraction utile de batterie doivent être valides.")
         if self.v_cruise <= 0.0 or self.endurance_speed_mode not in {"fixed", "optimal"}:
             raise ValueError("Vitesse de croisière ou mode d'endurance invalide.")
+        if not -30.0 <= float(self.alpha_deg) <= 30.0:
+            raise ValueError("Angle d'attaque de référence (alpha_deg) doit être dans [-30, 30]°.")
         if not 0.0 <= self.altitude_m < 44000.0 or self.g <= 0.0:
             raise ValueError("Altitude ou gravité invalide.")
         if not 0.0 < self.eta_total <= 1.0 or self.p_avionics_w < 0.0 or self.p_max_elec_w <= 0.0:
@@ -595,6 +574,20 @@ class Mission:
             or self.misc_fraction < 0.0
         ):
             raise ValueError("Paramètres structurels de mission invalides.")
+
+    @property
+    def areal_structural_density(self) -> float:
+        """Surface structural density (kg/m^2) used for wing skin and vertical fins."""
+        return float(self.skin_density_kg_m2)
+
+    @property
+    def payload_mass_kg(self) -> float:
+        """Alias for fixed payload/avionics mass (kg)."""
+        return float(self.fixed_mass_kg)
+
+    @payload_mass_kg.setter
+    def payload_mass_kg(self, value: float) -> None:
+        self.fixed_mass_kg = _require_positive(value, "payload_mass_kg")
 
     def to_profile(self, camber: float = 0.0, reflex: float = 0.0) -> AirfoilProfile:
         """Build a validated AirfoilProfile from mission aerodynamic properties."""
@@ -635,6 +628,59 @@ class MassComponent:
         self.x_m = new_x
         self.y_m = new_y
         self.z_m = new_z
+
+
+MASS_INVENTORY_CATEGORIES = {
+    "airframe": "Cellule",
+    "controls": "Commandes",
+    "electric_propulsion": "Propulsion électrique",
+    "power": "Alimentation",
+    "avionics": "Électronique embarquée",
+    "wiring": "Câblage",
+    "landing_protection": "Atterrissage et protection",
+    "civil_payload": "Charge utile civile",
+    "assembly_finish": "Assemblage et finition",
+    "variable": "Éléments variables",
+}
+
+
+@dataclass(frozen=True)
+class MassInventoryItem:
+    """A lot of identical parts represented at their common center of mass."""
+
+    category: str
+    name: str
+    unit_mass_kg: float
+    x_m: float
+    y_m: float = 0.0
+    z_m: float = 0.0
+    quantity: int = 1
+    installed: bool = True
+    provisional: bool = True
+
+    def __post_init__(self) -> None:
+        """Reject unknown categories and invalid quantities or physical values."""
+        if not isinstance(self.category, str) or self.category not in MASS_INVENTORY_CATEGORIES:
+            raise ValueError(f"Ensemble massique inconnu : {self.category!r}")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("Le nom du composant est obligatoire.")
+        if type(self.quantity) is not int or self.quantity < 1:
+            raise ValueError("La quantité doit être un entier positif.")
+        if not isinstance(self.installed, bool) or not isinstance(self.provisional, bool):
+            raise ValueError("Les états installé et estimé doivent être booléens.")
+        mass = _require_positive(self.unit_mass_kg, "Masse unitaire")
+        try:
+            _require_positive(mass * self.quantity, "Masse du lot")
+        except OverflowError as exc:
+            raise ValueError("Masse du lot hors limites numériques.") from exc
+        object.__setattr__(self, "unit_mass_kg", mass)
+        for axis in ("x_m", "y_m", "z_m"):
+            object.__setattr__(self, axis, _require_finite(getattr(self, axis), axis))
+
+    @property
+    def mass_kg(self) -> float:
+        """Return the combined mass of the lot in kilograms."""
+        return self.unit_mass_kg * self.quantity
 
 
 @dataclass
@@ -779,12 +825,24 @@ class MassBreakdown:
     manual_wing_structure_cg_x_m: float = 0.0
     manual_wing_structure_cg_y_m: float = 0.0
     manual_wing_structure_cg_z_m: float = 0.0
+    propeller_mass: float = 0.0
+    motor_mass: float = 0.0
+    esc_mass: float = 0.0
+    detailed: bool = False
+    items: list[MassInventoryItem] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.validate()
 
     def validate(self) -> None:
         """Validate inventory structure, component types, and battery/structure bounds."""
+        if not isinstance(self.detailed, bool):
+            raise ValueError("Le mode détaillé doit être booléen.")
+        if any(not isinstance(item, MassInventoryItem) for item in self.items):
+            raise ValueError("Chaque ligne doit être un composant d’inventaire détaillé.")
+        if self.detailed:
+            total = sum(item.mass_kg for item in self.items if item.installed)
+            _require_positive(total, "Masse totale installée de l’inventaire détaillé")
         if not isinstance(self.battery, BatteryComponent):
             raise ValueError("La batterie doit être une instance de BatteryComponent.")
         if self.battery_bay is not None:
@@ -810,6 +868,9 @@ class MassBreakdown:
             self.manual_wing_structure_cg_z_m,
         )):
             raise ValueError("Le CG structurel manuel doit être fini.")
+        self.propeller_mass = _require_non_negative(self.propeller_mass, "MassBreakdown.propeller_mass")
+        self.motor_mass = _require_non_negative(self.motor_mass, "MassBreakdown.motor_mass")
+        self.esc_mass = _require_non_negative(self.esc_mass, "MassBreakdown.esc_mass")
         if not np.isfinite(self.battery.x_min_m) or not np.isfinite(self.battery.x_max_m):
             raise ValueError("Les limites de position batterie doivent être finies.")
         if self.battery.x_min_m < 0.0 or self.battery.x_min_m > self.battery.x_max_m:
@@ -818,12 +879,27 @@ class MassBreakdown:
         if travel_lo > travel_hi:
             raise ValueError("La plage utile du centre batterie dans sa baie est vide (x_min > x_max).")
 
+    @property
+    def uses_detailed_inventory(self) -> bool:
+        """Return whether the installed items define the aircraft mass."""
+        return self.enabled and self.detailed
+
+    def category_totals_kg(self) -> dict[str, float]:
+        """Sum installed masses by category."""
+        totals = dict.fromkeys(MASS_INVENTORY_CATEGORIES, 0.0)
+        for item in self.items:
+            if item.installed:
+                totals[item.category] += item.mass_kg
+        return totals
+
     def non_battery_components(self) -> list[MassComponent]:
         """Return all fixed-position non-structural components excluding the battery."""
         return [self.motor, self.esc, self.receiver, *self.servos, self.other]
 
-    def components(self) -> list[MassComponent]:
-        """Return all non-structural components."""
+    def components(self) -> list[MassComponent | MassInventoryItem]:
+        """Return the installed detailed items or historical component list."""
+        if self.uses_detailed_inventory:
+            return [item for item in self.items if item.installed]
         return [self.battery, *self.non_battery_components()]
 
     def battery_travel_bounds_m(self) -> tuple[float, float]:
@@ -845,6 +921,7 @@ class MassBreakdown:
         structure_cg_m: tuple[float, float, float],
         winglet_mass_kg: float = 0.0,
         winglet_cg_m: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        extra_components: list[MassComponent] | None = None,
         cg_tolerance_mac: float = 0.01,
     ) -> CGAlignmentResult:
         """Slide the battery within its bay to match trim_cg_x_m as closely as possible."""
@@ -857,6 +934,8 @@ class MassBreakdown:
         m_bat = float(self.battery.mass_kg)
         non_bat = self.non_battery_components()
         m_non_bat = sum(float(c.mass_kg) for c in non_bat) + struct_m + wlet_m
+        if extra_components:
+            m_non_bat += sum(float(c.mass_kg) for c in extra_components)
         total_mass = m_bat + m_non_bat
 
         mx_non_bat = (
@@ -874,6 +953,10 @@ class MassBreakdown:
             + struct_m * float(structure_cg_m[2])
             + wlet_m * float(winglet_cg_m[2])
         )
+        if extra_components:
+            mx_non_bat += sum(float(c.mass_kg) * float(c.x_m) for c in extra_components)
+            my_non_bat += sum(float(c.mass_kg) * float(c.y_m) for c in extra_components)
+            mz_non_bat += sum(float(c.mass_kg) * float(c.z_m) for c in extra_components)
 
         x_bat_req = float((total_mass * trim_x - mx_non_bat) / m_bat)
         travel_lo, travel_hi = self.battery_travel_bounds_m()
@@ -945,12 +1028,18 @@ class MassBreakdown:
                     "Z (m)": component.z_m,
                 }
             )
+            if isinstance(component, MassInventoryItem):
+                rows[-1].update(
+                    Ensemble=MASS_INVENTORY_CATEGORIES[component.category],
+                    Quantité=component.quantity,
+                    Estimé=component.provisional,
+                )
         return rows
 
     @staticmethod
     def from_hardware_dict(
         data: dict[str, Any], *, source_path: str | None = None
-    ) -> "MassBreakdown":
+    ) -> MassBreakdown:
         """Build a validated MassBreakdown from an external hardware configuration dictionary."""
         if not isinstance(data, dict):
             raise ValueError("La configuration matériel doit être un objet JSON.")
@@ -959,7 +1048,13 @@ class MassBreakdown:
             return data[fr_key] if fr_key in data else data.get(en_key)
 
         provisional = bool(data.get("source_is_provisional", False))
+        detailed = data.get("detailed", False)
+        items = [MassInventoryItem(**item) for item in data.get("items", [])]
         bay_raw = pick("baie_batterie", "battery_bay")
+        if detailed and bay_raw is None:
+            return MassBreakdown(
+                enabled=True, detailed=detailed, items=items, hardware_config_path=source_path
+            )
         if not isinstance(bay_raw, dict):
             raise ValueError("La configuration matériel doit définir 'baie_batterie' (x_min_m, x_max_m, width_m, height_m).")
         bay = BatteryBay(
@@ -1069,10 +1164,12 @@ class MassBreakdown:
             manual_wing_structure_cg_x_m=manual_x,
             manual_wing_structure_cg_y_m=manual_y,
             manual_wing_structure_cg_z_m=manual_z,
+            detailed=detailed,
+            items=items,
         )
 
     @staticmethod
-    def from_hardware_json(path: str | Path) -> "MassBreakdown":
+    def from_hardware_json(path: str | Path) -> MassBreakdown:
         """Load and validate an external hardware configuration JSON file."""
         p = Path(path)
         data = json.loads(p.read_text(encoding="utf-8"))
@@ -1098,6 +1195,8 @@ class MassBreakdown:
 
         return {
             "schema_version": 1,
+            "detailed": self.uses_detailed_inventory,
+            "items": [asdict(item) for item in self.items],
             "source_is_provisional": bool(self.source_is_provisional),
             "cg_tolerance_mac": float(cg_tolerance_mac),
             "baie_batterie": {
@@ -1141,10 +1240,13 @@ class MassBreakdown:
 
     def update_from_rows(self, rows: list[dict[str, Any]]) -> None:
         """Validate and apply edited tabular rows to the non-structural components."""
+        if self.uses_detailed_inventory:
+            raise ValueError("Modifiez les lignes dans l’éditeur d’inventaire détaillé.")
         comps = self.components()
         if len(rows) != len(comps):
             raise ValueError(f"Attendu {len(comps)} composants, reçu {len(rows)}.")
         for component, row in zip(comps, rows):
+            assert isinstance(component, MassComponent)
             component.update(
                 mass_kg=float(row["Masse (kg)"]),
                 x_m=float(row["X (m)"]),
@@ -1153,14 +1255,19 @@ class MassBreakdown:
             )
 
     def fixed_mass_kg(self) -> float:
+        """Return the installed inventory mass in kilograms."""
         return float(sum(component.mass_kg for component in self.components()))
 
     def fixed_cg(self) -> tuple[float, float, float]:
+        """Return the installed inventory center in the aircraft coordinate system."""
         components = self.components()
         mass = self.fixed_mass_kg()
-        return tuple(
-            float(sum(component.mass_kg * getattr(component, axis) for component in components) / mass)
-            for axis in ("x_m", "y_m", "z_m")
+        if mass <= 0.0 or not np.isfinite(mass):
+            raise ValueError("La masse totale de l’inventaire doit être positive et finie.")
+        return (
+            float(sum(component.mass_kg * component.x_m for component in components) / mass),
+            float(sum(component.mass_kg * component.y_m for component in components) / mass),
+            float(sum(component.mass_kg * component.z_m for component in components) / mass),
         )
 
     def compute_inertia(
@@ -1403,6 +1510,957 @@ class Algo:
 
 
 @dataclass
+class FinConfig:
+    """Parametric vertical stabilizer (single/central or symmetric twin fins) configuration."""
+
+    enabled: bool = False
+    layout: FinLayout = "central"
+    span_fraction: float = 0.0
+    x_offset_fraction: float = 0.5
+    height_m: float = 0.15
+    root_chord_m: float = 0.12
+    taper_ratio: float = 0.6
+    sweep_deg: float = 25.0
+    cant_deg: float = 0.0
+    toe_in_deg: float = 0.0
+    airfoil_name: str = "naca0009"
+    optimize_fins: bool = False
+    cnb_min: float = 0.001
+    y_offset_m: float | None = None
+    tip_chord_m: float | None = None
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if self.layout not in {"central", "single", "twin"}:
+            raise ValueError(
+                f"layout de dérive invalide : {self.layout!r} ('central', 'single' ou 'twin' attendu)."
+            )
+        self.span_fraction = _require_range(self.span_fraction, 0.0, 1.0, "FinConfig.span_fraction")
+        self.x_offset_fraction = _require_range(
+            self.x_offset_fraction, -0.5, 2.0, "FinConfig.x_offset_fraction"
+        )
+        self.height_m = _require_range(
+            self.height_m, 0.0, 2.0, "FinConfig.height_m", inclusive_lo=False
+        )
+        self.root_chord_m = _require_range(
+            self.root_chord_m, 0.0, 2.0, "FinConfig.root_chord_m", inclusive_lo=False
+        )
+        if self.tip_chord_m is not None:
+            tip_c = _require_range(
+                self.tip_chord_m,
+                0.0,
+                1.5 * self.root_chord_m,
+                "FinConfig.tip_chord_m",
+                inclusive_lo=False,
+            )
+            self.tip_chord_m = tip_c
+            self.taper_ratio = float(tip_c / self.root_chord_m)
+        else:
+            self.taper_ratio = _require_range(
+                self.taper_ratio, 0.0, 1.5, "FinConfig.taper_ratio", inclusive_lo=False
+            )
+        if self.y_offset_m is not None:
+            self.y_offset_m = _require_range(self.y_offset_m, 0.0, 5.0, "FinConfig.y_offset_m")
+        self.sweep_deg = _require_range(
+            self.sweep_deg, -75.0, 75.0, "FinConfig.sweep_deg", inclusive_lo=False, inclusive_hi=False
+        )
+        self.cant_deg = _require_range(
+            self.cant_deg, -75.0, 75.0, "FinConfig.cant_deg", inclusive_lo=False, inclusive_hi=False
+        )
+        self.toe_in_deg = _require_range(self.toe_in_deg, -30.0, 30.0, "FinConfig.toe_in_deg")
+        self.airfoil_name = str(self.airfoil_name).strip()
+        if not self.airfoil_name:
+            raise ValueError("FinConfig.airfoil_name ne peut pas être vide.")
+        af_lower = self.airfoil_name.lower()
+        if len(af_lower) == 8 and af_lower.startswith("naca") and af_lower[4:].isdigit():
+            if af_lower[4:6] != "00":
+                raise ValueError(
+                    f"FinConfig.airfoil_name doit être un profil symétrique NACA00xx (reçu {self.airfoil_name!r})."
+                )
+            thickness_pct = int(af_lower[6:8])
+            if not (4 <= thickness_pct <= 30):
+                raise ValueError(
+                    f"Épaisseur relative NACA00xx hors bornes [4%, 30%] : {self.airfoil_name!r}."
+                )
+        self.optimize_fins = bool(self.optimize_fins)
+        self.cnb_min = _require_positive(self.cnb_min, "FinConfig.cnb_min")
+
+    @property
+    def is_single(self) -> bool:
+        """Return True when configured as a single central fin ('central' or 'single')."""
+        return self.layout in {"central", "single"}
+
+    @property
+    def is_twin(self) -> bool:
+        """Return True when configured as symmetric twin fins ('twin')."""
+        return self.layout == "twin"
+
+    @property
+    def num_fins(self) -> int:
+        """Number of fins defined by the layout (1 for central/single, 2 for twin)."""
+        return 1 if self.is_single else 2
+
+    @property
+    def active_count(self) -> int:
+        """Active fin count (0 when disabled)."""
+        return self.num_fins if self.enabled else 0
+
+    @property
+    def effective_span_fraction(self) -> float:
+        """Effective spanwise fraction (always 0.0 for single/central layout)."""
+        return 0.0 if self.is_single else float(self.span_fraction)
+
+    @property
+    def resolved_tip_chord_m(self) -> float:
+        """Effective tip chord (m) derived from root_chord_m and taper_ratio."""
+        return float(self.root_chord_m * self.taper_ratio)
+
+    def resolve_y_offset_m(self, half_span_m: float) -> float:
+        """Return lateral half-spacing |y_fin| (m) for the given wing half-span."""
+        h_span = _require_positive(half_span_m, "half_span_m")
+        if self.is_single:
+            return 0.0
+        if self.y_offset_m is not None:
+            return float(min(self.y_offset_m, h_span))
+        return float(self.span_fraction * h_span)
+
+    def resolve_span_fraction(self, half_span_m: float) -> float:
+        """Return normalized spanwise fraction |y_fin| / (b/2) in [0, 1]."""
+        h_span = _require_positive(half_span_m, "half_span_m")
+        if self.is_single:
+            return 0.0
+        return float(min(1.0, self.resolve_y_offset_m(h_span) / h_span))
+
+    def single_fin_area_m2(self) -> float:
+        """Projected planform area S_fin = 0.5 * height * root_chord * (1 + taper) for one fin."""
+        return float(0.5 * self.height_m * self.root_chord_m * (1.0 + self.taper_ratio))
+
+    def wetted_area_m2(self) -> float:
+        """Total wetted surface area (2 sides x N_fins x S_fin), or 0.0 when disabled."""
+        if not self.enabled:
+            return 0.0
+        return float(2.0 * self.num_fins * self.single_fin_area_m2())
+
+    def mac_m(self) -> float:
+        """Mean aerodynamic chord of a single trapezoidal fin."""
+        lam = float(self.taper_ratio)
+        return float((2.0 / 3.0) * self.root_chord_m * (1.0 + lam + lam**2) / (1.0 + lam))
+
+    def tail_volume_coefficient(
+        self,
+        plan: Planform | Mapping[str, Any],
+        x_cg_m: float,
+        *,
+        tail: TailConfig | None = None,
+    ) -> float:
+        """Compute vertical tail volume coefficient V_v = (S_v_eff * l_v) / (S * b)."""
+        if not self.enabled:
+            return 0.0
+        x_cg = _require_finite(x_cg_m, "x_cg_m")
+        s_wing = float(plan.S) if isinstance(plan, Planform) else float(plan["S"])
+        b_wing = float(plan.span) if isinstance(plan, Planform) else float(plan["span"])
+        props = self.mass_properties(plan, 1.0, tail=tail)
+        l_v = float(props["x_ac_fin_m"]) - x_cg
+        cant_rad = float(np.radians(0.0 if self.is_single else self.cant_deg))
+        s_v_eff = float(self.num_fins * self.single_fin_area_m2() * (np.cos(cant_rad) ** 2))
+        return float((s_v_eff * l_v) / max(s_wing * b_wing, 1e-12))
+
+    def mass_properties(
+        self,
+        plan: Planform | Mapping[str, Any],
+        surface_density_kg_m2: float,
+        *,
+        z_wing_surface_m: float = 0.0,
+        tail: TailConfig | None = None,
+    ) -> dict[str, Any]:
+        """Compute total fin mass, wetted area, aerodynamic center, and individual centroids."""
+        sigma = _require_positive(surface_density_kg_m2, "surface_density_kg_m2")
+        z_surf = _require_finite(z_wing_surface_m, "z_wing_surface_m")
+        if not self.enabled:
+            return {
+                "num_fins": 0,
+                "s_fin_m2": 0.0,
+                "s_wet_fins_m2": 0.0,
+                "mass_total_kg": 0.0,
+                "mass_single_kg": 0.0,
+                "x_le_fin_m": 0.0,
+                "x_cg_fin_m": 0.0,
+                "x_ac_fin_m": 0.0,
+                "y_root_abs_m": 0.0,
+                "y_cg_abs_m": 0.0,
+                "z_cg_fin_m": 0.0,
+                "y_positions_m": [],
+            }
+
+        half_span = float(plan.span) / 2.0 if isinstance(plan, Planform) else float(plan["span"]) / 2.0
+        eta_eff = self.resolve_span_fraction(half_span)
+        y_root_abs = self.resolve_y_offset_m(half_span)
+        if isinstance(plan, Planform):
+            x_wing_root = plan.get_x_at_span(eta_eff)
+            c_local = plan.get_chord_at_span(eta_eff)
+            x_te_center = float(plan.x_le[0]) + float(plan.c[0])
+        else:
+            x_wing_root = float(np.interp(y_root_abs, plan["y"], plan["x_le"]))
+            c_local = float(np.interp(y_root_abs, plan["y"], plan["c"]))
+            x_te_center = float(plan["x_le"][0]) + float(plan["c"][0])
+
+        s_fin = self.single_fin_area_m2()
+        s_wet_fins = 2.0 * self.num_fins * s_fin
+        mass_total = float(s_wet_fins * sigma)
+        mass_single = float(mass_total / self.num_fins)
+
+        if tail is not None and tail.enabled and tail.mount_fins_on_tail and self.is_single:
+            x_fin_le = float(x_te_center + tail.length_m - self.root_chord_m)
+            z_base = float(z_surf + tail.z_offset_m + 0.5 * tail.tip_diameter_m)
+        else:
+            x_fin_le = float(x_wing_root + self.x_offset_fraction * c_local)
+            z_base = float(z_surf)
+
+        c_mac_fin = self.mac_m()
+        x_cg_fin = float(x_fin_le + 0.4 * c_mac_fin)
+
+        lam = float(self.taper_ratio)
+        h_mac = float(self.height_m * (1.0 + 2.0 * lam) / (3.0 * (1.0 + lam)))
+        x_ac_fin = float(x_fin_le + h_mac * float(np.tan(np.radians(self.sweep_deg))) + 0.25 * c_mac_fin)
+
+        cant_rad = float(np.radians(self.cant_deg))
+        z_cg_fin = float(z_base + 0.45 * self.height_m * np.cos(cant_rad))
+
+        if self.is_single:
+            y_cg_abs = 0.0
+            y_positions = [0.0]
+        else:
+            y_cg_abs = float(y_root_abs + 0.45 * self.height_m * np.sin(cant_rad))
+            y_positions = [-y_cg_abs, y_cg_abs]
+
+        return {
+            "num_fins": self.num_fins,
+            "s_fin_m2": float(s_fin),
+            "s_wet_fins_m2": float(s_wet_fins),
+            "mass_total_kg": mass_total,
+            "mass_single_kg": mass_single,
+            "x_le_fin_m": x_fin_le,
+            "x_cg_fin_m": x_cg_fin,
+            "x_ac_fin_m": x_ac_fin,
+            "y_root_abs_m": float(y_root_abs),
+            "y_cg_abs_m": float(y_cg_abs),
+            "z_cg_fin_m": z_cg_fin,
+            "y_positions_m": y_positions,
+        }
+
+    def components(
+        self,
+        plan: Planform | Mapping[str, Any],
+        surface_density_kg_m2: float,
+        *,
+        z_wing_surface_m: float = 0.0,
+        tail: TailConfig | None = None,
+    ) -> list[MassComponent]:
+        """Return discrete MassComponent entries for enabled single/central or twin vertical fins."""
+        if not self.enabled:
+            return []
+        props = self.mass_properties(
+            plan,
+            surface_density_kg_m2,
+            z_wing_surface_m=z_wing_surface_m,
+            tail=tail,
+        )
+        m_one = props["mass_single_kg"]
+        x_cg = props["x_cg_fin_m"]
+        z_cg = props["z_cg_fin_m"]
+        if self.is_single:
+            return [
+                MassComponent(
+                    name="Dérive centrale",
+                    mass_kg=m_one,
+                    x_m=x_cg,
+                    y_m=0.0,
+                    z_m=z_cg,
+                    provisional=False,
+                )
+            ]
+        y_abs = props["y_cg_abs_m"]
+        return [
+            MassComponent(
+                name="Dérive — gauche",
+                mass_kg=m_one,
+                x_m=x_cg,
+                y_m=-y_abs,
+                z_m=z_cg,
+                provisional=False,
+            ),
+            MassComponent(
+                name="Dérive — droit",
+                mass_kg=m_one,
+                x_m=x_cg,
+                y_m=y_abs,
+                z_m=z_cg,
+                provisional=False,
+            ),
+        ]
+
+
+@dataclass
+class TailConfig:
+    """Parametric rear tail cone or boom-pod body attached to the wing center section."""
+
+    enabled: bool = False
+    style: TailStyle = "cone"
+    length_m: float = 0.35
+    root_diameter_m: float = 0.065
+    tip_diameter_m: float = 0.028
+    z_offset_m: float = 0.0
+    wall_thickness_m: float = 0.0015
+    material: TailMaterial = "carbon_composite"
+    material_density_kg_m3: float | None = None
+    boom_diameter_m: float = 0.018
+    pod_length_fraction: float = 0.35
+    root_overlap_m: float = 0.03
+    mount_fins_on_tail: bool = False
+
+    afterbody: AfterbodyTailConfig | None = None
+
+    def __post_init__(self) -> None:
+        """Restore serialized advanced sections and synchronize legacy dimensions."""
+        if isinstance(self.afterbody, dict):
+            self.afterbody = AfterbodyTailConfig(**self.afterbody)
+        if self.afterbody is not None:
+            self.enabled = self.afterbody.enabled
+            self.length_m = self.afterbody.length_m
+            self.root_diameter_m = max(self.afterbody.root_height_m, self.afterbody.root_width_m)
+            self.tip_diameter_m = max(self.afterbody.base_height_m, self.afterbody.base_width_m)
+        self.enabled = bool(self.enabled)
+        if self.style not in {"cone", "boom_pod"}:
+            raise ValueError(
+                f"TailConfig.style invalide : {self.style!r} ('cone' ou 'boom_pod' attendu)."
+            )
+        self.length_m = _require_range(
+            self.length_m, 0.03, 3.0, "TailConfig.length_m"
+        )
+        self.root_diameter_m = _require_range(
+            self.root_diameter_m, 0.006, 0.80, "TailConfig.root_diameter_m"
+        )
+        self.tip_diameter_m = _require_range(
+            self.tip_diameter_m, 0.004, 0.80, "TailConfig.tip_diameter_m"
+        )
+        self.z_offset_m = _require_range(
+            self.z_offset_m, -0.50, 0.50, "TailConfig.z_offset_m"
+        )
+        self.wall_thickness_m = _require_range(
+            self.wall_thickness_m, 0.0002, 0.05, "TailConfig.wall_thickness_m"
+        )
+        if self.material not in TAIL_MATERIAL_DENSITIES_KG_M3:
+            raise ValueError(
+                f"TailConfig.material invalide : {self.material!r} "
+                f"(attendu dans {sorted(TAIL_MATERIAL_DENSITIES_KG_M3)})."
+            )
+        if self.material_density_kg_m3 is not None:
+            self.material_density_kg_m3 = _require_range(
+                self.material_density_kg_m3, 100.0, 10000.0, "TailConfig.material_density_kg_m3"
+            )
+        self.boom_diameter_m = _require_range(
+            self.boom_diameter_m, 0.004, 0.40, "TailConfig.boom_diameter_m"
+        )
+        self.pod_length_fraction = _require_range(
+            self.pod_length_fraction, 0.15, 0.70, "TailConfig.pod_length_fraction"
+        )
+        self.root_overlap_m = _require_range(
+            self.root_overlap_m, 0.0, 0.25, "TailConfig.root_overlap_m"
+        )
+        self.mount_fins_on_tail = bool(self.mount_fins_on_tail)
+
+    @property
+    def effective_density_kg_m3(self) -> float:
+        """Return material volumetric density in kg/m^3."""
+        if self.material_density_kg_m3 is not None:
+            return float(self.material_density_kg_m3)
+        return float(TAIL_MATERIAL_DENSITIES_KG_M3[self.material])
+
+    def radius_profile(self, u: np.ndarray) -> np.ndarray:
+        """Return outer radius r(u) (m) along dimensionless axial coordinate u in [0, 1]."""
+        u_arr = np.clip(np.asarray(u, dtype=float), 0.0, 1.0)
+        if self.afterbody is not None:
+            return self.afterbody.axes(u_arr)[1]
+        r_root = 0.5 * float(self.root_diameter_m)
+        r_tip = 0.5 * float(self.tip_diameter_m)
+        if self.style == "cone":
+            return r_root + (r_tip - r_root) * u_arr
+
+        # "boom_pod": smooth root fairing -> slender cylindrical boom -> rear propulsion pod
+        r_boom = min(0.5 * float(self.boom_diameter_m), r_root)
+        u_fair_end = 0.15
+        u_pod_start = max(u_fair_end + 0.10, 1.0 - float(self.pod_length_fraction))
+        r_pod_max = max(r_boom, 0.5 * max(self.tip_diameter_m, 0.75 * self.root_diameter_m))
+
+        r_out = np.full_like(u_arr, r_boom, dtype=float)
+        fair_mask = u_arr < u_fair_end
+        if np.any(fair_mask):
+            s = u_arr[fair_mask] / u_fair_end
+            r_out[fair_mask] = r_boom + (r_root - r_boom) * 0.5 * (1.0 + np.cos(np.pi * s))
+
+        pod_mask = u_arr > u_pod_start
+        if np.any(pod_mask):
+            s = (u_arr[pod_mask] - u_pod_start) / max(1.0 - u_pod_start, 1e-6)
+            # Smoothly expand from boom to pod max near s=0.35, then taper to r_tip at s=1.0
+            r_mid = r_boom + (r_pod_max - r_boom) * np.sin(np.pi * np.clip(s / 0.70, 0.0, 0.5))
+            taper_mask = s > 0.35
+            r_seg = r_mid.copy()
+            if np.any(taper_mask):
+                st = (s[taper_mask] - 0.35) / 0.65
+                r_seg[taper_mask] = r_pod_max + (r_tip - r_pod_max) * (st**1.2)
+            r_out[pod_mask] = r_seg
+        return r_out
+
+    def wetted_area_m2(self) -> float:
+        """Compute exterior wetted surface area (m^2) of the tail body of revolution."""
+        if not self.enabled:
+            return 0.0
+        if self.afterbody is not None:
+            return self.afterbody.shell_properties(1, 1)["wetted_area_m2"]
+        u = np.linspace(0.0, 1.0, 101)
+        x = u * float(self.length_m)
+        r = self.radius_profile(u)
+        dr_dx = np.gradient(r, x)
+        ds = np.sqrt(1.0 + dr_dx**2)
+        return float(2.0 * np.pi * trapz(r * ds, x))
+
+    def max_diameter_m(self) -> float:
+        """Return maximum outer diameter (m) along the tail body."""
+        if self.afterbody is not None:
+            return 2*max(float(axis.max()) for axis in self.afterbody.axes(np.linspace(0, 1, 101)))
+        u = np.linspace(0.0, 1.0, 51)
+        return float(2.0 * np.max(self.radius_profile(u)))
+
+    def fineness_ratio(self) -> float:
+        """Return body fineness ratio f = L / D_max."""
+        return float(self.length_m / max(self.max_diameter_m(), 1e-6))
+
+    def hoerner_form_factor(self) -> float:
+        """Compute Raymer/Hoerner body-of-revolution form factor FF = 1 + 60/f^3 + f/400."""
+        f = self.fineness_ratio() if self.afterbody is not None else max(1.5, self.fineness_ratio())
+        return float(1.0 + 60.0 / (f**3) + f / 400.0)
+
+    def x_tip_m(self, plan: Planform | Mapping[str, Any]) -> float:
+        """Return longitudinal coordinate (m) of the rear tail tip."""
+        if isinstance(plan, Planform):
+            x_te_root = float(plan.x_le[0]) + float(plan.c[0])
+        else:
+            x_te_root = float(plan["x_le"][0]) + float(plan["c"][0])
+        return float(x_te_root + (self.length_m if self.enabled else 0.0))
+
+    def mass_properties(self, plan: Planform | Mapping[str, Any]) -> dict[str, float]:
+        """Integrate hollow-shell tail mass, CG coordinates, and moments of inertia about CG."""
+        if isinstance(plan, Planform):
+            x_te_root = float(plan.x_le[0]) + float(plan.c[0])
+        else:
+            x_te_root = float(plan["x_le"][0]) + float(plan["c"][0])
+
+        if not self.enabled:
+            return {
+                "mass_kg": 0.0,
+                "x_tail_start_m": x_te_root,
+                "x_tail_end_m": x_te_root,
+                "x_cg_m": x_te_root,
+                "z_cg_m": 0.0,
+                "wetted_area_m2": 0.0,
+                "Ixx_cg_kg_m2": 0.0,
+                "Iyy_cg_kg_m2": 0.0,
+                "Izz_cg_kg_m2": 0.0,
+            }
+
+        if self.afterbody is not None:
+            props = self.afterbody.shell_properties(self.effective_density_kg_m3, self.wall_thickness_m)
+            props["x_cg_m"] += x_te_root
+            props["z_cg_m"] += self.z_offset_m
+            props.update(x_tail_start_m=x_te_root, x_tail_end_m=x_te_root+self.length_m)
+            return props
+        rho = self.effective_density_kg_m3
+        u = np.linspace(0.0, 1.0, 101)
+        x_rel = u * float(self.length_m)
+        r_out = self.radius_profile(u)
+        r_in = np.maximum(0.0, r_out - float(self.wall_thickness_m))
+        area_sec = np.pi * (r_out**2 - r_in**2)
+        dm_dx = rho * area_sec
+
+        mass_kg = float(trapz(dm_dx, x_rel))
+        x_cg_rel = float(trapz(x_rel * dm_dx, x_rel) / max(mass_kg, 1e-12))
+        x_cg = float(x_te_root + x_cg_rel)
+        z_cg = float(self.z_offset_m)
+
+        # Exact rotational inertia of hollow axial slices about tail CG
+        dixx_dx = 0.5 * dm_dx * (r_out**2 + r_in**2)
+        ixx_cg = float(trapz(dixx_dx, x_rel))
+        iyy_cg = float(trapz(dm_dx * ((x_rel - x_cg_rel) ** 2 + 0.25 * (r_out**2 + r_in**2)), x_rel))
+        izz_cg = float(iyy_cg)
+
+        return {
+            "mass_kg": mass_kg,
+            "x_tail_start_m": x_te_root,
+            "x_tail_end_m": float(x_te_root + self.length_m),
+            "x_cg_m": x_cg,
+            "z_cg_m": z_cg,
+            "wetted_area_m2": self.wetted_area_m2(),
+            "Ixx_cg_kg_m2": ixx_cg,
+            "Iyy_cg_kg_m2": iyy_cg,
+            "Izz_cg_kg_m2": izz_cg,
+        }
+
+    def components(self, plan: Planform | Mapping[str, Any]) -> list[MassComponent]:
+        """Return a discrete MassComponent for the tail structure when enabled."""
+        if not self.enabled:
+            return []
+        props = self.mass_properties(plan)
+        if props["mass_kg"] <= 0.0:
+            return []
+        label = "Cône de queue arrière" if self.style == "cone" else "Poutre & nacelle de queue"
+        return [
+            MassComponent(
+                name=label,
+                mass_kg=props["mass_kg"],
+                x_m=props["x_cg_m"],
+                y_m=0.0,
+                z_m=props["z_cg_m"],
+                provisional=False,
+            )
+        ]
+
+
+@dataclass
+class PropellerConfig:
+    """Parametric rear pusher propeller, motor, and ESC configuration."""
+
+    enabled: bool = False
+    diameter_m: float = 0.254
+    pitch_m: float = 0.1524
+    num_blades: int = 2
+    hub_diameter_m: float = 0.035
+    spinner_length_m: float = 0.045
+    x_clearance_m: float = 0.03
+    z_offset_m: float = 0.0
+    thrust_tilt_deg: float = 0.0
+    motor_mass_kg: float = 0.12
+    prop_mass_kg: float = 0.025
+    esc_mass_kg: float = 0.035
+    ground_clearance_min_m: float = 0.04
+    motor_kv_rpm_per_volt: float | None = None
+    folding: bool = False
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.diameter_m = _require_positive(self.diameter_m, "PropellerConfig.diameter_m")
+        self.pitch_m = _require_positive(self.pitch_m, "PropellerConfig.pitch_m")
+        if (
+            isinstance(self.num_blades, bool)
+            or not isinstance(self.num_blades, (int, np.integer))
+            or int(self.num_blades) not in {2, 3, 4}
+        ):
+            raise ValueError(
+                f"PropellerConfig.num_blades doit être un entier dans {{2, 3, 4}} (reçu {self.num_blades!r})."
+            )
+        self.num_blades = int(self.num_blades)
+        self.hub_diameter_m = _require_positive(self.hub_diameter_m, "PropellerConfig.hub_diameter_m")
+        if self.hub_diameter_m >= self.diameter_m:
+            raise ValueError("PropellerConfig.hub_diameter_m doit être strictement inférieur à diameter_m.")
+        self.spinner_length_m = _require_non_negative(
+            self.spinner_length_m, "PropellerConfig.spinner_length_m"
+        )
+        self.x_clearance_m = _require_finite(self.x_clearance_m, "PropellerConfig.x_clearance_m")
+        if self.x_clearance_m < 0.015:
+            raise ValueError(
+                "PropellerConfig.x_clearance_m doit être >= 0.015 m (garde minimale anti-collision)."
+            )
+        self.z_offset_m = _require_finite(self.z_offset_m, "PropellerConfig.z_offset_m")
+        self.thrust_tilt_deg = _require_range(
+            self.thrust_tilt_deg, -45.0, 45.0, "PropellerConfig.thrust_tilt_deg"
+        )
+        self.motor_mass_kg = _require_non_negative(self.motor_mass_kg, "PropellerConfig.motor_mass_kg")
+        self.prop_mass_kg = _require_non_negative(self.prop_mass_kg, "PropellerConfig.prop_mass_kg")
+        self.esc_mass_kg = _require_non_negative(self.esc_mass_kg, "PropellerConfig.esc_mass_kg")
+        self.ground_clearance_min_m = _require_non_negative(
+            self.ground_clearance_min_m, "PropellerConfig.ground_clearance_min_m"
+        )
+
+    def disk_area_m2(self) -> float:
+        """Return swept actuator-disk annular area A_disk = pi * (R^2 - R_hub^2) in m^2."""
+        r_tip = 0.5 * float(self.diameter_m)
+        r_hub = 0.5 * float(self.hub_diameter_m)
+        return float(np.pi * (r_tip**2 - r_hub**2))
+
+    def mass_properties(
+        self,
+        plan: Planform | Mapping[str, Any],
+        *,
+        tail: TailConfig | None = None,
+    ) -> dict[str, float]:
+        """Compute rear propulsion masses and longitudinal/vertical positions from root TE or tail tip."""
+        if not self.enabled:
+            return {
+                "propeller_mass": 0.0,
+                "motor_mass": 0.0,
+                "esc_mass": 0.0,
+                "total_mass_kg": 0.0,
+                "x_te_root_m": 0.0,
+                "x_prop_m": 0.0,
+                "x_motor_m": 0.0,
+                "x_esc_m": 0.0,
+                "z_offset_m": 0.0,
+            }
+
+        if isinstance(plan, Planform):
+            x_le_root = float(plan.x_le[0])
+            c_root = float(plan.c[0])
+        else:
+            x_le_root = float(plan["x_le"][0])
+            c_root = float(plan["c"][0])
+
+        x_te_root = float(x_le_root + c_root)
+        tail_ext = float(tail.length_m) if (tail is not None and tail.enabled) else 0.0
+        tail_z = float(tail.z_offset_m) if (tail is not None and tail.enabled) else 0.0
+        x_prop = float(x_te_root + tail_ext + float(self.x_clearance_m))
+        x_motor = float(x_prop - 0.025)
+        x_esc = float(x_prop - 0.060)
+        z_elem = float(tail_z + float(self.z_offset_m))
+        m_prop = float(self.prop_mass_kg)
+        m_motor = float(self.motor_mass_kg)
+        m_esc = float(self.esc_mass_kg)
+        return {
+            "propeller_mass": m_prop,
+            "motor_mass": m_motor,
+            "esc_mass": m_esc,
+            "total_mass_kg": float(m_prop + m_motor + m_esc),
+            "x_te_root_m": x_te_root,
+            "x_prop_m": x_prop,
+            "x_motor_m": x_motor,
+            "x_esc_m": x_esc,
+            "z_offset_m": z_elem,
+        }
+
+    def components(
+        self,
+        plan: Planform | Mapping[str, Any],
+        *,
+        tail: TailConfig | None = None,
+    ) -> list[MassComponent]:
+        """Return discrete positive-mass MassComponents for propeller, motor, and ESC."""
+        if not self.enabled:
+            return []
+        props = self.mass_properties(plan, tail=tail)
+        specs = (
+            ("Hélice arrière", props["propeller_mass"], props["x_prop_m"]),
+            ("Moteur brushless arrière", props["motor_mass"], props["x_motor_m"]),
+            ("ESC arrière", props["esc_mass"], props["x_esc_m"]),
+        )
+        return [
+            MassComponent(
+                name=name,
+                mass_kg=mass,
+                x_m=x_pos,
+                y_m=0.0,
+                z_m=props["z_offset_m"],
+                provisional=False,
+            )
+            for name, mass, x_pos in specs
+            if mass > 0.0
+        ]
+
+
+@dataclass
+class JetConfig:
+    """Parametric micro-turbine jet or electric ducted fan (EDF) propulsion unit."""
+
+    enabled: bool = False
+    subtype: JetSubtype = "micro_turbine"
+    thrust_static_n: float = 18.0
+    exhaust_diameter_m: float = 0.042
+    inlet_diameter_m: float = 0.056
+    nacelle_length_m: float = 0.18
+    exhaust_velocity_ms: float | None = None
+    tsfc_kg_per_ns: float = 3.8e-5
+    fuel_mass_kg: float = 0.25
+    edf_efficiency: float = 0.62
+    dry_mass_kg: float = 0.35
+    x_offset_m: float = 0.0
+    z_offset_m: float = 0.045
+    thrust_tilt_deg: float = 0.0
+    altitude_lapse_exp: float = 0.70
+    edf_constant_jet_power: bool = False
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        if self.subtype not in {"micro_turbine", "edf"}:
+            raise ValueError(
+                f"JetConfig.subtype invalide : {self.subtype!r} ('micro_turbine' ou 'edf' attendu)."
+            )
+        self.thrust_static_n = _require_range(
+            self.thrust_static_n, 0.5, 5000.0, "JetConfig.thrust_static_n"
+        )
+        self.exhaust_diameter_m = _require_range(
+            self.exhaust_diameter_m, 0.01, 0.50, "JetConfig.exhaust_diameter_m"
+        )
+        self.inlet_diameter_m = _require_range(
+            self.inlet_diameter_m, 0.01, 0.60, "JetConfig.inlet_diameter_m"
+        )
+        self.nacelle_length_m = _require_range(
+            self.nacelle_length_m, 0.04, 2.0, "JetConfig.nacelle_length_m"
+        )
+        if self.exhaust_velocity_ms is not None:
+            self.exhaust_velocity_ms = _require_range(
+                self.exhaust_velocity_ms, 15.0, 1200.0, "JetConfig.exhaust_velocity_ms"
+            )
+        self.tsfc_kg_per_ns = _require_range(
+            self.tsfc_kg_per_ns, 0.0, 5e-3, "JetConfig.tsfc_kg_per_ns"
+        )
+        self.fuel_mass_kg = _require_range(
+            self.fuel_mass_kg, 0.0, 50.0, "JetConfig.fuel_mass_kg"
+        )
+        self.edf_efficiency = _require_range(
+            self.edf_efficiency, 0.10, 0.95, "JetConfig.edf_efficiency"
+        )
+        self.dry_mass_kg = _require_range(
+            self.dry_mass_kg, 0.01, 50.0, "JetConfig.dry_mass_kg"
+        )
+        self.x_offset_m = _require_range(
+            self.x_offset_m, -1.0, 2.0, "JetConfig.x_offset_m"
+        )
+        self.z_offset_m = _require_range(
+            self.z_offset_m, -0.50, 0.50, "JetConfig.z_offset_m"
+        )
+        self.thrust_tilt_deg = _require_range(
+            self.thrust_tilt_deg, -30.0, 30.0, "JetConfig.thrust_tilt_deg"
+        )
+        self.altitude_lapse_exp = _require_range(
+            self.altitude_lapse_exp, 0.30, 1.20, "JetConfig.altitude_lapse_exp"
+        )
+
+    def exhaust_area_m2(self) -> float:
+        """Return nozzle exit cross-sectional area A_e = pi * D_e^2 / 4 in m^2."""
+        return float(0.25 * np.pi * (self.exhaust_diameter_m**2))
+
+    def inlet_area_m2(self) -> float:
+        """Return intake capture cross-sectional area A_i = pi * D_i^2 / 4 in m^2."""
+        return float(0.25 * np.pi * (self.inlet_diameter_m**2))
+
+    def outer_diameter_m(self) -> float:
+        """Return outer aerodynamic fairing diameter of the jet nacelle (m)."""
+        return float(1.12 * max(self.inlet_diameter_m, self.exhaust_diameter_m))
+
+    def effective_exhaust_velocity_ms(self, rho_air: float = RHO_SEA_LEVEL_ISA) -> float:
+        """Return nozzle exit jet velocity V_e (m/s), explicit or derived from T_0 = rho_e * A_e * V_e^2."""
+        if self.exhaust_velocity_ms is not None:
+            return float(self.exhaust_velocity_ms)
+        rho_amb = _require_positive(rho_air, "rho_air")
+        # Hot turbine exhaust ~850 K reduces exit gas density (~0.34 * rho_0); EDF is cold air.
+        rho_exit = (0.34 * rho_amb) if self.subtype == "micro_turbine" else rho_amb
+        a_e = self.exhaust_area_m2()
+        return float(np.sqrt(self.thrust_static_n / max(rho_exit * a_e, 1e-12)))
+
+    def static_mass_flow_kg_s(self, rho_air: float = RHO_SEA_LEVEL_ISA) -> float:
+        """Return sea-level static mass flow rate mdot_0 = T_0 / V_e in kg/s."""
+        v_e = self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
+        density_ratio = _require_positive(rho_air, "rho_air") / RHO_SEA_LEVEL_ISA
+        return float((self.thrust_static_n / max(v_e, 1e-6)) * (density_ratio**self.altitude_lapse_exp))
+
+    def ram_drag_n(self, v_inf_ms: float, rho_air: float = RHO_SEA_LEVEL_ISA) -> float:
+        """Return intake ram drag D_ram = mdot(rho) * V_inf in newtons."""
+        v_inf = _require_non_negative(v_inf_ms, "v_inf_ms")
+        return float(self.static_mass_flow_kg_s(rho_air) * v_inf)
+
+    @property
+    def uses_edf_momentum(self) -> bool:
+        """Indicate whether this EDF uses the constant kinetic power model."""
+        return self.subtype == "edf" and self.edf_constant_jet_power
+
+    def _edf_effective_exit_area_m2(self) -> float:
+        """Calibrate the effective flow area from sea-level static thrust and exit speed."""
+        exit_speed = self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
+        return self.thrust_static_n / (RHO_SEA_LEVEL_ISA * exit_speed**2)
+
+    def edf_electric_power_w(self, thrust_n: float, speed_ms: float, rho_air: float = RHO_SEA_LEVEL_ISA) -> float:
+        """Return EDF electrical power at a requested net axial thrust."""
+        if self.uses_edf_momentum:
+            jet_power = edf_jet_power_for_thrust(thrust_n, speed_ms, rho_air, self._edf_effective_exit_area_m2())
+        else:
+            jet_power = thrust_n * speed_ms
+        return jet_power / self.edf_efficiency
+
+    def available_thrust_n(
+        self,
+        v_inf_ms: float,
+        rho_air: float = RHO_SEA_LEVEL_ISA,
+        *,
+        edf_power_limit_w: float | None = None,
+    ) -> float:
+        """Return net axial thrust, subject to the optional EDF electrical budget."""
+        if self.uses_edf_momentum:
+            jet_power = 0.5 * self.thrust_static_n * self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
+            if edf_power_limit_w is not None:
+                limit = _require_non_negative(edf_power_limit_w, "edf_power_limit_w")
+                jet_power = min(jet_power, limit * self.edf_efficiency)
+            point = constant_power_edf(v_inf_ms, rho_air, self._edf_effective_exit_area_m2(), jet_power)
+            return point.thrust_n
+        v_inf = _require_non_negative(v_inf_ms, "v_inf_ms")
+        v_e = self.effective_exhaust_velocity_ms(RHO_SEA_LEVEL_ISA)
+        mdot = self.static_mass_flow_kg_s(rho_air)
+        return float(max(0.0, mdot * (v_e - v_inf)))
+
+    def nacelle_wetted_area_m2(self) -> float:
+        """Compute exterior wetted surface area (m^2) of the jet nacelle shroud."""
+        if not self.enabled:
+            return 0.0
+        r_in = 0.5 * float(self.inlet_diameter_m) * 1.12
+        r_ex = 0.5 * float(self.exhaust_diameter_m) * 1.12
+        slant = float(np.hypot(self.nacelle_length_m, r_in - r_ex))
+        return float(np.pi * (r_in + r_ex) * slant)
+
+    def nacelle_form_factor(self) -> float:
+        """Compute Raymer nacelle form factor FF = 1 + 0.35 / (L / D_max)."""
+        f = max(0.8, float(self.nacelle_length_m) / max(self.outer_diameter_m(), 1e-6))
+        return float(1.0 + 0.35 / f)
+
+    def mass_properties(
+        self,
+        plan: Planform | Mapping[str, Any],
+        *,
+        tail: TailConfig | None = None,
+    ) -> dict[str, float]:
+        """Compute jet nacelle mass, fuel mass (if micro-turbine), and longitudinal/vertical CG."""
+        if isinstance(plan, Planform):
+            x_te_root = float(plan.x_le[0]) + float(plan.c[0])
+        else:
+            x_te_root = float(plan["x_le"][0]) + float(plan["c"][0])
+
+        if not self.enabled:
+            return {
+                "dry_mass_kg": 0.0,
+                "fuel_mass_kg": 0.0,
+                "total_mass_kg": 0.0,
+                "x_inlet_m": x_te_root,
+                "x_exhaust_m": x_te_root,
+                "x_jet_m": x_te_root,
+                "z_jet_m": 0.0,
+                "wetted_area_m2": 0.0,
+            }
+
+        tail_ext = float(tail.length_m) if (tail is not None and tail.enabled) else 0.0
+        tail_z = float(tail.z_offset_m) if (tail is not None and tail.enabled) else 0.0
+        # Rear exhaust aligns with anchor point (root TE or tail tip) + x_offset_m
+        x_exhaust = float(x_te_root + tail_ext + float(self.x_offset_m))
+        x_inlet = float(x_exhaust - float(self.nacelle_length_m))
+        x_jet_cg = float(x_inlet + 0.55 * float(self.nacelle_length_m))
+        z_jet = float(tail_z + float(self.z_offset_m))
+        fuel_m = float(self.fuel_mass_kg) if self.subtype == "micro_turbine" else 0.0
+        dry_m = float(self.dry_mass_kg)
+        return {
+            "dry_mass_kg": dry_m,
+            "fuel_mass_kg": fuel_m,
+            "total_mass_kg": float(dry_m + fuel_m),
+            "x_inlet_m": x_inlet,
+            "x_exhaust_m": x_exhaust,
+            "x_jet_m": x_jet_cg,
+            "z_jet_m": z_jet,
+            "wetted_area_m2": self.nacelle_wetted_area_m2(),
+        }
+
+    def components(
+        self,
+        plan: Planform | Mapping[str, Any],
+        *,
+        tail: TailConfig | None = None,
+    ) -> list[MassComponent]:
+        """Return discrete MassComponents for the jet unit and optional fuel tank."""
+        if not self.enabled:
+            return []
+        props = self.mass_properties(plan, tail=tail)
+        comps: list[MassComponent] = []
+        if props["dry_mass_kg"] > 0.0:
+            label = "Micro-réacteur / nacelle" if self.subtype == "micro_turbine" else "Turbine EDF / nacelle"
+            comps.append(
+                MassComponent(
+                    name=label,
+                    mass_kg=props["dry_mass_kg"],
+                    x_m=props["x_jet_m"],
+                    y_m=0.0,
+                    z_m=props["z_jet_m"],
+                    provisional=False,
+                )
+            )
+        if props["fuel_mass_kg"] > 0.0:
+            # Fuel tank placed forward of the jet nacelle (near mid-root / CG region)
+            if isinstance(plan, Planform):
+                x_fuel = float(plan.x_le[0]) + 0.45 * float(plan.c[0])
+            else:
+                x_fuel = float(plan["x_le"][0]) + 0.45 * float(plan["c"][0])
+            comps.append(
+                MassComponent(
+                    name="Carburant réacteur",
+                    mass_kg=props["fuel_mass_kg"],
+                    x_m=x_fuel,
+                    y_m=0.0,
+                    z_m=0.0,
+                    provisional=False,
+                )
+            )
+        return comps
+
+
+@dataclass
+class PropulsionConfig:
+    """Unified propulsion selector coordinating PropellerConfig, JetConfig, or unpowered glider."""
+
+    mode: PropulsionMode = "none"
+    propeller: PropellerConfig = field(default_factory=PropellerConfig)
+    jet: JetConfig = field(default_factory=JetConfig)
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"propeller", "jet", "none"}:
+            raise ValueError(
+                f"PropulsionConfig.mode invalide : {self.mode!r} ('propeller', 'jet' ou 'none' attendu)."
+            )
+        if not isinstance(self.propeller, PropellerConfig):
+            raise ValueError("PropulsionConfig.propeller doit être une instance de PropellerConfig.")
+        if not isinstance(self.jet, JetConfig):
+            raise ValueError("PropulsionConfig.jet doit être une instance de JetConfig.")
+        if self.mode == "propeller":
+            self.propeller.enabled = True
+            self.jet.enabled = False
+        elif self.mode == "jet":
+            self.jet.enabled = True
+            self.propeller.enabled = False
+        else:
+            if self.propeller.enabled and not self.jet.enabled:
+                self.mode = "propeller"
+            elif self.jet.enabled and not self.propeller.enabled:
+                self.mode = "jet"
+            else:
+                self.propeller.enabled = False
+                self.jet.enabled = False
+
+
+@dataclass
+class CfdSelectionCriteria:
+    """Hard guardrails and hybrid VLM/CFD recalibration settings for compromise selection."""
+
+    max_cl_drop_pct: float = 25.0       # Seuil d'élimination décollement (%)
+    require_cauchy_convergence: bool = True
+    sm_min: float = 0.03
+    sm_max: float = 0.15
+    use_direct_cfd_metrics: bool = True
+    apply_delta_calibration: bool = True
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.max_cl_drop_pct) or not (0.0 < self.max_cl_drop_pct <= 100.0):
+            raise ValueError("max_cl_drop_pct doit être fini et compris dans ]0, 100].")
+        if not (np.isfinite(self.sm_min) and np.isfinite(self.sm_max)) or self.sm_min > self.sm_max:
+            raise ValueError("sm_min et sm_max doivent être finis avec sm_min <= sm_max.")
+        self.max_cl_drop_pct = float(self.max_cl_drop_pct)
+        self.require_cauchy_convergence = bool(self.require_cauchy_convergence)
+        self.sm_min = float(self.sm_min)
+        self.sm_max = float(self.sm_max)
+        self.use_direct_cfd_metrics = bool(self.use_direct_cfd_metrics)
+        self.apply_delta_calibration = bool(self.apply_delta_calibration)
+
+
+@dataclass
 class JobConfig:
     """Aggregate mission, constraint, resolution, objective, and bound settings."""
 
@@ -1410,6 +2468,12 @@ class JobConfig:
     constraints: Constraints = field(default_factory=Constraints)
     mass_breakdown: MassBreakdown = field(default_factory=MassBreakdown)
     winglets: WingletConfig = field(default_factory=WingletConfig)
+    fins: FinConfig = field(default_factory=FinConfig)
+    tail: TailConfig = field(default_factory=TailConfig)
+    propeller: PropellerConfig = field(default_factory=PropellerConfig)
+    jet: JetConfig = field(default_factory=JetConfig)
+    propulsion: PropulsionConfig = field(default_factory=PropulsionConfig)
+    cfd_criteria: CfdSelectionCriteria = field(default_factory=CfdSelectionCriteria)
     resolution: Resolution = field(default_factory=Resolution)
     algo: Algo = field(default_factory=Algo)
     objectives: list[str] = field(default_factory=lambda: ["endurance", "stability", "vmax", "vstall"])
@@ -1417,35 +2481,100 @@ class JobConfig:
     bounds: dict[str, list] = field(default_factory=dict)
     name: str = "projet"
     param_mode: str = "smooth"
+    root_profile: str = "MH 60 (Réf. Reflex)"
+    tip_profile: str = "Identique emplanture"
 
     def __post_init__(self) -> None:
-        """Validate configuration fields and enforce mode-specific guardrails."""
+        """Validate configuration fields, synchronize propulsion, and enforce mode guardrails."""
         if self.param_mode not in {"smooth", "legacy"}:
             raise ValueError(f"Mode de paramétrisation invalide : {self.param_mode!r}")
         if not self.objectives or any(obj not in OBJECTIVES for obj in self.objectives):
             raise ValueError("La liste des objectifs contient au moins un identifiant invalide.")
+
+        self._sync_propulsion_contract()
+
         if self.param_mode == "legacy":
             self.constraints.check_directional = False
             self.constraints.check_ar = False
-        if self.param_mode == "smooth" and self.winglets.enabled:
+        if (self.param_mode == "smooth" and self.winglets.enabled) or self.fins.enabled:
             self.constraints.check_directional = True
-            self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+            cnb_candidates = [self.constraints.cnb_min]
+            if self.param_mode == "smooth" and self.winglets.enabled:
+                cnb_candidates.append(self.winglets.cnb_min)
+            if self.fins.enabled:
+                cnb_candidates.append(self.fins.cnb_min)
+            self.constraints.cnb_min = max(cnb_candidates)
         if self.mass_breakdown.enabled:
             self.constraints.check_physical_cg = True
         self.validate_bounds()
+
+    def _sync_propulsion_contract(self) -> None:
+        """Keep job.propeller, job.jet, and job.propulsion mutually synchronized."""
+        default_prop = PropellerConfig()
+        default_jet = JetConfig()
+
+        if self.propulsion.mode == "jet":
+            if self.jet == default_jet and self.propulsion.jet != default_jet:
+                self.jet = self.propulsion.jet
+            self.jet.enabled = True
+            self.propeller.enabled = False
+            self.propulsion.propeller = self.propeller
+            self.propulsion.jet = self.jet
+        elif self.propulsion.mode == "propeller":
+            if self.propeller == default_prop and self.propulsion.propeller != default_prop:
+                self.propeller = self.propulsion.propeller
+            self.propeller.enabled = True
+            self.jet.enabled = False
+            self.propulsion.propeller = self.propeller
+            self.propulsion.jet = self.jet
+        else:
+            if self.propeller.enabled and not self.jet.enabled:
+                self.propulsion.mode = "propeller"
+                self.jet.enabled = False
+            elif self.jet.enabled and not self.propeller.enabled:
+                self.propulsion.mode = "jet"
+                self.propeller.enabled = False
+            elif self.propeller.enabled and self.jet.enabled:
+                # Prefer explicit propeller for legacy compatibility if both were toggled
+                self.propulsion.mode = "propeller"
+                self.jet.enabled = False
+            self.propulsion.propeller = self.propeller
+            self.propulsion.jet = self.jet
+
+    @property
+    def active_propulsion_mode(self) -> PropulsionMode:
+        """Resolve active propulsion mode even if legacy code mutated job.propeller.enabled directly."""
+        if self.propeller.enabled and not self.jet.enabled:
+            return "propeller"
+        if self.jet.enabled and not self.propeller.enabled:
+            return "jet"
+        if self.propulsion.mode in {"propeller", "jet"}:
+            return self.propulsion.mode
+        return "none"
+
+    def set_propulsion_mode(self, mode: PropulsionMode) -> None:
+        """Switch propulsion mode atomically across propulsion, propeller, and jet sub-configs."""
+        if mode not in {"propeller", "jet", "none"}:
+            raise ValueError(f"Mode de propulsion invalide : {mode!r} ('propeller', 'jet' ou 'none' attendu).")
+        self.propulsion.mode = mode
+        self.propeller.enabled = mode == "propeller"
+        self.jet.enabled = mode == "jet"
+        self.propulsion.propeller = self.propeller
+        self.propulsion.jet = self.jet
 
     def apply_hardware_dict(
         self, data: dict[str, Any], *, source_path: str | None = None
     ) -> None:
         """Apply a validated external hardware inventory to this job configuration."""
         breakdown = MassBreakdown.from_hardware_dict(data, source_path=source_path)
-        self.mass_breakdown = breakdown
-        self.mission.fixed_mass_kg = breakdown.fixed_mass_kg()
-        self.constraints.check_physical_cg = True
         if "cg_tolerance_mac" in data:
             self.constraints.cg_tolerance_mac = _require_positive(
                 data["cg_tolerance_mac"], "cg_tolerance_mac"
             )
+        self.mass_breakdown = breakdown
+        if not breakdown.uses_detailed_inventory:
+            self.mission.fixed_mass_kg = breakdown.fixed_mass_kg()
+        self.constraints.check_physical_cg = True
 
     def load_hardware_json(self, path: str | Path) -> None:
         """Load an external hardware JSON file and synchronize mission/constraints."""
@@ -1486,6 +2615,9 @@ class JobConfig:
             self.constraints.check_ar = True
             if self.winglets.enabled:
                 self.constraints.cnb_min = max(self.constraints.cnb_min, self.winglets.cnb_min)
+        if self.fins.enabled:
+            self.constraints.check_directional = True
+            self.constraints.cnb_min = max(self.constraints.cnb_min, self.fins.cnb_min)
 
     def apply_effort_preset(self, effort_name: str) -> None:
         """Apply a named exploration effort preset to algorithm and resolution settings."""
@@ -1539,6 +2671,7 @@ class JobConfig:
     # -- (dé)sérialisation ------------------------------------------------ #
     def to_dict(self) -> dict:
         """Serialize this configuration to a plain dictionary."""
+        self._sync_propulsion_contract()
         return asdict(self)
 
     def to_json(self, path: str) -> None:
@@ -1551,7 +2684,7 @@ class JobConfig:
             json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
 
     @staticmethod
-    def from_dict(d: dict) -> "JobConfig":
+    def from_dict(d: dict) -> JobConfig:
         """Create a job configuration from a dictionary.
 
         Args:
@@ -1581,6 +2714,7 @@ class JobConfig:
                 servo if isinstance(servo, MassComponent) else MassComponent(**servo)
                 for servo in data.get("servos", MassBreakdown().servos)
             ]
+            data["items"] = [MassInventoryItem(**item) for item in data.get("items", [])]
             names = {f.name for f in fields(MassBreakdown)}
             return MassBreakdown(**{k: v for k, v in data.items() if k in names})
 
@@ -1592,49 +2726,82 @@ class JobConfig:
             param_mode = "legacy" if legacy_keys.intersection(serialized_bounds) else "smooth"
         assert param_mode in {"smooth", "legacy"}
 
+        prop_raw = d.get("propeller")
+        jet_raw = d.get("jet")
+        propulsion_raw = d.get("propulsion")
+        prop_obj = build(PropellerConfig, prop_raw)
+        jet_obj = build(JetConfig, jet_raw)
+        if isinstance(propulsion_raw, dict):
+            p_mode = propulsion_raw.get("mode", "none")
+            if prop_raw is None and isinstance(propulsion_raw.get("propeller"), dict):
+                prop_obj = build(PropellerConfig, propulsion_raw.get("propeller"))
+            if jet_raw is None and isinstance(propulsion_raw.get("jet"), dict):
+                jet_obj = build(JetConfig, propulsion_raw.get("jet"))
+            propulsion_obj = PropulsionConfig(mode=p_mode, propeller=prop_obj, jet=jet_obj)
+        else:
+            inferred_mode: PropulsionMode = (
+                "propeller" if prop_obj.enabled else ("jet" if jet_obj.enabled else "none")
+            )
+            propulsion_obj = PropulsionConfig(mode=inferred_mode, propeller=prop_obj, jet=jet_obj)
+
         return JobConfig(
             mission=build(Mission, d.get("mission")),
             constraints=build(Constraints, d.get("constraints")),
             mass_breakdown=build_mass_breakdown(d.get("mass_breakdown")),
             winglets=build(WingletConfig, d.get("winglets")),
+            fins=build(FinConfig, d.get("fins")),
+            tail=build(TailConfig, d.get("tail")),
+            propeller=prop_obj,
+            jet=jet_obj,
+            propulsion=propulsion_obj,
+            cfd_criteria=build(CfdSelectionCriteria, d.get("cfd_criteria")),
             resolution=build(Resolution, d.get("resolution")),
             algo=build(Algo, d.get("algo")),
             objectives=list(d.get("objectives", ["endurance", "stability", "vmax", "vstall"])),
             bounds={k: list(v) for k, v in (d.get("bounds") or {}).items()},
             name=d.get("name", "projet"),
             param_mode=param_mode,
+            root_profile=str(d.get("root_profile", "MH 60 (Réf. Reflex)")),
+            tip_profile=str(d.get("tip_profile", "Identique emplanture")),
         )
 
     @staticmethod
-    def from_json(path: str) -> "JobConfig":
-        """Load a job configuration from a UTF-8 JSON file.
+    def from_project_bytes(raw: bytes, filename: str) -> JobConfig:
+        """Import a legacy or normalized project without applying unreviewed drafts."""
+        from .io.datasheet_importer import import_datasheet
 
-        Args:
-            path: Source file path.
+        spec = import_datasheet(raw, filename)
+        if spec.draft or spec.kind != "aircraft" or spec.project is None:
+            raise ValueError("Le fichier ne contient pas de projet DroneOpt applicable.")
+        return JobConfig.from_dict(spec.project)
 
-        Returns:
-            A deserialized JobConfig instance.
-        """
-        with open(path, encoding="utf-8") as f:
-            return JobConfig.from_dict(json.load(f))
+    @staticmethod
+    def from_json(path: str) -> JobConfig:
+        """Load a legacy JSON or normalized JSON/YAML project from disk."""
+        source = Path(path)
+        # Some integrations supply extensionless legacy JSON files.
+        return JobConfig.from_project_bytes(source.read_bytes(), source.name if source.suffix else "project.json")
+
+
+OptimizationConfig = JobConfig
 
 
 # --------------------------------------------------------------------------- #
 # Objectifs disponibles
 # --------------------------------------------------------------------------- #
 OBJECTIVES: dict[str, dict[str, Any]] = {
-    "endurance": dict(label="Autonomie", unit="min", metric="endurance_min", maximize=True),
-    "finesse": dict(label="Finesse L/D", unit="", metric="finesse", maximize=True),
-    "stability": dict(label="Marge statique", unit="% CMA", metric="static_margin_pct", maximize=True),
-    "vmax": dict(label="Vitesse maximale", unit="m/s", metric="vmax_ms", maximize=True),
-    "vstall": dict(label="Vitesse de décrochage", unit="m/s", metric="vstall_ms", maximize=False),
-    "mass": dict(label="Masse totale", unit="kg", metric="mass_kg", maximize=False),
+    "endurance": {"label": "Autonomie", "unit": "min", "metric": "endurance_min", "maximize": True},
+    "finesse": {"label": "Finesse L/D", "unit": "", "metric": "finesse", "maximize": True},
+    "stability": {"label": "Marge statique", "unit": "% CMA", "metric": "static_margin_pct", "maximize": True},
+    "vmax": {"label": "Vitesse maximale", "unit": "m/s", "metric": "vmax_ms", "maximize": True},
+    "vstall": {"label": "Vitesse de décrochage", "unit": "m/s", "metric": "vstall_ms", "maximize": False},
+    "mass": {"label": "Masse totale", "unit": "kg", "metric": "mass_kg", "maximize": False},
 }
 
 EFFORT_PRESETS: dict[str, dict[str, int]] = {
-    "Aperçu (quelques minutes)": dict(pop_size=60, n_gen=40, spanwise=6, chordwise=4),
-    "Standard": dict(pop_size=120, n_gen=150, spanwise=8, chordwise=6),
-    "Approfondi (plusieurs heures)": dict(pop_size=200, n_gen=400, spanwise=12, chordwise=8),
+    "Aperçu (quelques minutes)": {"pop_size": 60, "n_gen": 40, "spanwise": 6, "chordwise": 4},
+    "Standard": {"pop_size": 120, "n_gen": 150, "spanwise": 8, "chordwise": 6},
+    "Approfondi (plusieurs heures)": {"pop_size": 200, "n_gen": 400, "spanwise": 12, "chordwise": 8},
 }
 
 

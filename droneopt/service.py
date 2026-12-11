@@ -1,28 +1,55 @@
 """Service layer orchestrating configuration, evaluation, compromise analysis, and export.
 
 Keeps all numerical calculations, aerodynamic evaluations, mass-balance accounting,
-and file-system run orchestration out of the Streamlit UI layer (`app.py`).
+and file-system run orchestration independent of the desktop interface.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+import zipfile
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from .aero import compute_vlm_polar, profile_cd0
+from .cfd_runner import (
+    BatchCfdCandidateResult,
+    CandidateResult,
+    CFDConfig,
+    CfdOptions,
+    allocate_cfd_cpu_cores,
+    detect_cfd_solvers,
+    launch_cfd_case,
+    list_cfd_cases,
+    load_cfd_results,
+    prepare_cfd_case,
+    read_cfd_status,
+    read_solver_log_tail,
+    run_cfd_batch,
+    run_single_cfd,
+    stop_cfd_case,
+)
+from .cfd_runner import (
+    default_standard_binary_dirs as default_standard_binary_dirs,
+)
+from .cfd_runner import (
+    resolve_resource_path as resolve_resource_path,
+)
 from .config import (
-    BatteryBay,
     EFFORT_PRESETS,
-    JobConfig,
+    MASS_INVENTORY_CATEGORIES,
     OBJECTIVES,
+    BatteryBay,
+    JobConfig,
     decode,
     infer_param_mode,
     keys_for,
@@ -30,18 +57,6 @@ from .config import (
     update_bounds_from_rows,
     variables_for,
     variables_near_bounds,
-)
-from .aero import profile_cd0
-from .cfd_runner import (
-    CFDConfig,
-    allocate_cfd_cpu_cores,
-    detect_cfd_solvers,
-    launch_cfd_case,
-    list_cfd_cases,
-    load_cfd_results,
-    read_cfd_status,
-    read_solver_log_tail,
-    stop_cfd_case,
 )
 from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
@@ -52,7 +67,10 @@ from .geometry_3d import (
     Viewer3DOptions,
     build_3d_plotter,
     build_airplane_3d,
+    build_propeller_3d_assembly,
     build_wing_mesh,
+    export_cad_step_assembly,
+    export_stl,
     export_stl_bytes,
     ingest_cfd_vtk,
     launch_native_cfd_viewer,
@@ -61,22 +79,58 @@ from .geometry_3d import (
     select_render_backend,
     validate_mesh,
 )
-from .plots import METRIC_LABELS
-from .selection import apply_filters, pareto_front, rank_designs
+from .geometry_3d import (
+    build_fast_aircraft_preview_mesh as build_fast_aircraft_preview_mesh,
+)
+from .geometry_3d import (
+    build_fast_propeller_preview_mesh as build_fast_propeller_preview_mesh,
+)
+from .selection import (
+    CfdSelectionCriteria,
+    RankedCandidate,
+    aero_fidelity_score,
+    apply_filters,
+    pareto_front,
+    rank_designs,
+    rank_pareto_with_cfd,
+    recalibrate_pareto_dataframe,
+)
+from .structure import compute_mass_and_cg
 
 DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
 DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
+
+METRIC_LABELS: dict[str, tuple[str, str, int]] = {
+    "mass_kg": ("Masse totale", "kg", 3),
+    "struct_mass_kg": ("Masse structurelle", "kg", 3),
+    "area_m2": ("Surface", "m²", 3),
+    "aspect_ratio": ("Allongement", "", 1),
+    "wing_loading_Npm2": ("Charge alaire", "N/m²", 1),
+    "CL_cruise": ("CL de croisière", "", 3),
+    "alpha_trim_deg": ("Incidence de trim", "°", 2),
+    "cm_trim": ("Cm au trim", "", 4),
+    "cnb": ("Cn_beta", "", 3),
+    "cl_ratio_max_cruise": ("cl/clmax maximal en croisière", "", 3),
+    "finesse": ("Finesse L/D", "", 1),
+    "oswald": ("Facteur d'Oswald", "", 2),
+    "power_W": ("Puissance électrique en croisière", "W", 1),
+    "endurance_min": ("Autonomie", "min", 0),
+    "v_endurance_ms": ("Vitesse d'endurance", "m/s", 1),
+    "vmax_ms": ("Vitesse maximale", "m/s", 1),
+    "vstall_ms": ("Vitesse de décrochage", "m/s", 1),
+    "CLmax_wing": ("CLmax de l'aile (estimé)", "", 2),
+    "static_margin_pct": ("Marge statique", "% CMA", 1),
+    "x_cg_frac_root": ("Position du CG / corde d'emplanture", "", 2),
+    "battery_x_opt_m": ("Position batterie optimale", "m", 3),
+}
 
 
 # --------------------------------------------------------------------------- #
 # Configuration & inventaire massique
 # --------------------------------------------------------------------------- #
-def import_job_config_bytes(raw_bytes: bytes) -> JobConfig:
-    """Decode UTF-8 JSON bytes and return a strictly validated JobConfig."""
-    import_data = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(import_data, dict):
-        raise ValueError("Le fichier JSON doit contenir un objet de configuration.")
-    return JobConfig.from_dict(import_data)
+def import_job_config_bytes(raw_bytes: bytes, filename: str = "project.json") -> JobConfig:
+    """Import a UTF-8 project through the shared JSON/YAML ingestion pipeline."""
+    return JobConfig.from_project_bytes(raw_bytes, filename)
 
 
 def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
@@ -85,7 +139,7 @@ def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
     for v in variables_for(job.param_mode):
         lo, hi, x0, fr = job.bounds_for(v.key)
         rows.append(
-            dict(Variable=v.label, Unité=v.unit, Min=lo, Départ=x0, Max=hi, Figé=fr)
+            {"Variable": v.label, "Unité": v.unit, "Min": lo, "Départ": x0, "Max": hi, "Figé": fr}
         )
     return rows
 
@@ -106,8 +160,8 @@ def apply_mass_inventory_rows(job: JobConfig, rows: list[dict[str, Any]]) -> str
 
 
 def load_hardware_config_file(job: JobConfig, path: Path) -> None:
-    """Load an external hardware JSON file into job."""
-    job.load_hardware_json(path)
+    """Load a legacy or versioned hardware inventory."""
+    import_hardware_config_bytes(job, path.read_bytes(), path.name)
 
 
 def import_hardware_config_bytes(
@@ -115,9 +169,14 @@ def import_hardware_config_bytes(
     raw_bytes: bytes,
     source_name: str = DEFAULT_HARDWARE_CONFIG_NAME,
 ) -> None:
-    """Decode UTF-8 JSON bytes and apply an external hardware configuration to job."""
-    data = json.loads(raw_bytes.decode("utf-8"))
-    job.apply_hardware_dict(data, source_path=source_name)
+    """Apply a validated inventory from a JSON or YAML datasheet."""
+    from .io.datasheet_importer import import_datasheet
+
+    filename = source_name if Path(source_name).suffix else DEFAULT_HARDWARE_CONFIG_NAME
+    spec = import_datasheet(raw_bytes, filename)
+    if spec.draft or spec.project is None or spec.kind not in {"aircraft", "hardware"}:
+        raise ValueError("Le fichier ne contient pas d’inventaire applicable.")
+    job.apply_hardware_dict(spec.project, source_path=source_name)
 
 
 def export_hardware_config_json(job: JobConfig) -> str:
@@ -174,6 +233,43 @@ def evaluate_start_design(job: JobConfig) -> dict[str, Any]:
     return result
 
 
+def evaluate_design_with_polar(
+    job: JobConfig,
+    x: np.ndarray | Sequence[float] | None = None,
+    *,
+    alphas_deg: Sequence[float] | None = None,
+    alpha_ref_deg: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate flight metrics via VLM and compute angle-of-attack polar + panel loading."""
+    x_vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    result = evaluate_design(x_vec, job)
+    result["violated_constraints"] = (
+        violated_constraints(result["g"]) if result.get("valid") else []
+    )
+    cl_raw = result.get("CL_cruise")
+    cl_cruise = float(cl_raw) if cl_raw is not None and np.isfinite(float(cl_raw)) else None
+    try:
+        polar_data = compute_vlm_polar(
+            x_vec,
+            job,
+            alphas_deg=alphas_deg,
+            alpha_ref_deg=alpha_ref_deg,
+            cl_cruise=cl_cruise,
+        )
+        result["polar"] = polar_data
+        result["flight_point"] = polar_data.get("flight_point", {})
+        result["spanwise"] = polar_data.get("spanwise", {})
+        result["vlm_panels"] = polar_data.get("vlm_panels", {})
+        result["polar_error"] = ""
+    except Exception as exc:
+        result["polar"] = {}
+        result["flight_point"] = {}
+        result["spanwise"] = {}
+        result["vlm_panels"] = {}
+        result["polar_error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
 def list_run_dirs(runs_root: Path) -> list[Path]:
     """List optimization-run directories in reverse-creation order."""
     if not runs_root.exists():
@@ -196,6 +292,22 @@ def read_progress(run_dir: Path) -> dict[str, Any] | None:
         return json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def read_history_csv(
+    path: Path | str,
+    *,
+    usecols: Sequence[str] | Callable[[str], bool] | None = None,
+) -> pd.DataFrame:
+    """Read an optimization history CSV safely without mmap or mixed-type warnings."""
+    csv_path = Path(path)
+    with csv_path.open("rb") as fh:
+        return pd.read_csv(
+            fh,
+            usecols=usecols,
+            low_memory=False,
+            memory_map=False,
+        )
 
 
 def read_run_log_tail(run_dir: Path, max_chars: int = 1500) -> str:
@@ -243,7 +355,14 @@ def launch_optimization_run(
     run_dir = runs_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     job.to_json(str(run_dir / "job.json"))
-    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", PYTHONPATH=str(project_root))
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONUTF8="1",
+        PYTHONIOENCODING="utf-8",
+        PYTHONPATH=str(project_root),
+    )
     with open(run_dir / "log.txt", "w", encoding="utf-8") as log_file:
         subprocess.Popen(
             [sys.executable, "-m", "droneopt.run", str(run_dir / "job.json"), str(run_dir)],
@@ -344,26 +463,20 @@ def load_run_analysis(run_dir: Path, hist: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def select_compromise(
+def _finalize_compromise_payload(
+    *,
     analysis: dict[str, Any],
-    weights: dict[str, float],
-    method: str,
-    limits: dict[str, tuple[float, float]],
-) -> dict[str, Any] | None:
-    """Filter Pareto front, rank designs, recompute VLM/mass balance, and format outputs."""
-    front: pd.DataFrame = analysis["front"]
-    sel = apply_filters(front, limits)
-    if sel.empty:
-        return None
-
-    rjob: JobConfig = analysis["job"]
+    sel: pd.DataFrame,
+    ranked: pd.DataFrame,
+    rjob: JobConfig,
+) -> dict[str, Any]:
+    """Re-evaluate the top-ranked compromise design and format display outputs."""
     objs = rjob.objectives
     run_var_keys: list[str] = analysis["run_var_keys"]
     base_row = analysis["base_row"]
     base_valid: bool = analysis["base_valid"]
     feasible: pd.DataFrame = analysis["feasible"]
 
-    ranked = rank_designs(sel, objs, weights, method)
     best = ranked.iloc[0].to_dict()
     chosen_x = np.array([best[k] for k in run_var_keys], dtype=float)
     recomputed = evaluate_design(chosen_x, rjob)
@@ -380,14 +493,27 @@ def select_compromise(
         mass_inventory_rows = rjob.mass_breakdown.to_rows(
             battery_x_override_m=recomputed.get("battery_x_opt_m")
         )
+    if rjob.mass_breakdown.enabled and not rjob.mass_breakdown.uses_detailed_inventory:
         battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
         if rjob.winglets.enabled:
-            plan = planform(decode(chosen_x, rjob.param_mode))
+            plan = planform(decode(chosen_x, rjob.param_mode, rjob.mission))
             for comp in rjob.winglets.components(
                 float(plan["c"][-1]),
                 float(plan["x_le"][-1]),
                 float(plan["span"]) / 2.0,
             ):
+                mass_inventory_rows.append(
+                    {
+                        "Composant": comp.name,
+                        "Masse (kg)": comp.mass_kg,
+                        "X (m)": comp.x_m,
+                        "Y (m)": comp.y_m,
+                        "Z (m)": comp.z_m,
+                    }
+                )
+        if rjob.fins.enabled:
+            plan = planform(decode(chosen_x, rjob.param_mode, rjob.mission))
+            for comp in rjob.fins.components(plan, rjob.mission.areal_structural_density):
                 mass_inventory_rows.append(
                     {
                         "Composant": comp.name,
@@ -451,6 +577,98 @@ def select_compromise(
     }
 
 
+def select_compromise(
+    analysis: dict[str, Any],
+    weights: dict[str, float],
+    method: str,
+    limits: dict[str, tuple[float, float]],
+) -> dict[str, Any] | None:
+    """Filter Pareto front, rank designs, recompute VLM/mass balance, and format outputs."""
+    front: pd.DataFrame = analysis["front"]
+    sel = apply_filters(front, limits)
+    if sel.empty:
+        return None
+
+    rjob: JobConfig = analysis["job"]
+    ranked = rank_designs(sel, rjob.objectives, weights, method)
+    return _finalize_compromise_payload(
+        analysis=analysis,
+        sel=sel,
+        ranked=ranked,
+        rjob=rjob,
+    )
+
+
+def select_compromise_with_cfd(
+    analysis: dict[str, Any],
+    cfd_results: Sequence[Any],
+    weights: dict[str, float],
+    method: str = "tchebycheff",
+    limits: dict[str, tuple[float, float]] | None = None,
+    criteria: CfdSelectionCriteria | None = None,
+) -> dict[str, Any] | None:
+    """Filter Pareto front, apply CFD guardrails & delta calibration, and re-rank compromises."""
+    front: pd.DataFrame = analysis["front"]
+    sel = apply_filters(front, limits or {})
+    if sel.empty:
+        return None
+
+    rjob: JobConfig = analysis["job"]
+    crit = criteria or CfdSelectionCriteria()
+    vlm_ranked = rank_designs(sel, rjob.objectives, weights, method)
+    recal_df, ranked_cands, cal_stats = recalibrate_pareto_dataframe(
+        vlm_ranked,
+        cfd_results,
+        crit,
+        mission=rjob.mission,
+    )
+
+    valid_df = recal_df[~recal_df["is_rejected"]].reset_index(drop=True)
+    rejected_df = recal_df[recal_df["is_rejected"]].reset_index(drop=True)
+
+    if valid_df.empty:
+        hybrid_ranked = rejected_df.assign(
+            score=np.inf,
+            rang=np.arange(1, len(rejected_df) + 1),
+        )
+        return {
+            "sel": sel,
+            "ranked": hybrid_ranked,
+            "recalibrated_front": recal_df,
+            "ranked_candidates": ranked_cands,
+            "calibration_stats": cal_stats,
+            "criteria": crit,
+            "all_rejected": True,
+            "best": None,
+            "chosen_x": None,
+            "chosen_state": None,
+            "recomputed": None,
+        }
+
+    valid_ranked = rank_designs(valid_df, rjob.objectives, weights, method)
+    if not rejected_df.empty:
+        rejected_sorted = rejected_df.assign(
+            score=np.inf,
+            rang=np.arange(len(valid_ranked) + 1, len(valid_ranked) + len(rejected_df) + 1),
+        )
+        hybrid_ranked = pd.concat([valid_ranked, rejected_sorted], ignore_index=True)
+    else:
+        hybrid_ranked = valid_ranked
+
+    payload = _finalize_compromise_payload(
+        analysis=analysis,
+        sel=sel,
+        ranked=hybrid_ranked,
+        rjob=rjob,
+    )
+    payload["recalibrated_front"] = recal_df
+    payload["ranked_candidates"] = ranked_cands
+    payload["calibration_stats"] = cal_stats
+    payload["criteria"] = crit
+    payload["all_rejected"] = False
+    return payload
+
+
 # --------------------------------------------------------------------------- #
 # Préparation de l'export (JSON, CSV, STL)
 # --------------------------------------------------------------------------- #
@@ -477,7 +695,23 @@ def prepare_export_bundle(chosen: dict[str, Any], runs_root: Path) -> dict[str, 
     )
     secs_df = pd.DataFrame(sections_table(x, rjob.mission, rjob.param_mode))
     stl_path = runs_root / chosen["run"] / "aile.stl"
-    write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
+    stl_path.parent.mkdir(parents=True, exist_ok=True)
+    active_jet = rjob.jet if rjob.active_propulsion_mode == "jet" else None
+    if rjob.fins.enabled or rjob.tail.enabled or (active_jet is not None and active_jet.enabled):
+        export_stl(
+            x,
+            stl_path,
+            minimum_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+            mission=rjob.mission,
+            param_mode=rjob.param_mode,
+            winglets=rjob.winglets,
+            fins=rjob.fins,
+            tail=rjob.tail,
+            jet=active_jet,
+            scale=1000.0,
+        )
+    else:
+        write_stl(str(stl_path), wing_triangles(x, rjob.mission, param_mode=rjob.param_mode))
     return {
         "design_json": design_json,
         "sections_df": secs_df,
@@ -598,7 +832,7 @@ def load_cfd_postprocessing_data(
         rjob = job
         x_cg = float("nan")
 
-    pf = planform(decode(x, rjob.param_mode))
+    pf = planform(decode(x, rjob.param_mode, rjob.mission))
     if not np.isfinite(x_cg):
         x_cg = 0.30 * float(pf.c[0])
 
@@ -641,7 +875,7 @@ def build_vlm_vs_cfd_comparison(
         rjob = job
         x_cg = float("nan")
 
-    wing_design = decode(x, rjob.param_mode)
+    wing_design = decode(x, rjob.param_mode, rjob.mission)
     pf = planform(wing_design)
     if not np.isfinite(x_cg):
         x_cg = float(cfd_metrics.get("x_cg_m", 0.30 * float(pf.c[0])))
@@ -650,10 +884,14 @@ def build_vlm_vs_cfd_comparison(
     v_inf_ms = float(cfd_metrics.get("v_inf_ms", rjob.mission.v_cruise))
     altitude_m = float(cfd_metrics.get("altitude_m", rjob.mission.altitude_m))
 
+    active_jet = rjob.jet if rjob.active_propulsion_mode == "jet" else None
     airplane = build_airplane_3d(
         wing_design,
         mission=rjob.mission,
         winglets=rjob.winglets,
+        fins=rjob.fins,
+        tail=rjob.tail,
+        jet=active_jet,
     )
     airplane.xyz_ref = [x_cg, 0.0, 0.0]
 
@@ -671,7 +909,16 @@ def build_vlm_vs_cfd_comparison(
     ).run()
     vlm_cl = float(np.asarray(vlm_res["CL"]).reshape(-1)[0])
     vlm_cdi = float(np.asarray(vlm_res.get("CD", vlm_res.get("CDi", 0.0))).reshape(-1)[0])
-    vlm_cd0 = float(profile_cd0(pf, rjob.mission, v_inf_ms)[0])
+    vlm_cd0 = float(
+        profile_cd0(
+            pf,
+            rjob.mission,
+            v_inf_ms,
+            fins=rjob.fins,
+            tail=rjob.tail,
+            jet=active_jet,
+        )[0]
+    )
     vlm_cd = vlm_cd0 + vlm_cdi
     vlm_cm = float(np.asarray(vlm_res["Cm"]).reshape(-1)[0])
     vlm_finesse = float(vlm_cl / vlm_cd) if vlm_cd > 1e-9 else 0.0
@@ -779,18 +1026,22 @@ def prepare_3d_viewer_context(
             x_np_m = float("nan")
             markers_source = "estimate"
 
-    pf = planform(decode(x, rjob.param_mode))
+    pf = planform(decode(x, rjob.param_mode, rjob.mission))
     if markers_source == "estimate" or not (np.isfinite(x_cg_m) and np.isfinite(x_np_m)):
         x_np_m = float(pf.x_mac_le + 0.25 * pf.mac)
         x_cg_m = float(x_np_m - rjob.constraints.sm_min * pf.mac)
         markers_source = "estimate"
 
     static_margin_est_pct = float((x_np_m - x_cg_m) / pf.mac * 100.0)
+    active_jet = rjob.jet if rjob.active_propulsion_mode == "jet" else None
     mesh = build_wing_mesh(
         x,
         mission=rjob.mission,
         param_mode=rjob.param_mode,
         winglets=rjob.winglets,
+        fins=rjob.fins,
+        tail=rjob.tail,
+        jet=active_jet,
         dihedral_deg=opts.dihedral_deg,
         minimum_airfoil_TE_thickness=opts.minimum_te_thickness,
     )
@@ -952,6 +1203,11 @@ def launch_cfd_simulation(
         mission=rjob.mission,
         param_mode=rjob.param_mode,
         winglets=rjob.winglets,
+        fins=rjob.fins,
+        tail=rjob.tail,
+        propeller=rjob.propeller,
+        jet=rjob.jet,
+        propulsion=rjob.propulsion,
         x_cg_m=float(x_cg) if x_cg is not None and np.isfinite(x_cg) else None,
         fallback_step_delay_s=fallback_step_delay_s,
     )
@@ -977,3 +1233,679 @@ def get_cfd_simulation_results(case_dir: Path) -> dict[str, Any] | None:
 def list_cfd_case_dirs(cases_root: Path) -> list[Path]:
     """List prepared CFD case directories under cases_root."""
     return list_cfd_cases(cases_root)
+
+
+def build_cfd_batch_candidates(
+    candidates_source: pd.DataFrame | Sequence[Any],
+    job: JobConfig,
+    *,
+    top_n: int = 3,
+) -> list[CandidateResult]:
+    """Convert ranked Pareto rows or mappings into typed CandidateResult objects for CFD batching."""
+    if int(top_n) < 1:
+        raise ValueError(f"top_n doit être >= 1 (reçu {top_n!r}).")
+
+    var_keys = keys_for(job.param_mode)
+    if isinstance(candidates_source, pd.DataFrame):
+        raw_items: list[Any] = candidates_source.head(int(top_n)).to_dict(orient="records")
+    else:
+        raw_items = list(candidates_source)[: int(top_n)]
+
+    candidates: list[CandidateResult] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, CandidateResult):
+            candidates.append(item)
+            continue
+        if isinstance(item, Mapping):
+            design_id = str(item.get("id") or item.get("design_id") or f"pareto_{idx + 1:02d}")
+            design_obj = item.get("design")
+            if design_obj is None and all(k in item for k in var_keys):
+                design_obj = decode([float(item[k]) for k in var_keys], job.param_mode, job.mission)
+            elif design_obj is None:
+                design_obj = dict(item)
+
+            cl_val = float(item.get("cl", item.get("CL_cruise", 0.0)) or 0.0)
+            cd_val = float(item.get("cd", item.get("CD", 0.0)) or 0.0)
+            eff_raw = item.get("efficiency", item.get("finesse"))
+            eff_val = float(eff_raw) if eff_raw is not None and np.isfinite(float(eff_raw)) else (
+                float(cl_val / cd_val) if abs(cd_val) > 1e-12 else 0.0
+            )
+            alpha_val = float(item.get("alpha_deg", item.get("alpha_trim_deg", 3.0)) or 3.0)
+            beta_val = float(item.get("beta_deg", 0.0) or 0.0)
+            raw_cg = item.get("x_cg_m")
+            cg_val = float(raw_cg) if raw_cg is not None and np.isfinite(float(raw_cg)) else None
+            cmy_val = float(item.get("cmy_vlm", item.get("cm_trim", 0.0)) or 0.0)
+            candidates.append(
+                CandidateResult(
+                    id=design_id,
+                    design=design_obj,
+                    cl=cl_val,
+                    cd=cd_val,
+                    efficiency=eff_val,
+                    alpha_deg=alpha_val,
+                    beta_deg=beta_val,
+                    x_cg_m=cg_val,
+                    cmy_vlm=cmy_val,
+                    param_mode=str(item.get("param_mode", job.param_mode)),
+                    winglets=item.get("winglets", job.winglets),
+                    fins=item.get("fins", job.fins),
+                    tail=item.get("tail", job.tail),
+                    propeller=item.get("propeller", job.propeller),
+                    jet=item.get("jet", job.jet),
+                    propulsion=item.get("propulsion", job.propulsion),
+                    metrics=dict(item),
+                )
+            )
+        else:
+            raise TypeError(
+                f"Type de candidat non pris en charge pour le batch CFD : {type(item).__name__}."
+            )
+    return candidates
+
+
+def default_batch_cfd_options(job: JobConfig | None = None) -> CfdOptions:
+    """Build CfdOptions configured with the best locally available solver for Top-N audit."""
+    from .cfd_runner import SolverMode
+
+    solvers = detect_cfd_solvers()
+    preferred: SolverMode = "su2" if solvers.su2_cfd else "fallback"
+    return CfdOptions(
+        max_iterations=800,
+        cauchy_elems=100,
+        cauchy_eps=1e-4,
+        cauchy_field="DRAG",
+        preferred_solver=preferred,
+        output_paraview=False,
+    )
+
+
+def build_cfd_comparison_table(
+    vlm_ranked: pd.DataFrame,
+    cfd_results: Sequence[Any],
+    criteria: CfdSelectionCriteria | None = None,
+    *,
+    cfd_compromise: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Format a side-by-side VLM vs CFD comparison table with fidelity and guardrail decisions."""
+    columns = [
+        "ID Design",
+        "CL (VLM)",
+        "CL (CFD)",
+        "Δ CL (%)",
+        "CD (VLM)",
+        "CD (CFD)",
+        "Δ CD (%)",
+        "L/D (CFD)",
+        "Fidélité",
+        "Statut Cauchy",
+        "Décision",
+    ]
+    if not cfd_results:
+        return pd.DataFrame(columns=columns)
+
+    records: list[dict[str, Any]] = []
+    if vlm_ranked is not None and not vlm_ranked.empty:
+        for idx, row in enumerate(vlm_ranked.to_dict(orient="records")):
+            rec = dict(row)
+            rec["id"] = str(rec.get("design_id") or rec.get("id") or f"pareto_{idx + 1:02d}")
+            records.append(rec)
+
+    ranked_candidates, _ = rank_pareto_with_cfd(records, cfd_results, criteria)
+    rc_by_id = {rc.candidate_id: rc for rc in ranked_candidates}
+
+    top1_id = ""
+    if (
+        cfd_compromise is not None
+        and not cfd_compromise.get("all_rejected", False)
+        and isinstance(cfd_compromise.get("best"), Mapping)
+    ):
+        top1_id = str(cfd_compromise["best"].get("design_id") or "")
+    if not top1_id:
+        for cand_ranked in ranked_candidates:
+            if not cand_ranked.is_rejected and cand_ranked.final_rank == 1:
+                top1_id = cand_ranked.candidate_id
+                break
+
+    def _opt_float(obj: Any, *keys: str) -> float | None:
+        for k in keys:
+            raw = obj.get(k) if isinstance(obj, Mapping) else getattr(obj, k, None)
+            if raw is None:
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(val):
+                return val
+        return None
+
+    rows: list[dict[str, Any]] = []
+    for res in cfd_results:
+        design_id = str(
+            (res.get("design_id") or res.get("id"))
+            if isinstance(res, Mapping)
+            else (getattr(res, "design_id", None) or "")
+        )
+        status = str(res.get("status", "") if isinstance(res, Mapping) else getattr(res, "status", ""))
+        cauchy_ok = bool(
+            res.get("cauchy_converged", False)
+            if isinstance(res, Mapping)
+            else getattr(res, "cauchy_converged", False)
+        )
+        cl_vlm = _opt_float(res, "cl_vlm", "CL_cruise")
+        cd_vlm = _opt_float(res, "cd_vlm", "CD")
+        cl_cfd = _opt_float(res, "cl_cfd", "cl", "CL")
+        cd_cfd = _opt_float(res, "cd_cfd", "cd", "CD")
+        ld_cfd = _opt_float(res, "ld_cfd", "ld", "finesse")
+        if ld_cfd is None and cl_cfd is not None and cd_cfd is not None and abs(cd_cfd) > 1e-12:
+            ld_cfd = float(cl_cfd / cd_cfd)
+
+        d_cl = _opt_float(res, "delta_cl_pct")
+        if d_cl is None and cl_cfd is not None and cl_vlm is not None and abs(cl_vlm) > 1e-12:
+            d_cl = float(((cl_cfd - cl_vlm) / cl_vlm) * 100.0)
+        d_cd = _opt_float(res, "delta_cd_pct")
+        if d_cd is None and cd_cfd is not None and cd_vlm is not None and abs(cd_vlm) > 1e-12:
+            d_cd = float(((cd_cfd - cd_vlm) / cd_vlm) * 100.0)
+
+        rc: RankedCandidate | None = rc_by_id.get(design_id)
+        fidelity = rc.fidelity_score if rc is not None else aero_fidelity_score(d_cl, d_cd)
+        is_rejected = rc.is_rejected if rc is not None else (status == "FAILED")
+        rej_reason = rc.rejection_reason if rc is not None else None
+
+        if status == "FAILED":
+            cauchy_label = "Échec"
+        elif cauchy_ok and status in {"SUCCESS", "SKIPPED"}:
+            cauchy_label = "OK"
+        else:
+            cauchy_label = "Non conv."
+
+        if is_rejected:
+            decision = f"REJET ({rej_reason})" if rej_reason else "REJET"
+        elif design_id and design_id == top1_id:
+            decision = "TOP 1"
+        else:
+            decision = "Gardé"
+
+        rows.append(
+            {
+                "ID Design": design_id,
+                "CL (VLM)": round(cl_vlm, 3) if cl_vlm is not None else None,
+                "CL (CFD)": round(cl_cfd, 3) if cl_cfd is not None else None,
+                "Δ CL (%)": round(d_cl, 1) if d_cl is not None else None,
+                "CD (VLM)": round(cd_vlm, 4) if cd_vlm is not None else None,
+                "CD (CFD)": round(cd_cfd, 4) if cd_cfd is not None else None,
+                "Δ CD (%)": round(d_cd, 1) if d_cd is not None else None,
+                "L/D (CFD)": round(ld_cfd, 2) if ld_cfd is not None else None,
+                "Fidélité": f"{fidelity * 100.0:.1f} %",
+                "Statut Cauchy": cauchy_label,
+                "Décision": decision,
+            }
+        )
+    return pd.DataFrame(rows, columns=columns)
+
+
+def resolve_compromise_selection(
+    analysis: dict[str, Any],
+    weights: dict[str, float],
+    method: str,
+    limits: dict[str, tuple[float, float]],
+    *,
+    ranking_mode: str = "vlm",
+    cfd_results: Sequence[Any] | None = None,
+    criteria: CfdSelectionCriteria | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the active compromise payload using VLM or hybrid CFD high-fidelity re-ranking."""
+    vlm_comp = select_compromise(analysis, weights, method, limits)
+    if vlm_comp is None:
+        return None
+
+    cfd_list = list(cfd_results or [])
+    if not cfd_list:
+        vlm_comp["vlm_ranked"] = vlm_comp["ranked"]
+        vlm_comp["cfd_comparison_df"] = build_cfd_comparison_table(vlm_comp["ranked"], [])
+        vlm_comp["ranking_mode_active"] = "vlm"
+        vlm_comp["all_cfd_rejected"] = False
+        vlm_comp["calibration_stats"] = None
+        return vlm_comp
+
+    crit = criteria or analysis["job"].cfd_criteria
+    cfd_comp = select_compromise_with_cfd(
+        analysis,
+        cfd_list,
+        weights,
+        method=method,
+        limits=limits,
+        criteria=crit,
+    )
+    comp_df = build_cfd_comparison_table(
+        vlm_comp["ranked"],
+        cfd_list,
+        crit,
+        cfd_compromise=cfd_comp,
+    )
+    all_rejected = bool(cfd_comp is not None and cfd_comp.get("all_rejected", False))
+    cal_stats = cfd_comp.get("calibration_stats") if cfd_comp is not None else None
+
+    if ranking_mode == "cfd" and cfd_comp is not None and not all_rejected:
+        cfd_comp["vlm_ranked"] = vlm_comp["ranked"]
+        cfd_comp["cfd_comparison_df"] = comp_df
+        cfd_comp["ranking_mode_active"] = "cfd"
+        cfd_comp["all_cfd_rejected"] = False
+        cfd_comp["calibration_stats"] = cal_stats
+        return cfd_comp
+
+    vlm_comp["vlm_ranked"] = vlm_comp["ranked"]
+    vlm_comp["cfd_comparison_df"] = comp_df
+    vlm_comp["ranking_mode_active"] = "vlm_fallback" if (ranking_mode == "cfd" and all_rejected) else "vlm"
+    vlm_comp["all_cfd_rejected"] = all_rejected
+    vlm_comp["calibration_stats"] = cal_stats
+    return vlm_comp
+
+
+def run_pareto_cfd_batch(
+    job: JobConfig,
+    candidates_source: pd.DataFrame | Sequence[Any],
+    *,
+    output_dir: Path | str,
+    top_n: int = 3,
+    cfd_options: CfdOptions | None = None,
+    progress_callback: Callable[[float, str], None] | None = None,
+    status_callback: Any | None = None,
+    log_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Run sequential RANS CFD validation for the top-N selected Pareto candidates."""
+    out_path = Path(output_dir)
+    candidates = build_cfd_batch_candidates(candidates_source, job, top_n=top_n)
+    batch_kw: dict[str, Any] = {
+        "candidates": candidates,
+        "mission_config": job,
+        "cfd_options": cfd_options or CfdOptions(),
+        "output_dir": out_path,
+        "top_n": top_n,
+        "progress_callback": progress_callback,
+    }
+    batch_params = inspect.signature(run_cfd_batch).parameters
+    if status_callback is not None and "status_callback" in batch_params:
+        batch_kw["status_callback"] = status_callback
+    if log_callback is not None and "log_callback" in batch_params:
+        batch_kw["log_callback"] = log_callback
+    results = run_cfd_batch(**batch_kw)
+    results_df = pd.DataFrame([r.to_dict() for r in results])
+    return {
+        "output_dir": out_path,
+        "summary_path": out_path / "cfd_batch_summary.json",
+        "results": results,
+        "results_df": results_df,
+        "n_success": sum(1 for r in results if r.status == "SUCCESS"),
+        "n_skipped": sum(1 for r in results if r.status == "SKIPPED"),
+        "n_failed": sum(1 for r in results if r.status == "FAILED"),
+    }
+
+
+def run_single_design_cfd(
+    job: JobConfig,
+    x: np.ndarray | Sequence[float] | None = None,
+    *,
+    design_id: str = "design_actuel",
+    metrics: Mapping[str, Any] | None = None,
+    output_dir: Path | str,
+    cfd_options: CfdOptions | None = None,
+    status_callback: Any | None = None,
+    log_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Execute Gmsh meshing and CFD validation on the active viewport geometry."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    x_vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    eval_metrics = dict(metrics) if metrics is not None else evaluate_design(x_vec, job)
+    opts = cfd_options or CfdOptions()
+
+    cl_val = float(eval_metrics.get("CL_cruise", 0.25) or 0.25)
+    cd_val = float(eval_metrics.get("CD", 0.015) or 0.015)
+    eff_val = float(
+        eval_metrics.get("finesse", cl_val / cd_val if abs(cd_val) > 1e-12 else 0.0) or 0.0
+    )
+    raw_alpha = (
+        opts.alpha_deg
+        if opts.alpha_deg is not None
+        else getattr(job.mission, "alpha_deg", eval_metrics.get("alpha_trim_deg", 3.0))
+    )
+    alpha_val = float(raw_alpha if raw_alpha is not None else 3.0)
+    raw_cg = eval_metrics.get("x_cg_m")
+    cg_val = float(raw_cg) if raw_cg is not None and np.isfinite(float(raw_cg)) else None
+    cmy_val = float(eval_metrics.get("cm_trim", 0.0) or 0.0)
+
+    cand = CandidateResult(
+        id=design_id,
+        design=decode(x_vec, job.param_mode, job.mission),
+        cl=cl_val if np.isfinite(cl_val) else 0.25,
+        cd=cd_val if np.isfinite(cd_val) else 0.015,
+        efficiency=eff_val if np.isfinite(eff_val) else 0.0,
+        alpha_deg=alpha_val,
+        beta_deg=float(opts.beta_deg or 0.0),
+        x_cg_m=cg_val,
+        cmy_vlm=cmy_val if np.isfinite(cmy_val) else 0.0,
+        param_mode=job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+        tail=job.tail,
+        propeller=job.propeller,
+        jet=job.jet,
+        propulsion=job.propulsion,
+        metrics=eval_metrics,
+    )
+    res = run_single_cfd(
+        cand,
+        job,
+        opts,
+        out_path,
+        design_name="design_cfd_01",
+        status_callback=status_callback,
+        log_callback=log_callback,
+    )
+    summary_path = out_path / "cfd_batch_summary.json"
+    tmp_summary = summary_path.with_suffix(".tmp")
+    tmp_summary.write_text(
+        json.dumps([res.to_dict()], indent=2, ensure_ascii=False, allow_nan=False),
+        encoding="utf-8",
+    )
+    tmp_summary.replace(summary_path)
+    case_dir = out_path / "design_cfd_01"
+    vtu_info = select_cfd_result_file(case_dir)
+    results_df = pd.DataFrame([res.to_dict()])
+    return {
+        "output_dir": out_path,
+        "summary_path": summary_path,
+        "results": [res],
+        "result": res,
+        "results_df": results_df,
+        "vtu_info": vtu_info,
+        "n_success": 1 if res.status == "SUCCESS" else 0,
+        "n_skipped": 1 if res.status == "SKIPPED" else 0,
+        "n_failed": 1 if res.status == "FAILED" else 0,
+    }
+
+
+def load_cfd_batch_summary(output_dir: Path | str) -> list[BatchCfdCandidateResult]:
+    """Reload consolidated BatchCfdCandidateResult entries from cfd_batch_summary.json if present."""
+    summary_path = Path(output_dir) / "cfd_batch_summary.json"
+    if not summary_path.exists():
+        return []
+    raw_list = json.loads(summary_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_list, list):
+        raise ValueError(f"cfd_batch_summary.json doit contenir une liste JSON : {summary_path}")
+    return [BatchCfdCandidateResult(**entry) for entry in raw_list]
+
+
+# --------------------------------------------------------------------------- #
+# Exports CAO STL/STEP, Archive CFD autonome et Rapports d'homologation
+# --------------------------------------------------------------------------- #
+def export_assembly_stl(
+    job: JobConfig,
+    output_path: Path | str,
+    *,
+    x: np.ndarray | Sequence[float] | None = None,
+    include_propeller: bool = True,
+    n_airfoil_points: int = 60,
+    scale: float = 1000.0,
+) -> Path:
+    """Export a high-resolution watertight binary STL of wing, fins, winglets, and optional propeller."""
+    import pyvista as pv
+
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    prop_mode = job.active_propulsion_mode
+    active_jet = job.jet if prop_mode == "jet" else None
+    airframe = build_wing_mesh(
+        vec,
+        mission=job.mission,
+        param_mode=job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+        tail=job.tail,
+        jet=active_jet,
+        minimum_airfoil_TE_thickness=DEFAULT_MIN_TE_THICKNESS,
+        n_airfoil_points=int(n_airfoil_points),
+    )
+
+    prop = getattr(job, "propeller", None)
+    if include_propeller and prop_mode == "propeller" and prop is not None and prop.enabled:
+        pf = planform(decode(vec, job.param_mode, job.mission))
+        x_te_root = float(pf.x_le[0]) + float(pf.c[0])
+        prop_mesh = build_propeller_3d_assembly(prop, x_te_root=x_te_root, tail=job.tail)
+        combined = pv.merge([airframe, prop_mesh], merge_points=False).extract_surface(
+            algorithm="dataset_surface"
+        )
+        if not combined.is_all_triangles:
+            combined = combined.triangulate()
+    else:
+        combined = airframe
+
+    scale_val = float(scale)
+    if scale_val != 1.0:
+        combined = combined.scale([scale_val, scale_val, scale_val], inplace=False)
+    combined.save(str(out_p), binary=True)
+    return out_p
+
+
+def export_assembly_step(
+    job: JobConfig,
+    output_path: Path | str,
+    *,
+    x: np.ndarray | Sequence[float] | None = None,
+    include_propeller_blades: bool = True,
+) -> Path:
+    """Export an ISO-10303-21 STEP CAD B-Rep assembly of the configured drone."""
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    prop_mode = job.active_propulsion_mode
+    return export_cad_step_assembly(
+        vec,
+        Path(output_path),
+        mission=job.mission,
+        param_mode=job.param_mode,
+        winglets=job.winglets,
+        fins=job.fins,
+        tail=job.tail,
+        propeller=job.propeller if prop_mode == "propeller" else None,
+        jet=job.jet if prop_mode == "jet" else None,
+        include_propeller_blades=bool(include_propeller_blades),
+    )
+
+
+def export_standalone_cfd_package(
+    job: JobConfig,
+    output_zip_path: Path | str,
+    *,
+    x: np.ndarray | Sequence[float] | None = None,
+    source_case_dir: Path | str | None = None,
+    include_volume_mesh: bool = True,
+    alpha_deg: float = 3.0,
+) -> Path:
+    """Bundle SU2 config.cfg, mesh.su2, convergence logs, and job.json into a portable zip."""
+    out_zip = Path(output_zip_path)
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+
+    if source_case_dir is not None and Path(source_case_dir).is_dir():
+        cdir = Path(source_case_dir)
+        cfg_file = cdir / "0" / "su2_config.cfg"
+        mesh_file = cdir / "geometry" / "volume_mesh.su2"
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("job.json", json.dumps(job.to_dict(), indent=2, ensure_ascii=False))
+            if cfg_file.exists():
+                zf.write(cfg_file, arcname="config.cfg")
+            if mesh_file.exists():
+                zf.write(mesh_file, arcname="mesh.su2")
+            for extra_rel in (
+                Path("solver.log"),
+                Path("results") / "history.csv",
+                Path("results") / "summary.json",
+            ):
+                candidate = cdir / extra_rel
+                if candidate.exists():
+                    zf.write(candidate, arcname=extra_rel.name)
+        return out_zip
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_root = Path(tmpdir)
+        case_dir = prepare_cfd_case(
+            vec,
+            CFDConfig(
+                design_id=job.name or "drone_cfd",
+                v_inf_ms=float(job.mission.v_cruise),
+                alpha_deg=float(alpha_deg),
+                altitude_m=float(job.mission.altitude_m),
+            ),
+            cases_root=tmp_root,
+            mission=job.mission,
+            param_mode=job.param_mode,
+            winglets=job.winglets,
+            fins=job.fins,
+            tail=job.tail,
+            propeller=getattr(job, "propeller", None),
+            jet=getattr(job, "jet", None),
+            propulsion=getattr(job, "propulsion", None),
+            generate_su2_mesh=bool(include_volume_mesh),
+        )
+        cfg_file = case_dir / "0" / "su2_config.cfg"
+        mesh_file = case_dir / "geometry" / "volume_mesh.su2"
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("job.json", json.dumps(job.to_dict(), indent=2, ensure_ascii=False))
+            if cfg_file.exists():
+                zf.write(cfg_file, arcname="config.cfg")
+            if mesh_file.exists():
+                zf.write(mesh_file, arcname="mesh.su2")
+    return out_zip
+
+
+def build_certification_report_markdown(
+    job: JobConfig,
+    *,
+    x: np.ndarray | Sequence[float] | None = None,
+    metrics: Mapping[str, Any] | None = None,
+    mass_summary: Mapping[str, Any] | None = None,
+    cfd_rows: Sequence[Mapping[str, Any]] | None = None,
+    screenshot_filename: str | None = None,
+) -> str:
+    """Render a technical certification dossier summary in Markdown."""
+    vec = np.asarray(x if x is not None else job.start(), dtype=float)
+    design = decode(vec, job.param_mode, job.mission)
+    pf = planform(design)
+    prop_mode = job.active_propulsion_mode
+    active_prop = job.propeller if prop_mode == "propeller" else None
+    active_jet = job.jet if prop_mode == "jet" else None
+    mb = compute_mass_and_cg(pf, job)
+    prop = active_prop
+    ev = dict(metrics) if metrics is not None else evaluate_design(vec, job)
+
+    if prop_mode == "jet" and active_jet is not None and active_jet.enabled:
+        propulsion_line = (
+            f"- **Propulsion réacteur / EDF** : {active_jet.subtype} "
+            f"(T_stat={active_jet.thrust_static_n:.1f} N, D_tuyère={active_jet.exhaust_diameter_m * 1e3:.0f} mm)"
+        )
+    elif prop is not None and prop.enabled:
+        propulsion_line = (
+            "- **Hélice propulsive arrière** : "
+            f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
+        )
+    else:
+        propulsion_line = "- **Propulsion** : Planeur (désactivée)"
+
+    tail_line = (
+        f"- **Queue arrière** : {job.tail.style} (L={job.tail.length_m * 1e3:.0f} mm)"
+        if job.tail.enabled
+        else "- **Queue arrière** : Désactivée"
+    )
+    inventory = job.mass_breakdown
+    if inventory.uses_detailed_inventory:
+        mass_lines = [
+            f"- **Masse installée** : {mb.total_mass:.6f} kg",
+            f"- **Centre de gravité (X, Y, Z)** : "
+            f"({mb.x_cg * 1e3:.1f}, {mb.y_cg * 1e3:.1f}, {mb.z_cg * 1e3:.1f}) mm",
+            "",
+            "| Ensemble | Composant | Qté | Masse du lot (kg) | X (mm) | Y (mm) | Z (mm) | Estimé |",
+            "|---|---|---:|---:|---:|---:|---:|---|",
+        ]
+        for item in inventory.items:
+            if not item.installed:
+                continue
+            name = " ".join(item.name.split()).replace("|", "&#124;")
+            mass_lines.append(
+                f"| {MASS_INVENTORY_CATEGORIES[item.category]} | {name} | {item.quantity} | "
+                f"{item.mass_kg:.6f} | {item.x_m * 1e3:.1f} | {item.y_m * 1e3:.1f} | "
+                f"{item.z_m * 1e3:.1f} | {'oui' if item.provisional else 'non'} |"
+            )
+        mass_lines.append("")
+    else:
+        mass_lines = [
+            f"- **Masse structurelle aile** : {mb.wing_mass:.3f} kg",
+            f"- **Masse queue** : {mb.tail_mass:.3f} kg",
+            f"- **Masse hélice** : {mb.propeller_mass:.3f} kg",
+            f"- **Masse réacteur / EDF (sec + carburant)** : {mb.jet_mass + mb.fuel_mass:.3f} kg",
+            f"- **Masse moteur** : {mb.motor_mass:.3f} kg",
+            f"- **Masse ESC** : {mb.esc_mass:.3f} kg",
+            f"- **Masse totale estimée** : {mb.total_mass:.3f} kg",
+            f"- **Position $X_{{CG}}$** : {mb.x_cg * 1e3:.1f} mm",
+        ]
+
+    lines = [
+        f"# Dossier Technique d'Homologation — {job.name}",
+        "",
+        "## 1. Caractéristiques Géométriques",
+        f"- **Envergure ($b$)** : {pf.span:.3f} m",
+        f"- **Surface alaire ($S$)** : {pf.S:.4f} m²",
+        f"- **Corde moyenne aérodynamique (MAC)** : {pf.mac:.4f} m",
+        f"- **Allongement ($AR$)** : {pf.AR:.2f}",
+        f"- **Effilement ($\\lambda$)** : {pf.taper:.3f}",
+        f"- **Winglets** : {'Activés' if job.winglets.enabled else 'Désactivés'}",
+        f"- **Dérives verticales** : {job.fins.layout if job.fins.enabled else 'Aucune'}",
+        tail_line,
+        propulsion_line,
+        "",
+        "## 2. Bilan de Masse, Centrage & Inerties",
+        *mass_lines,
+        f"- **Inerties $(I_{{xx}}, I_{{yy}}, I_{{zz}})$** : ({mb.i_xx:.4f}, {mb.i_yy:.4f}, {mb.i_zz:.4f}) kg·m²",
+        "",
+        "## 3. Polaires & Performances Aérodynamiques",
+        f"- **Vitesse de croisière ($V_\\infty$)** : {job.mission.v_cruise:.1f} m/s",
+        f"- **Portance de croisière ($C_L$)** : {float(ev.get('CL_cruise', float('nan'))):.4f}",
+        f"- **Traînée globale ($C_D$)** : {float(ev.get('CD', float('nan'))):.5f}",
+        f"- **Finesse ($L/D$)** : {float(ev.get('finesse', float('nan'))):.2f}",
+        f"- **Marge statique ($SM$)** : {float(ev.get('static_margin_pct', float('nan'))):.2f} %",
+        f"- **Autonomie estimée** : {float(ev.get('endurance_min', float('nan'))):.1f} min",
+    ]
+    if mass_summary and "static_margin_pct" in mass_summary:
+        lines.append(f"- **Marge statique live panneau** : {float(mass_summary['static_margin_pct']):.2f} %")
+
+    if cfd_rows:
+        lines.extend(
+            [
+                "",
+                "## 4. Audit CFD Multi-Candidats (SU2)",
+                "| Candidat | CL (VLM) | CD (VLM) | CL (CFD) | CD (CFD) | Δ(L/D) % | Statut |",
+                "|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for row in cfd_rows:
+            lines.append(
+                f"| {row.get('candidate_id', '—')} "
+                f"| {float(row.get('cl_vlm', 0.0)):.3f} "
+                f"| {float(row.get('cd_vlm', 0.0)):.4f} "
+                f"| {float(row.get('cl_cfd', 0.0) or 0.0):.3f} "
+                f"| {float(row.get('cd_cfd', 0.0) or 0.0):.4f} "
+                f"| {float(row.get('delta_ld_pct', 0.0) or 0.0):.1f} % "
+                f"| {row.get('status', '—')} |"
+            )
+
+    if screenshot_filename:
+        lines.extend(
+            [
+                "",
+                "## 5. Capture Post-Traitement 3D",
+                f"![Post-traitement CFD 3D]({screenshot_filename})",
+            ]
+        )
+    lines.append("")
+    return "\n".join(lines)

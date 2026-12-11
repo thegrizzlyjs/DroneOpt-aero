@@ -215,11 +215,13 @@ def test_export_stl_writes_and_reloads_watertight_mesh(tmp_path: Path, with_wing
     assert out_stl.stat().st_size > 84
 
     reloaded = pv.read(str(out_stl))
+    assert isinstance(reloaded, pv.PolyData)
     assert reloaded.n_cells == ref_mesh.n_cells
     assert reloaded.is_all_triangles
     assert np.allclose(reloaded.bounds, ref_mesh.bounds, rtol=1e-5, atol=1e-5)
 
     reloaded_clean = reloaded.clean(tolerance=1e-7, absolute=True)
+    assert reloaded_clean is not None
     rep = validate_mesh(reloaded_clean)
     assert rep["is_manifold"] is True
     assert rep["n_open_edges"] == 0
