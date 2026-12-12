@@ -1,4 +1,5 @@
 """Unit tests for strict input typing, validation, and the UI service layer."""
+
 from __future__ import annotations
 
 import ast
@@ -167,8 +168,11 @@ def test_service_layer_helpers_and_compromise_export(tmp_path: Path):
     job.to_json(str(run_dir / "job.json"))
     x = default_vector("smooth")
     from droneopt.evaluate import evaluate_design
+
     res = evaluate_design(x, job)
-    row = dict(zip(["span", "c0", "r1", "r2", "r3", "r4", "sweep_inner", "sweep_outer", "tw_tip", "camber", "reflex"], x))
+    row = dict(
+        zip(["span", "c0", "r1", "r2", "r3", "r4", "sweep_inner", "sweep_outer", "tw_tip", "camber", "reflex"], x)
+    )
     row.update({k: res[k] for k in res if isinstance(res[k], (int, float, bool))})
     row["feasible"] = True
     row["valid"] = True

@@ -1,4 +1,5 @@
 """Unit and integration tests for Bloc 6 Step 2: hybrid VLM/CFD selection and re-ranking."""
+
 from __future__ import annotations
 
 import sys
@@ -172,9 +173,13 @@ def test_cauchy_non_convergence_failed_status_and_nan_guardrails():
         CandidateResult(id="c_ok", cl=0.38, cd=0.021, efficiency=18.1),
     ]
     cfd_results = [
-        _make_cfd_result(0, "c_failed", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=None, cd_cfd=None, status="FAILED", cauchy_converged=False),
+        _make_cfd_result(
+            0, "c_failed", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=None, cd_cfd=None, status="FAILED", cauchy_converged=False
+        ),
         _make_cfd_result(1, "c_nocauchy", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=0.40, cd_cfd=0.019, cauchy_converged=False),
-        _make_cfd_result(2, "c_nan", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=float("nan"), cd_cfd=0.020, cauchy_converged=True),
+        _make_cfd_result(
+            2, "c_nan", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=float("nan"), cd_cfd=0.020, cauchy_converged=True
+        ),
         _make_cfd_result(3, "c_ok", cl_vlm=0.38, cd_vlm=0.021, cl_cfd=0.37, cd_cfd=0.022, cauchy_converged=True),
     ]
 
@@ -248,7 +253,9 @@ def test_aero_fidelity_score_and_service_hybrid_compromise_reranking(tmp_path: P
 
     # Even when delta_cl_pct/delta_cd_pct are None on BatchCfdCandidateResult, rank_pareto_with_cfd computes them
     c_raw = [CandidateResult(id="c_nodelta", cl=0.40, cd=0.020, efficiency=20.0)]
-    r_raw = [_make_cfd_result(0, "c_nodelta", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=0.36, cd_cfd=0.022, compute_deltas=False)]
+    r_raw = [
+        _make_cfd_result(0, "c_nodelta", cl_vlm=0.40, cd_vlm=0.020, cl_cfd=0.36, cd_cfd=0.022, compute_deltas=False)
+    ]
     ranked_nodelta, _ = rank_pareto_with_cfd(c_raw, r_raw, CfdSelectionCriteria())
     # |dCL|=10%, |dCD|=10% -> score = 1 - 20/200 = 0.90
     assert ranked_nodelta[0].fidelity_score == pytest.approx(0.90)

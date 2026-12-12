@@ -1,4 +1,5 @@
 """Design system QSS (Qt Style Sheets) et palettes Sombre/Clair pour DroneOpt Desktop."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -353,7 +354,7 @@ QFrame[kpiStatus="idle"] {{
 def _sync_pyqtgraph_theme(palette: ThemePalette) -> None:
     """Configure PyQtGraph background and foreground colors if installed."""
     try:
-        import pyqtgraph as pg  # type: ignore[import-untyped]
+        import pyqtgraph as pg
     except ImportError:
         return
     pg.setConfigOption("background", palette.bg_surface)

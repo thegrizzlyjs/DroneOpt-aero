@@ -7,6 +7,7 @@ Modules cibles du Bloc 8 :
 - ``timeline_editor.py`` : ``TimelineEditor`` (timeline interactive et morphing inter-générations).
 - ``analytics_drawer.py`` : ``AnalyticsDrawer`` (tiroir analytique PyQtGraph et comparaison CFD/VLM).
 """
+
 from __future__ import annotations
 
 from .analytics_drawer import AnalyticsDrawer

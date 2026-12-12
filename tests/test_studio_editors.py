@@ -1,4 +1,5 @@
 """Tests unitaires Qt6 (pytest-qt) de l'Outliner et de l'Éditeur de Propriétés Studio."""
+
 from __future__ import annotations
 
 import os
@@ -41,9 +42,7 @@ def test_outliner_tree_population(qtbot) -> None:
 
     assert outliner.collection_count == 6
     collection_titles = [
-        item.text(0)
-        for i in range(outliner.collection_count)
-        if (item := outliner.tree.topLevelItem(i)) is not None
+        item.text(0) for i in range(outliner.collection_count) if (item := outliner.tree.topLevelItem(i)) is not None
     ]
     assert collection_titles == [
         "Collection Aile Principale",

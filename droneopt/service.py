@@ -3,6 +3,7 @@
 Keeps all numerical calculations, aerodynamic evaluations, mass-balance accounting,
 and file-system run orchestration independent of the desktop interface.
 """
+
 from __future__ import annotations
 
 import inspect
@@ -26,7 +27,6 @@ from .cfd_runner import (
     CandidateResult,
     CFDConfig,
     CfdOptions,
-    allocate_cfd_cpu_cores,
     detect_cfd_solvers,
     launch_cfd_case,
     list_cfd_cases,
@@ -37,6 +37,9 @@ from .cfd_runner import (
     run_cfd_batch,
     run_single_cfd,
     stop_cfd_case,
+)
+from .cfd_runner import (
+    allocate_cfd_cpu_cores as allocate_cfd_cpu_cores,
 )
 from .cfd_runner import (
     default_standard_binary_dirs as default_standard_binary_dirs,
@@ -61,7 +64,9 @@ from .config import (
 from .evaluate import active_constraints, evaluate_design, violated_constraints
 from .geometry import sections_table, wing_triangles, write_stl
 from .geometry_3d import (
-    DEFAULT_MIN_TE_THICKNESS,
+    DEFAULT_MIN_TE_THICKNESS as DEFAULT_MIN_TE_THICKNESS,
+)
+from .geometry_3d import (
     DEFAULT_WEB_MAX_CELLS,
     CFDFieldDataset,
     Viewer3DOptions,
@@ -75,15 +80,21 @@ from .geometry_3d import (
     ingest_cfd_vtk,
     launch_native_cfd_viewer,
     recommend_render_strategy,
-    select_cfd_result_file,
-    select_render_backend,
-    validate_mesh,
 )
 from .geometry_3d import (
     build_fast_aircraft_preview_mesh as build_fast_aircraft_preview_mesh,
 )
 from .geometry_3d import (
     build_fast_propeller_preview_mesh as build_fast_propeller_preview_mesh,
+)
+from .geometry_3d import (
+    select_cfd_result_file as select_cfd_result_file,
+)
+from .geometry_3d import (
+    select_render_backend as select_render_backend,
+)
+from .geometry_3d import (
+    validate_mesh as validate_mesh,
 )
 from .selection import (
     CfdSelectionCriteria,
@@ -92,10 +103,12 @@ from .selection import (
     apply_filters,
     pareto_front,
     rank_designs,
-    rank_pareto_with_cfd,
     recalibrate_pareto_dataframe,
 )
-from .structure import compute_mass_and_cg
+from .selection import (
+    rank_pareto_with_cfd as rank_pareto_with_cfd,
+)
+from .structure import compute_mass_and_cg as compute_mass_and_cg
 
 DEFAULT_HARDWARE_CONFIG_NAME = "config_materiel.json"
 DEFAULT_SAMPLE_VTU_REL = Path("data") / "sample_cfd_result.vtu"
@@ -138,9 +151,7 @@ def bounds_table_rows(job: JobConfig) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for v in variables_for(job.param_mode):
         lo, hi, x0, fr = job.bounds_for(v.key)
-        rows.append(
-            {"Variable": v.label, "Unité": v.unit, "Min": lo, "Départ": x0, "Max": hi, "Figé": fr}
-        )
+        rows.append({"Variable": v.label, "Unité": v.unit, "Min": lo, "Départ": x0, "Max": hi, "Figé": fr})
     return rows
 
 
@@ -182,9 +193,7 @@ def import_hardware_config_bytes(
 def export_hardware_config_json(job: JobConfig) -> str:
     """Serialize job's hardware inventory and battery bay to formatted JSON."""
     return json.dumps(
-        job.mass_breakdown.to_hardware_dict(
-            cg_tolerance_mac=job.constraints.cg_tolerance_mac
-        ),
+        job.mass_breakdown.to_hardware_dict(cg_tolerance_mac=job.constraints.cg_tolerance_mac),
         indent=2,
         ensure_ascii=False,
     )
@@ -193,9 +202,7 @@ def export_hardware_config_json(job: JobConfig) -> str:
 def save_hardware_config_file(job: JobConfig, path: Path) -> None:
     """Validate and save job's hardware inventory and battery bay to a JSON file."""
     job.mass_breakdown.validate()
-    job.mass_breakdown.to_hardware_json(
-        path, cg_tolerance_mac=job.constraints.cg_tolerance_mac
-    )
+    job.mass_breakdown.to_hardware_json(path, cg_tolerance_mac=job.constraints.cg_tolerance_mac)
 
 
 def ensure_battery_bay(job: JobConfig) -> BatteryBay:
@@ -227,9 +234,7 @@ def evaluate_start_design(job: JobConfig) -> dict[str, Any]:
     """Evaluate the starting design vector and attach violated constraint names."""
     x_start = job.start()
     result = evaluate_design(x_start, job)
-    result["violated_constraints"] = (
-        violated_constraints(result["g"]) if result.get("valid") else []
-    )
+    result["violated_constraints"] = violated_constraints(result["g"]) if result.get("valid") else []
     return result
 
 
@@ -243,9 +248,7 @@ def evaluate_design_with_polar(
     """Evaluate flight metrics via VLM and compute angle-of-attack polar + panel loading."""
     x_vec = np.asarray(x if x is not None else job.start(), dtype=float)
     result = evaluate_design(x_vec, job)
-    result["violated_constraints"] = (
-        violated_constraints(result["g"]) if result.get("valid") else []
-    )
+    result["violated_constraints"] = violated_constraints(result["g"]) if result.get("valid") else []
     cl_raw = result.get("CL_cruise")
     cl_cruise = float(cl_raw) if cl_raw is not None and np.isfinite(float(cl_raw)) else None
     try:
@@ -261,7 +264,7 @@ def evaluate_design_with_polar(
         result["spanwise"] = polar_data.get("spanwise", {})
         result["vlm_panels"] = polar_data.get("vlm_panels", {})
         result["polar_error"] = ""
-    except Exception as exc:
+    except (ValueError, RuntimeError, ArithmeticError, OSError, ImportError, np.linalg.LinAlgError) as exc:
         result["polar"] = {}
         result["flight_point"] = {}
         result["spanwise"] = {}
@@ -483,16 +486,12 @@ def _finalize_compromise_payload(
 
     endurance_delta_pct: float | None = None
     if base_valid and base_row and base_row.get("endurance_min"):
-        endurance_delta_pct = (
-            float(best["endurance_min"]) / float(base_row["endurance_min"]) - 1.0
-        ) * 100.0
+        endurance_delta_pct = (float(best["endurance_min"]) / float(base_row["endurance_min"]) - 1.0) * 100.0
 
     mass_inventory_rows: list[dict[str, Any]] = []
     battery_travel_m: tuple[float, float] | None = None
     if rjob.mass_breakdown.enabled:
-        mass_inventory_rows = rjob.mass_breakdown.to_rows(
-            battery_x_override_m=recomputed.get("battery_x_opt_m")
-        )
+        mass_inventory_rows = rjob.mass_breakdown.to_rows(battery_x_override_m=recomputed.get("battery_x_opt_m"))
     if rjob.mass_breakdown.enabled and not rjob.mass_breakdown.uses_detailed_inventory:
         battery_travel_m = rjob.mass_breakdown.battery_travel_bounds_m()
         if rjob.winglets.enabled:
@@ -527,9 +526,7 @@ def _finalize_compromise_payload(
     near_bounds = variables_near_bounds(rjob, chosen_x)
     active = active_constraints(recomputed["g"])
     degrades_endurance = bool(
-        base_valid
-        and base_row is not None
-        and float(best["endurance_min"]) < float(base_row["endurance_min"])
+        base_valid and base_row is not None and float(best["endurance_min"]) < float(base_row["endurance_min"])
     )
 
     axes = [OBJECTIVES[k]["metric"] for k in objs]
@@ -537,16 +534,18 @@ def _finalize_compromise_payload(
     feasible_sample = feasible.sample(min(1500, len(feasible)), random_state=0)
 
     top = ranked.head(5)
-    show = ["rang"] + [OBJECTIVES[k]["metric"] for k in objs] + [
-        "mass_kg",
-        "span_m",
-        "area_m2",
-        "aspect_ratio",
-    ]
+    show = (
+        ["rang"]
+        + [OBJECTIVES[k]["metric"] for k in objs]
+        + [
+            "mass_kg",
+            "span_m",
+            "area_m2",
+            "aspect_ratio",
+        ]
+    )
     show = list(dict.fromkeys(show))
-    top_df = top[show].rename(
-        columns={k: METRIC_LABELS[k][0] if k in METRIC_LABELS else k for k in show}
-    ).round(2)
+    top_df = top[show].rename(columns={k: METRIC_LABELS[k][0] if k in METRIC_LABELS else k for k in show}).round(2)
 
     return {
         "sel": sel,
@@ -936,9 +935,7 @@ def build_vlm_vs_cfd_comparison(
     def _row(label: str, vlm_val: float, cfd_val: float, digits: int) -> dict[str, Any]:
         diff_abs = cfd_val - vlm_val if (np.isfinite(vlm_val) and np.isfinite(cfd_val)) else float("nan")
         diff_pct = (
-            (diff_abs / abs(vlm_val)) * 100.0
-            if (np.isfinite(diff_abs) and abs(vlm_val) > 1e-6)
-            else float("nan")
+            (diff_abs / abs(vlm_val)) * 100.0 if (np.isfinite(diff_abs) and abs(vlm_val) > 1e-6) else float("nan")
         )
         return {
             "Grandeur": label,
@@ -1050,17 +1047,9 @@ def prepare_3d_viewer_context(
     np_xyz = (x_np_m, 0.0, 0.0)
 
     cfd_data: CFDFieldDataset | None = None
-    needs_cfd = (
-        opts.show_cp
-        or opts.show_streamlines
-        or opts.show_friction_vectors
-        or include_cfd_comparison
-    )
+    needs_cfd = opts.show_cp or opts.show_streamlines or opts.show_friction_vectors or include_cfd_comparison
     if needs_cfd and vtu_source is not None:
-        vtu_exists = (
-            isinstance(vtu_source, (bytes, bytearray))
-            or Path(vtu_source).exists()
-        )
+        vtu_exists = isinstance(vtu_source, (bytes, bytearray)) or Path(vtu_source).exists()
         if vtu_exists:
             cfd_data = load_cfd_postprocessing_data(
                 vtu_source,
@@ -1267,8 +1256,10 @@ def build_cfd_batch_candidates(
             cl_val = float(item.get("cl", item.get("CL_cruise", 0.0)) or 0.0)
             cd_val = float(item.get("cd", item.get("CD", 0.0)) or 0.0)
             eff_raw = item.get("efficiency", item.get("finesse"))
-            eff_val = float(eff_raw) if eff_raw is not None and np.isfinite(float(eff_raw)) else (
-                float(cl_val / cd_val) if abs(cd_val) > 1e-12 else 0.0
+            eff_val = (
+                float(eff_raw)
+                if eff_raw is not None and np.isfinite(float(eff_raw))
+                else (float(cl_val / cd_val) if abs(cd_val) > 1e-12 else 0.0)
             )
             alpha_val = float(item.get("alpha_deg", item.get("alpha_trim_deg", 3.0)) or 3.0)
             beta_val = float(item.get("beta_deg", 0.0) or 0.0)
@@ -1297,9 +1288,7 @@ def build_cfd_batch_candidates(
                 )
             )
         else:
-            raise TypeError(
-                f"Type de candidat non pris en charge pour le batch CFD : {type(item).__name__}."
-            )
+            raise TypeError(f"Type de candidat non pris en charge pour le batch CFD : {type(item).__name__}.")
     return candidates
 
 
@@ -1388,9 +1377,7 @@ def build_cfd_comparison_table(
         )
         status = str(res.get("status", "") if isinstance(res, Mapping) else getattr(res, "status", ""))
         cauchy_ok = bool(
-            res.get("cauchy_converged", False)
-            if isinstance(res, Mapping)
-            else getattr(res, "cauchy_converged", False)
+            res.get("cauchy_converged", False) if isinstance(res, Mapping) else getattr(res, "cauchy_converged", False)
         )
         cl_vlm = _opt_float(res, "cl_vlm", "CL_cruise")
         cd_vlm = _opt_float(res, "cd_vlm", "CD")
@@ -1561,10 +1548,8 @@ def run_single_design_cfd(
     opts = cfd_options or CfdOptions()
 
     cl_val = float(eval_metrics.get("CL_cruise", 0.25) or 0.25)
-    cd_val = float(eval_metrics.get("CD", 0.015) or 0.015)
-    eff_val = float(
-        eval_metrics.get("finesse", cl_val / cd_val if abs(cd_val) > 1e-12 else 0.0) or 0.0
-    )
+    cd_val = float(eval_metrics.get("CD_cruise") or eval_metrics.get("CD") or 0.015)
+    eff_val = float(eval_metrics.get("finesse", cl_val / cd_val if abs(cd_val) > 1e-12 else 0.0) or 0.0)
     raw_alpha = (
         opts.alpha_deg
         if opts.alpha_deg is not None
@@ -1675,9 +1660,7 @@ def export_assembly_stl(
         pf = planform(decode(vec, job.param_mode, job.mission))
         x_te_root = float(pf.x_le[0]) + float(pf.c[0])
         prop_mesh = build_propeller_3d_assembly(prop, x_te_root=x_te_root, tail=job.tail)
-        combined = pv.merge([airframe, prop_mesh], merge_points=False).extract_surface(
-            algorithm="dataset_surface"
-        )
+        combined = pv.merge([airframe, prop_mesh], merge_points=False).extract_surface(algorithm="dataset_surface")
         if not combined.is_all_triangles:
             combined = combined.triangulate()
     else:
@@ -1800,7 +1783,14 @@ def build_certification_report_markdown(
     prop = active_prop
     ev = dict(metrics) if metrics is not None else evaluate_design(vec, job)
 
-    if prop_mode == "jet" and active_jet is not None and active_jet.enabled:
+    if active_jet is not None and active_jet.integrated_edf:
+        propulsion_line = (
+            f"- **Deux EDF intégrées** · poussée statique totale {active_jet.thrust_static_n:.1f} N, "
+            f"entraxe {active_jet.pair_spacing_m * 1e3:.0f} mm, "
+            f"diamètre de chaque sortie {active_jet.exhaust_diameter_m * 1e3:.0f} mm. "
+            "SU2 simule uniquement l’écoulement extérieur sans poussée."
+        )
+    elif prop_mode == "jet" and active_jet is not None and active_jet.enabled:
         propulsion_line = (
             f"- **Propulsion réacteur / EDF** : {active_jet.subtype} "
             f"(T_stat={active_jet.thrust_static_n:.1f} N, D_tuyère={active_jet.exhaust_diameter_m * 1e3:.0f} mm)"
@@ -1818,12 +1808,17 @@ def build_certification_report_markdown(
         if job.tail.enabled
         else "- **Queue arrière** : Désactivée"
     )
+    advanced = job.tail.afterbody
+    if job.tail.enabled and advanced and advanced.architecture == "twin_boom":
+        tail_line = (
+            f"- **Twin-Boom** · fuselage {job.tail.body_length_m:.3f} m, "
+            f"entraxe {advanced.boom_spacing_m:.3f} m, empennage {advanced.empennage_type}"
+        )
     inventory = job.mass_breakdown
     if inventory.uses_detailed_inventory:
         mass_lines = [
             f"- **Masse installée** : {mb.total_mass:.6f} kg",
-            f"- **Centre de gravité (X, Y, Z)** : "
-            f"({mb.x_cg * 1e3:.1f}, {mb.y_cg * 1e3:.1f}, {mb.z_cg * 1e3:.1f}) mm",
+            f"- **Centre de gravité (X, Y, Z)** : ({mb.x_cg * 1e3:.1f}, {mb.y_cg * 1e3:.1f}, {mb.z_cg * 1e3:.1f}) mm",
             "",
             "| Ensemble | Composant | Qté | Masse du lot (kg) | X (mm) | Y (mm) | Z (mm) | Estimé |",
             "|---|---|---:|---:|---:|---:|---:|---|",

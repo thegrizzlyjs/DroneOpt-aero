@@ -1,4 +1,5 @@
 """Physics non-regression sanity checks covering stability, aero, performance, structure, and inertia."""
+
 from __future__ import annotations
 
 import sys
@@ -67,12 +68,8 @@ def test_aft_cg_reduces_static_margin():
     sm_sens_fwd = by_label["CG avant -5% CMA"]["static_margin_mac"]
     sm_sens_aft = by_label["CG arrière +5% CMA"]["static_margin_mac"]
     assert sm_sens_fwd > baseline["stability"]["static_margin_mac"] > sm_sens_aft
-    assert np.isclose(
-        by_label["CG avant -5% CMA"]["static_margin_change_percentage_points"], 5.0, atol=1e-9
-    )
-    assert np.isclose(
-        by_label["CG arrière +5% CMA"]["static_margin_change_percentage_points"], -5.0, atol=1e-9
-    )
+    assert np.isclose(by_label["CG avant -5% CMA"]["static_margin_change_percentage_points"], 5.0, atol=1e-9)
+    assert np.isclose(by_label["CG arrière +5% CMA"]["static_margin_change_percentage_points"], -5.0, atol=1e-9)
 
 
 def test_increasing_sweep_moves_neutral_point_aft():
@@ -327,12 +324,8 @@ def test_moving_masses_outboard_increases_roll_and_yaw_inertia():
     mb_out.servos[1].y_m = 0.45
 
     cg = (0.15, 0.0, 0.0)
-    inertia_in = mb_in.compute_inertia(
-        cg_m=cg, structure_mass_kg=0.5, structure_cg_m=(0.20, 0.0, 0.0)
-    )
-    inertia_out = mb_out.compute_inertia(
-        cg_m=cg, structure_mass_kg=0.5, structure_cg_m=(0.20, 0.0, 0.0)
-    )
+    inertia_in = mb_in.compute_inertia(cg_m=cg, structure_mass_kg=0.5, structure_cg_m=(0.20, 0.0, 0.0))
+    inertia_out = mb_out.compute_inertia(cg_m=cg, structure_mass_kg=0.5, structure_cg_m=(0.20, 0.0, 0.0))
 
     assert inertia_out.Ixx_kg_m2 > inertia_in.Ixx_kg_m2
     assert inertia_out.Izz_kg_m2 > inertia_in.Izz_kg_m2

@@ -1,4 +1,5 @@
 """Étalonnage de Mission sur l'aile MH 60 de référence."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -36,13 +37,26 @@ REFERENCE: dict[str, Any] = {
 
 def reference_vector() -> np.ndarray:
     """Vecteur à 16 variables correspondant au plan linéaire fourni."""
-    return np.array([
-        REFERENCE["span_m"],
-        REFERENCE["root_chord_m"], 0.3825, 0.315, 0.2475, REFERENCE["tip_chord_m"],
-        22.0, 22.0, 22.0, 22.0,
-        -0.875, -1.75, -2.625, REFERENCE["tip_washout_deg"],
-        REFERENCE["camber_ratio"], 1.0,
-    ])
+    return np.array(
+        [
+            REFERENCE["span_m"],
+            REFERENCE["root_chord_m"],
+            0.3825,
+            0.315,
+            0.2475,
+            REFERENCE["tip_chord_m"],
+            22.0,
+            22.0,
+            22.0,
+            22.0,
+            -0.875,
+            -1.75,
+            -2.625,
+            REFERENCE["tip_washout_deg"],
+            REFERENCE["camber_ratio"],
+            1.0,
+        ]
+    )
 
 
 def relative_error(value: float, reference: float) -> float:
@@ -65,7 +79,7 @@ def stall_consistency(
     vstall_ms: float,
     clmax: float,
     altitude_m: float = 100.0,
-) -> dict:
+) -> dict[str, Any]:
     """Indique les données implicites nécessaires à la cohérence du décrochage."""
     rho, _ = isa(altitude_m)
     weight = mass_kg * 9.81
@@ -80,7 +94,7 @@ def stall_consistency(
     }
 
 
-def calibration_report() -> dict:
+def calibration_report() -> dict[str, Any]:
     """Compare le modèle courant à la référence MH 60."""
     job = JobConfig()
     x = reference_vector()
@@ -98,16 +112,11 @@ def calibration_report() -> dict:
         "mass_kg": float(mass),
         "wing_struct_mass_kg": float(structure["total"]),
         "cd0": cd0,
-        "vstall_ms": float(np.sqrt(
-            2.0 * mass * job.mission.g
-            / (rho * plan["S"] * stall["CLmax"])
-        )),
+        "vstall_ms": float(np.sqrt(2.0 * mass * job.mission.g / (rho * plan["S"] * stall["CLmax"]))),
         "finesse": float(result["finesse"]),
         "finesse_at_reference_cl": float(
-            REFERENCE["cl_finesse"] / (
-                cd0 + REFERENCE["cl_finesse"] ** 2
-                / (np.pi * float(plan["AR"]) * job.mission.oswald_efficiency)
-            )
+            REFERENCE["cl_finesse"]
+            / (cd0 + REFERENCE["cl_finesse"] ** 2 / (np.pi * float(plan["AR"]) * job.mission.oswald_efficiency))
         ),
     }
 

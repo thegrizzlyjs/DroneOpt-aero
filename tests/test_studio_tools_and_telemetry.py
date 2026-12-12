@@ -1,4 +1,5 @@
 """Comprehensive Qt offscreen tests for Studio telemetry, T-Panel tools, and Tail/Jet/Twin-Fin UI."""
+
 from __future__ import annotations
 
 import os

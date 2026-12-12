@@ -1,4 +1,5 @@
 """End-to-end integration tests bridging Studio UI, Physics/3D, Service, and SU2 CFD."""
+
 from __future__ import annotations
 
 import os

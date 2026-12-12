@@ -1,12 +1,13 @@
 """Tiroir analytique PyQtGraph 60 FPS et rétrolien 2D -> 3D pour Workspace Optimization."""
+
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
-import pyqtgraph as pg  # type: ignore[import-untyped]
+import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from droneopt.config import default_vector, keys_for
 from droneopt.desktop.theme_studio import studio_icon
+from droneopt.desktop.widgets.profile_selector_bar import ProfileSelectorBar
 
 
 class _HeaderDetachFilter(QObject):
@@ -39,10 +41,7 @@ class _HeaderDetachFilter(QObject):
             event.type() == QEvent.Type.MouseButtonPress
             and isinstance(event, QMouseEvent)
             and event.button() == Qt.MouseButton.LeftButton
-            and (
-                event.modifiers()
-                & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
-            )
+            and (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
         ):
             QTimer.singleShot(0, self._drawer.detachRequested.emit)
             return True
@@ -212,6 +211,8 @@ class AnalyticsDrawer(QFrame):
         solver_layout.addWidget(self.lbl_solver_status)
 
         root.addWidget(self.solver_bar)
+        self.profiles = ProfileSelectorBar(self)
+        root.addWidget(self.profiles)
 
         # -- Double Graphique Coordonné ---------------------------------- #
         self.plots_splitter = QSplitter(Qt.Orientation.Vertical, self)
@@ -582,7 +583,7 @@ class AnalyticsDrawer(QFrame):
         axes_mode = self.combo_axes.currentText() or "CD vs CL"
         px, py = self._candidate_xy(self._candidates[index], axes_mode)
         scene_pt = self.pareto_plot.getPlotItem().vb.mapViewToScene(QPointF(px, py))
-        return self.pareto_plot.mapFromScene(scene_pt)
+        return cast(QPoint, self.pareto_plot.mapFromScene(scene_pt))
 
     def activate_candidate(self, index: int, *, hover: bool = False) -> dict[str, Any] | None:
         """Activate a candidate by index and emit 2D -> 3D synchronization signals."""

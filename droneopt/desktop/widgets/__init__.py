@@ -7,6 +7,7 @@ Modules cibles du Bloc 8 :
 - ``hud_overlay.py`` : ``HudOverlayWidget`` (affichage tête haute semi-transparent des KPI).
 - ``timeline_scrubber.py`` : ``TimelineScrubber`` (navigation temporelle et morphing NSGA-II).
 """
+
 from __future__ import annotations
 
 from .collapsible_section import CollapsibleSection

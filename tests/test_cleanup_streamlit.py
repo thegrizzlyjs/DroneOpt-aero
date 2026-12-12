@@ -1,4 +1,5 @@
 """Regression tests for the standalone backend and native Studio launchers."""
+
 from __future__ import annotations
 
 import ast
@@ -39,7 +40,8 @@ def test_no_streamlit_imports_ast() -> None:
 def test_clean_dependency_manifests() -> None:
     """Check all manifest dependency lists and the native runtime requirements."""
     requirements = [
-        line for raw in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        line
+        for raw in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
         if (line := raw.split("#", 1)[0].strip())
     ]
     manifest = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
@@ -118,6 +120,11 @@ else:
     }
     for args in ([evaluation], [studio, "droneopt"], [studio, "run_desktop.py"]):
         result = subprocess.run(
-            [sys.executable, "-c", *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=90,
+            [sys.executable, "-c", *args],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
         )
         assert result.returncode == 0, result.stdout + result.stderr

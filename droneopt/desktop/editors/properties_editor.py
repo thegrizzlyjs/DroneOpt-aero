@@ -1,8 +1,10 @@
 """Éditeur de Propriétés à onglets verticaux Studio pour DroneOpt Studio."""
+
 from __future__ import annotations
 
 import copy
 import math
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -44,6 +46,7 @@ from droneopt.config import (
 from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.widgets import CollapsibleSection, StudioDragSlider
 from droneopt.structure import AircraftMassBreakdown, compute_mass_and_cg
+from droneopt.tail_design import AfterbodyTailConfig
 
 from .import_advanced_editor import ImportAdvancedEditor, import_rail_icon
 from .mass_inventory_editor import MassInventoryEditor
@@ -146,10 +149,7 @@ class PropertiesEditor(QFrame):
         self.tab_rail.setObjectName("PropertiesVerticalTabRail")
         self.tab_rail.setFixedWidth(34)
         self.tab_rail.setStyleSheet(
-            "QFrame#PropertiesVerticalTabRail {"
-            " background-color: #242424;"
-            " border-right: 1px solid #222222;"
-            "}"
+            "QFrame#PropertiesVerticalTabRail { background-color: #242424; border-right: 1px solid #222222;}"
         )
         rail_layout = QVBoxLayout(self.tab_rail)
         rail_layout.setContentsMargins(3, 6, 3, 6)
@@ -192,9 +192,7 @@ class PropertiesEditor(QFrame):
 
         self.page_header = QFrame(right_pane)
         self.page_header.setFixedHeight(24)
-        self.page_header.setStyleSheet(
-            "background-color: #242424; border-bottom: 1px solid #222222;"
-        )
+        self.page_header.setStyleSheet("background-color: #242424; border-bottom: 1px solid #222222;")
         ph_layout = QHBoxLayout(self.page_header)
         ph_layout.setContentsMargins(8, 0, 8, 0)
         self.lbl_page_title = QLabel(PROPERTIES_TABS_SPEC[0][1], self.page_header)
@@ -243,6 +241,7 @@ class PropertiesEditor(QFrame):
     @staticmethod
     def _wrap_scroll_page(sections: list[QWidget], parent: QWidget) -> QScrollArea:
         scroll = QScrollArea(parent)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget(scroll)
@@ -269,10 +268,14 @@ class PropertiesEditor(QFrame):
 
         sec_energy = CollapsibleSection("Chaîne Énergétique", expanded=True)
         sec_energy.add_widget(self._make_slider("battery_wh", "Batterie", 60.0, 10.0, 500.0, 5.0, "Wh", decimals=0))
-        sec_energy.add_widget(self._make_slider("p_max_elec_w", "Puissance max", 250.0, 30.0, 2000.0, 10.0, "W", decimals=0))
+        sec_energy.add_widget(
+            self._make_slider("p_max_elec_w", "Puissance max", 250.0, 30.0, 2000.0, 10.0, "W", decimals=0)
+        )
         sec_energy.add_widget(self._make_slider("eta_total", "Rendement η", 0.55, 0.20, 0.95, 0.01, "", decimals=2))
         sec_energy.add_widget(self._make_slider("p_avionics_w", "Avionique", 5.0, 0.0, 60.0, 0.5, "W"))
-        sec_energy.add_widget(self._make_slider("extra_cda_m2", "Traînée parasite", 0.0005, 0.0, 0.02, 0.0001, "m²", decimals=4))
+        sec_energy.add_widget(
+            self._make_slider("extra_cda_m2", "Traînée parasite", 0.0005, 0.0, 0.02, 0.0001, "m²", decimals=4)
+        )
         self.combo_endurance_mode = QComboBox()
         self.combo_endurance_mode.addItems(["fixed", "optimal"])
         self.combo_endurance_mode.currentIndexChanged.connect(lambda _i: self._on_control_edited())
@@ -289,9 +292,7 @@ class PropertiesEditor(QFrame):
         self.lbl_vlm_summary.setStyleSheet("color: #B6D7A8; font-size: 11px; padding: 2px 4px;")
         sec_vlm_quick.add_widget(self.btn_eval_vlm_mission)
         sec_vlm_quick.add_widget(self.lbl_vlm_summary)
-        self.stacked_layout.addWidget(
-            self._wrap_scroll_page([sec_flight, sec_energy, sec_vlm_quick], self.stack_host)
-        )
+        self.stacked_layout.addWidget(self._wrap_scroll_page([sec_flight, sec_energy, sec_vlm_quick], self.stack_host))
 
         # 2. Géométrie Aile
         sec_planform = CollapsibleSection("Plan de Forme Aile", expanded=True)
@@ -319,7 +320,9 @@ class PropertiesEditor(QFrame):
         sec_airfoil.add_widget(self._make_slider("tw_tip", "Vrillage bout", -3.5, -10.0, 5.0, 0.25, "°"))
         sec_airfoil.add_widget(self._make_slider("camber", "Cambrure", 1.50, 0.0, 6.0, 0.10, "%"))
         sec_airfoil.add_widget(self._make_slider("reflex", "Reflex", 1.00, 0.0, 4.0, 0.05, "%"))
-        sec_airfoil.add_widget(self._make_slider("thickness_ratio", "Épaisseur t/c", 0.1008, 0.04, 0.22, 0.002, "", decimals=4))
+        sec_airfoil.add_widget(
+            self._make_slider("thickness_ratio", "Épaisseur t/c", 0.1008, 0.04, 0.22, 0.002, "", decimals=4)
+        )
         sec_airfoil.add_widget(self._make_slider("cl_max_section", "Clmax profil", 1.12, 0.50, 2.00, 0.02, ""))
         sec_airfoil.add_widget(self._make_slider("laminar_fraction", "Laminarité", 0.20, 0.0, 1.0, 0.02, ""))
         sec_airfoil.add_widget(self._make_slider("excess_drag", "Facteur traînée", 1.10, 0.80, 2.00, 0.02, ""))
@@ -333,7 +336,9 @@ class PropertiesEditor(QFrame):
             checkable_enable=True,
             enabled_checked=False,
         )
-        self.sec_winglets.add_widget(self._make_slider("winglet_height", "Hauteur", 0.08, 0.04, 0.15, 0.005, "m", decimals=3))
+        self.sec_winglets.add_widget(
+            self._make_slider("winglet_height", "Hauteur", 0.08, 0.04, 0.15, 0.005, "m", decimals=3)
+        )
         self.sec_winglets.add_widget(self._make_slider("winglet_cant", "Cant", 80.0, 75.0, 90.0, 0.5, "°"))
         self.sec_winglets.add_widget(self._make_slider("winglet_taper", "Effilement", 0.75, 0.50, 1.00, 0.02, ""))
         self.sec_winglets.add_widget(self._make_slider("winglet_toe_in", "Toe-in", 10.0, 0.0, 10.0, 0.5, "°"))
@@ -426,26 +431,44 @@ class PropertiesEditor(QFrame):
 
         # 4. Propulsion & Queue (TailConfig + PropellerConfig / JetConfig)
         self.sec_tail = CollapsibleSection(
-            "Queue / Cône arrière (TailConfig)",
+            "Fuselage et empennage",
             expanded=True,
             checkable_enable=True,
             enabled_checked=False,
         )
         self.combo_tail_style = QComboBox()
         self.combo_tail_style.setObjectName("ComboTailStyle")
-        self.combo_tail_style.addItems(["cone", "boom_pod"])
+        self.combo_tail_style.addItems(["cone", "boom_pod", "Twin-Boom"])
         self.combo_tail_style.currentIndexChanged.connect(lambda _i: self._on_tail_style_changed())
         self.sec_tail.add_widget(self.combo_tail_style)
-        self.sec_tail.add_widget(self._make_slider("tail_length", "Longueur queue", 0.35, 0.03, 1.50, 0.01, "m", decimals=3))
-        self.sec_tail.add_widget(self._make_slider("tail_root_diam", "Diamètre emplanture", 0.065, 0.008, 0.40, 0.002, "m", decimals=3))
-        self.sec_tail.add_widget(self._make_slider("tail_tip_diam", "Diamètre extrémité", 0.028, 0.005, 0.30, 0.002, "m", decimals=3))
-        self.sec_tail.add_widget(self._make_slider("tail_z_offset", "Décalage Z queue", 0.000, -0.30, 0.30, 0.005, "m", decimals=3))
-        self.sec_tail.add_widget(self._make_slider("tail_wall_thickness", "Épaisseur paroi", 0.0015, 0.0002, 0.020, 0.0002, "m", decimals=4))
+        self.sec_tail.add_widget(
+            self._make_slider("tail_length", "Longueur queue", 0.35, 0.03, 1.50, 0.01, "m", decimals=3)
+        )
+        self.sec_tail.add_widget(
+            self._make_slider("tail_root_diam", "Diamètre emplanture", 0.065, 0.008, 0.40, 0.002, "m", decimals=3)
+        )
+        self.sec_tail.add_widget(
+            self._make_slider("tail_tip_diam", "Diamètre extrémité", 0.028, 0.005, 0.30, 0.002, "m", decimals=3)
+        )
+        self.sec_tail.add_widget(
+            self._make_slider("tail_z_offset", "Décalage Z queue", 0.000, -0.30, 0.30, 0.005, "m", decimals=3)
+        )
+        self.sec_tail.add_widget(
+            self._make_slider("tail_wall_thickness", "Épaisseur paroi", 0.0015, 0.0002, 0.020, 0.0002, "m", decimals=4)
+        )
         sl_boom = self._make_slider("tail_boom_diam", "Diamètre poutre", 0.018, 0.005, 0.20, 0.002, "m", decimals=3)
         sl_pod = self._make_slider("tail_pod_frac", "Fraction nacelle", 0.35, 0.15, 0.70, 0.02, "", decimals=2)
         self.sec_tail.add_widget(sl_boom)
         self.sec_tail.add_widget(sl_pod)
-        self._tail_boom_widgets: list[QWidget] = [sl_boom, sl_pod]
+        self._twin_controls = {
+            "forebody_length_m": ("Avant du fuselage", 0.68, 0.2, 1.50),
+            "boom_spacing_m": ("Entraxe poutres", 0.46, 0.1, 1.5),
+            "boom_length_m": ("Longueur poutres", 0.64, 0.15, 2.0),
+            "panel_span_m": ("Envergure stabilisateur", 0.49, 0.10, 1.5),
+            "panel_chord_m": ("Corde empennage", 0.12, 0.03, 0.4),
+        }
+        for key, (label, default, low, high) in self._twin_controls.items():
+            self.sec_tail.add_widget(self._make_slider(key, label, default, low, high, 0.005, "m", decimals=3))
         self.combo_tail_material = QComboBox()
         self.combo_tail_material.setObjectName("ComboTailMaterial")
         self.combo_tail_material.addItems(list(TAIL_MATERIAL_DENSITIES_KG_M3.keys()))
@@ -485,21 +508,37 @@ class PropertiesEditor(QFrame):
             checkable_enable=True,
             enabled_checked=False,
         )
-        self.sec_prop.add_widget(self._make_slider("prop_diameter", "Diamètre D", 0.254, 0.10, 0.70, 0.005, "m", decimals=3))
+        self.sec_prop.add_widget(
+            self._make_slider("prop_diameter", "Diamètre D", 0.254, 0.10, 0.70, 0.005, "m", decimals=3)
+        )
         self.sec_prop.add_widget(self._make_slider("prop_pitch", "Pas p", 0.1524, 0.05, 0.50, 0.005, "m", decimals=3))
         self.combo_prop_blades = QComboBox()
         self.combo_prop_blades.addItems(["2", "3", "4"])
         self.combo_prop_blades.currentIndexChanged.connect(lambda _i: self._on_control_edited())
         self.sec_prop.add_widget(self.combo_prop_blades)
-        self.sec_prop.add_widget(self._make_slider("prop_hub_diameter", "Diamètre moyeu", 0.035, 0.015, 0.12, 0.002, "m", decimals=3))
-        self.sec_prop.add_widget(self._make_slider("prop_spinner_length", "Longueur cône", 0.045, 0.0, 0.15, 0.005, "m", decimals=3))
-        self.sec_prop.add_widget(self._make_slider("prop_x_clearance", "Garde BF", 0.030, 0.015, 0.25, 0.005, "m", decimals=3))
-        self.sec_prop.add_widget(self._make_slider("prop_z_offset", "Décalage Z", 0.000, -0.15, 0.15, 0.005, "m", decimals=3))
+        self.sec_prop.add_widget(
+            self._make_slider("prop_hub_diameter", "Diamètre moyeu", 0.035, 0.015, 0.12, 0.002, "m", decimals=3)
+        )
+        self.sec_prop.add_widget(
+            self._make_slider("prop_spinner_length", "Longueur cône", 0.045, 0.0, 0.15, 0.005, "m", decimals=3)
+        )
+        self.sec_prop.add_widget(
+            self._make_slider("prop_x_clearance", "Garde BF", 0.030, 0.015, 0.25, 0.005, "m", decimals=3)
+        )
+        self.sec_prop.add_widget(
+            self._make_slider("prop_z_offset", "Décalage Z", 0.000, -0.15, 0.15, 0.005, "m", decimals=3)
+        )
         self.sec_prop.add_widget(self._make_slider("prop_tilt", "Calage poussée", 0.0, -15.0, 15.0, 0.5, "°"))
-        self.sec_prop.add_widget(self._make_slider("motor_mass", "Masse moteur", 0.120, 0.0, 2.0, 0.01, "kg", decimals=3))
-        self.sec_prop.add_widget(self._make_slider("prop_mass", "Masse hélice", 0.025, 0.0, 0.5, 0.005, "kg", decimals=3))
+        self.sec_prop.add_widget(
+            self._make_slider("motor_mass", "Masse moteur", 0.120, 0.0, 2.0, 0.01, "kg", decimals=3)
+        )
+        self.sec_prop.add_widget(
+            self._make_slider("prop_mass", "Masse hélice", 0.025, 0.0, 0.5, 0.005, "kg", decimals=3)
+        )
         self.sec_prop.add_widget(self._make_slider("esc_mass", "Masse ESC", 0.035, 0.0, 1.0, 0.005, "kg", decimals=3))
-        self.sec_prop.add_widget(self._make_slider("prop_ground_clearance", "Garde au sol min", 0.040, 0.0, 0.30, 0.005, "m", decimals=3))
+        self.sec_prop.add_widget(
+            self._make_slider("prop_ground_clearance", "Garde au sol min", 0.040, 0.0, 0.30, 0.005, "m", decimals=3)
+        )
         self.sec_prop.enableToggled.connect(self._on_prop_section_toggled)
 
         self.sec_jet = CollapsibleSection(
@@ -513,20 +552,47 @@ class PropertiesEditor(QFrame):
         self.combo_jet_subtype.addItems(["micro_turbine", "edf"])
         self.combo_jet_subtype.currentIndexChanged.connect(lambda _i: self._on_jet_subtype_changed())
         self.sec_jet.add_widget(self.combo_jet_subtype)
+        self.chk_integrated_edf = QCheckBox("Deux EDF intégrées à l’aile")
+        self.chk_integrated_edf.toggled.connect(self._on_jet_subtype_changed)
+        self.sec_jet.add_widget(self.chk_integrated_edf)
+        self.edf_note = QLabel(
+            "Masse et poussée pour la paire. Diamètres par moteur. SU2 modélise uniquement l’écoulement extérieur."
+        )
+        self.edf_note.setWordWrap(True)
+        self.sec_jet.add_widget(self.edf_note)
+        self.sec_jet.add_widget(
+            self._make_slider("edf_spacing", "Entraxe EDF", 0.18, 0.02, 0.80, 0.005, "m", decimals=3)
+        )
         self.chk_edf_momentum = QCheckBox("Modèle EDF à puissance de jet constante")
         self.chk_edf_momentum.setObjectName("CheckEdfConstantJetPower")
         self.chk_edf_momentum.toggled.connect(self._on_jet_subtype_changed)
         self.sec_jet.add_widget(self.chk_edf_momentum)
-        self.sec_jet.add_widget(self._make_slider("jet_thrust", "Poussée statique", 18.0, 0.5, 500.0, 0.5, "N"))
-        self.sec_jet.add_widget(self._make_slider("jet_inlet_diam", "Diamètre entrée", 0.056, 0.010, 0.40, 0.002, "m", decimals=3))
-        self.sec_jet.add_widget(self._make_slider("jet_exhaust_diam", "Diamètre tuyère", 0.042, 0.010, 0.35, 0.002, "m", decimals=3))
-        self.sec_jet.add_widget(self._make_slider("jet_nacelle_len", "Longueur nacelle", 0.180, 0.040, 1.00, 0.005, "m", decimals=3))
+        self.sec_jet.add_widget(self._make_slider("jet_thrust", "Poussée statique totale", 18.0, 0.5, 500.0, 0.5, "N"))
+        self.sec_jet.add_widget(
+            self._make_slider("jet_inlet_diam", "Diamètre entrée", 0.056, 0.010, 0.40, 0.002, "m", decimals=3)
+        )
+        self.sec_jet.add_widget(
+            self._make_slider("jet_exhaust_diam", "Diamètre tuyère", 0.042, 0.010, 0.35, 0.002, "m", decimals=3)
+        )
+        self.sec_jet.add_widget(
+            self._make_slider("jet_nacelle_len", "Longueur nacelle", 0.180, 0.040, 1.00, 0.005, "m", decimals=3)
+        )
         self.sec_jet.add_widget(self._make_slider("jet_tsfc", "TSFC", 3.8e-5, 0.0, 5e-4, 1e-6, "kg/(N·s)", decimals=6))
-        self.sec_jet.add_widget(self._make_slider("jet_fuel_mass", "Masse carburant", 0.250, 0.0, 15.0, 0.02, "kg", decimals=3))
-        self.sec_jet.add_widget(self._make_slider("jet_edf_efficiency", "Rendement EDF", 0.62, 0.10, 0.95, 0.01, "", decimals=2))
-        self.sec_jet.add_widget(self._make_slider("jet_dry_mass", "Masse sèche", 0.350, 0.010, 15.0, 0.02, "kg", decimals=3))
-        self.sec_jet.add_widget(self._make_slider("jet_x_offset", "Décalage X", 0.000, -0.50, 1.00, 0.01, "m", decimals=3))
-        self.sec_jet.add_widget(self._make_slider("jet_z_offset", "Décalage Z", 0.045, -0.30, 0.30, 0.005, "m", decimals=3))
+        self.sec_jet.add_widget(
+            self._make_slider("jet_fuel_mass", "Masse carburant", 0.250, 0.0, 15.0, 0.02, "kg", decimals=3)
+        )
+        self.sec_jet.add_widget(
+            self._make_slider("jet_edf_efficiency", "Rendement EDF", 0.62, 0.10, 0.95, 0.01, "", decimals=2)
+        )
+        self.sec_jet.add_widget(
+            self._make_slider("jet_dry_mass", "Masse sèche totale", 0.350, 0.010, 15.0, 0.02, "kg", decimals=3)
+        )
+        self.sec_jet.add_widget(
+            self._make_slider("jet_x_offset", "Décalage X", 0.000, -0.50, 1.00, 0.01, "m", decimals=3)
+        )
+        self.sec_jet.add_widget(
+            self._make_slider("jet_z_offset", "Décalage Z", 0.045, -0.30, 0.30, 0.005, "m", decimals=3)
+        )
         self.sec_jet.add_widget(self._make_slider("jet_tilt", "Calage tuyère", 0.0, -25.0, 25.0, 0.5, "°"))
         self.lbl_jet_perf = QLabel("Réacteur : V_e = — m/s")
         self.lbl_jet_perf.setStyleSheet("color: #9E9E9E; font-size: 11px; padding: 1px 4px;")
@@ -542,11 +608,17 @@ class PropertiesEditor(QFrame):
 
         # 5. Structure & Centrage
         sec_struct = CollapsibleSection("Matériaux & Longerons Carbone", expanded=True)
-        sec_struct.add_widget(self._make_slider("skin_density", "Densité peau", 0.654, 0.15, 3.00, 0.02, "kg/m²", decimals=3))
+        sec_struct.add_widget(
+            self._make_slider("skin_density", "Densité peau", 0.654, 0.15, 3.00, 0.02, "kg/m²", decimals=3)
+        )
         sec_struct.add_widget(self._make_slider("load_factor", "Facteur charge n", 5.0, 1.5, 12.0, 0.5, "g"))
         sec_struct.add_widget(self._make_slider("max_deflection", "Flèche max", 0.10, 0.02, 0.25, 0.01, "b/2"))
-        sec_struct.add_widget(self._make_slider("cap_sigma_mpa", "σ admissible", 600.0, 100.0, 2500.0, 25.0, "MPa", decimals=0))
-        sec_struct.add_widget(self._make_slider("spar_knockdown", "Facteur knockdown", 4.718, 1.0, 15.0, 0.1, "", decimals=2))
+        sec_struct.add_widget(
+            self._make_slider("cap_sigma_mpa", "σ admissible", 600.0, 100.0, 2500.0, 25.0, "MPa", decimals=0)
+        )
+        sec_struct.add_widget(
+            self._make_slider("spar_knockdown", "Facteur knockdown", 4.718, 1.0, 15.0, 0.1, "", decimals=2)
+        )
 
         sec_cg = CollapsibleSection("Répartition des Masses & Marge Statique", expanded=True)
         self.chk_mass_breakdown = QCheckBox("Activer l’inventaire massique")
@@ -555,7 +627,9 @@ class PropertiesEditor(QFrame):
         edit_inventory = QPushButton("Modifier l’inventaire par composant…")
         edit_inventory.clicked.connect(self._edit_mass_inventory)
         sec_cg.add_widget(edit_inventory)
-        sec_cg.add_widget(self._make_slider("battery_mass_kg", "Masse batterie", 0.70, 0.05, 5.0, 0.02, "kg", decimals=3))
+        sec_cg.add_widget(
+            self._make_slider("battery_mass_kg", "Masse batterie", 0.70, 0.05, 5.0, 0.02, "kg", decimals=3)
+        )
         sec_cg.add_widget(self._make_slider("battery_x", "Batterie X", 0.055, 0.05, 0.25, 0.005, "m", decimals=3))
         self.lbl_total_mass = QLabel("Masse totale : — kg")
         self.lbl_xcg = QLabel("Centre de gravité X_cg : — mm")
@@ -569,16 +643,18 @@ class PropertiesEditor(QFrame):
         sec_constraints = CollapsibleSection("Contraintes de Conception", expanded=False)
         sec_constraints.add_widget(self._make_slider("sm_min", "SM min", 5.0, 0.0, 25.0, 0.5, "%"))
         sec_constraints.add_widget(self._make_slider("sm_max", "SM max", 15.0, 2.0, 40.0, 0.5, "%"))
-        sec_constraints.add_widget(self._make_slider("stall_ratio_min", "Ratio V/Vstall min", 1.30, 1.05, 3.0, 0.05, ""))
+        sec_constraints.add_widget(
+            self._make_slider("stall_ratio_min", "Ratio V/Vstall min", 1.30, 1.05, 3.0, 0.05, "")
+        )
         sec_constraints.add_widget(self._make_slider("vmax_ratio_min", "Ratio Vmax/V min", 1.15, 1.00, 3.0, 0.05, ""))
         sec_constraints.add_widget(self._make_slider("mass_max_kg", "Masse max (0=off)", 0.0, 0.0, 30.0, 0.25, "kg"))
-        sec_constraints.add_widget(self._make_slider("cnb_min", "Cn_β min", 0.0, -0.05, 0.20, 0.005, "/rad", decimals=3))
+        sec_constraints.add_widget(
+            self._make_slider("cnb_min", "Cn_β min", 0.0, -0.05, 0.20, 0.005, "/rad", decimals=3)
+        )
         self.chk_check_directional = QCheckBox("Vérifier stabilité directionnelle VLM")
         self.chk_check_directional.stateChanged.connect(lambda _s: self._on_control_edited())
         sec_constraints.add_widget(self.chk_check_directional)
-        self.stacked_layout.addWidget(
-            self._wrap_scroll_page([sec_struct, sec_cg, sec_constraints], self.stack_host)
-        )
+        self.stacked_layout.addWidget(self._wrap_scroll_page([sec_struct, sec_cg, sec_constraints], self.stack_host))
 
         # 6. Solveurs & Simulation
         sec_vlm = CollapsibleSection("Maillage VLM", expanded=True)
@@ -595,7 +671,9 @@ class PropertiesEditor(QFrame):
         sec_nsga.add_widget(self._make_slider("pop_size", "Population", 120.0, 10.0, 600.0, 4.0, "", decimals=0))
         sec_nsga.add_widget(self._make_slider("n_gen", "Générations", 150.0, 5.0, 1000.0, 5.0, "", decimals=0))
         sec_nsga.add_widget(self._make_slider("n_workers", "Workers (0=auto)", 0.0, 0.0, 32.0, 1.0, "", decimals=0))
-        sec_nsga.add_widget(self._make_slider("time_limit_min", "Limite durée (0=∞)", 0.0, 0.0, 240.0, 1.0, "min", decimals=0))
+        sec_nsga.add_widget(
+            self._make_slider("time_limit_min", "Limite durée (0=∞)", 0.0, 0.0, 240.0, 1.0, "min", decimals=0)
+        )
 
         obj_lbl = QLabel("Objectifs NSGA-II :")
         obj_lbl.setStyleSheet("color: #B4B4B4; font-size: 11px; margin-top: 4px;")
@@ -628,7 +706,9 @@ class PropertiesEditor(QFrame):
         self.combo_cfd_solver.addItems(["su2", "auto", "fallback"])
         self.combo_cfd_solver.setCurrentText("su2" if solvers.su2_cfd else "fallback")
         sec_cfd.add_widget(self.combo_cfd_solver)
-        sec_cfd.add_widget(self._make_slider("cfd_max_iter", "Itérations SU2 max", 800.0, 10.0, 3000.0, 10.0, "", decimals=0))
+        sec_cfd.add_widget(
+            self._make_slider("cfd_max_iter", "Itérations SU2 max", 800.0, 10.0, 3000.0, 10.0, "", decimals=0)
+        )
         sec_cfd.add_widget(self._make_slider("cfd_cfl", "Nombre CFL", 2.0, 0.1, 20.0, 0.1, ""))
         sec_cfd.add_widget(self._make_slider("cfd_farfield", "Rayon farfield", 10.0, 3.0, 30.0, 1.0, "c"))
         sec_cfd.add_widget(self._make_slider("cfd_n_procs", "Processus MPI", 1.0, 1.0, 32.0, 1.0, "", decimals=0))
@@ -788,14 +868,20 @@ class PropertiesEditor(QFrame):
             # Queue (TailConfig)
             tail = job.tail
             self.sec_tail.set_section_enabled(tail.enabled)
-            if self.combo_tail_style.findText(tail.style) >= 0:
+            advanced = tail.afterbody
+            twin = advanced if advanced and advanced.architecture == "twin_boom" else None
+            if twin:
+                self.combo_tail_style.setCurrentText("Twin-Boom")
+            elif self.combo_tail_style.findText(tail.style) >= 0:
                 self.combo_tail_style.setCurrentText(tail.style)
             self.sliders["tail_length"].set_value_silent(tail.length_m)
             self.sliders["tail_root_diam"].set_value_silent(tail.root_diameter_m)
             self.sliders["tail_tip_diam"].set_value_silent(tail.tip_diameter_m)
             self.sliders["tail_z_offset"].set_value_silent(tail.z_offset_m)
             self.sliders["tail_wall_thickness"].set_value_silent(tail.wall_thickness_m)
-            self.sliders["tail_boom_diam"].set_value_silent(tail.boom_diameter_m)
+            self.sliders["tail_boom_diam"].set_value_silent(twin.boom_diameter_m if twin else tail.boom_diameter_m)
+            for key, (_, default, _, _) in self._twin_controls.items():
+                self.sliders[key].set_value_silent(getattr(twin, key, default))
             self.sliders["tail_pod_frac"].set_value_silent(tail.pod_length_fraction)
             if self.combo_tail_material.findText(tail.material) >= 0:
                 self.combo_tail_material.setCurrentText(tail.material)
@@ -827,8 +913,13 @@ class PropertiesEditor(QFrame):
             self.sec_jet.set_section_enabled(active_mode == "jet")
             if self.combo_jet_subtype.findText(jet.subtype) >= 0:
                 self.combo_jet_subtype.setCurrentText(jet.subtype)
+            self.chk_integrated_edf.setChecked(jet.subtype == "edf" and jet.pair_spacing_m > 0)
+            self.sliders["edf_spacing"].set_value_silent(jet.pair_spacing_m or 0.18)
             self.chk_edf_momentum.setChecked(jet.edf_constant_jet_power)
             self.sliders["jet_thrust"].set_value_silent(jet.thrust_static_n)
+            limit = jet.pair_spacing_m / (1.12 * 1.03) if jet.pair_spacing_m else 0.40
+            self.sliders["jet_inlet_diam"].set_range(0.010, min(limit, 0.40))
+            self.sliders["jet_exhaust_diam"].set_range(0.010, min(limit, 0.35))
             self.sliders["jet_inlet_diam"].set_value_silent(jet.inlet_diameter_m)
             self.sliders["jet_exhaust_diam"].set_value_silent(jet.exhaust_diameter_m)
             self.sliders["jet_nacelle_len"].set_value_silent(jet.nacelle_length_m)
@@ -905,9 +996,7 @@ class PropertiesEditor(QFrame):
                 it_hi = QTableWidgetItem(f"{hi:.4g}")
                 it_act = QTableWidgetItem("")
                 it_act.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
+                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable
                 )
                 it_act.setCheckState(Qt.CheckState.Unchecked if frozen else Qt.CheckState.Checked)
                 self.bounds_table.setItem(row, 0, it_name)
@@ -1089,16 +1178,21 @@ class PropertiesEditor(QFrame):
             w.setVisible(is_twin)
 
     def _update_tail_controls_visibility(self) -> None:
-        """Show boom_pod-specific tail sliders only when style == 'boom_pod'."""
-        is_boom = self.combo_tail_style.currentText() == "boom_pod"
-        for w in self._tail_boom_widgets:
-            w.setVisible(is_boom)
+        """Expose settings belonging to the selected architecture."""
+        style = self.combo_tail_style.currentText()
+        self.sliders["tail_boom_diam"].setVisible(style in {"boom_pod", "Twin-Boom"})
+        self.sliders["tail_pod_frac"].setVisible(style == "boom_pod")
+        for key in self._twin_controls:
+            self.sliders[key].setVisible(style == "Twin-Boom")
 
     def _update_propulsion_controls_visibility(self, mode: str) -> None:
         """Display exclusively PropellerConfig or JetConfig section (or neither in Planeur mode)."""
         self.sec_prop.setVisible(mode == "propeller")
         self.sec_jet.setVisible(mode == "jet")
         is_edf = self.combo_jet_subtype.currentText() == "edf"
+        self.chk_integrated_edf.setVisible(is_edf)
+        self.edf_note.setVisible(is_edf and self.chk_integrated_edf.isChecked())
+        self.sliders["edf_spacing"].setVisible(is_edf and self.chk_integrated_edf.isChecked())
         self.chk_edf_momentum.setVisible(is_edf)
         self.sliders["jet_edf_efficiency"].setVisible(is_edf)
         self.sliders["jet_tsfc"].setVisible(not is_edf)
@@ -1326,11 +1420,15 @@ class PropertiesEditor(QFrame):
         _set_bound_start("c0", self.sliders["c0"].value)
         if job.param_mode == "smooth":
             sw_val = float(self.sliders["sweep"].value)
-            _set_bound_start("sweep_inner", sw_val, strict_lo_hi=True)
-            _set_bound_start("sweep_outer", sw_val, strict_lo_hi=True)
-            ratio = float(np.clip(self.sliders["taper"].value ** 0.25, 0.65, 1.0))
-            for rk in ("r1", "r2", "r3", "r4"):
-                _set_bound_start(rk, ratio, strict_lo_hi=True)
+            if not np.isclose(sw_val, self._job.bounds_for("sweep_inner")[2]):
+                _set_bound_start("sweep_inner", sw_val, strict_lo_hi=True)
+                _set_bound_start("sweep_outer", sw_val, strict_lo_hi=True)
+            keys = ("r1", "r2", "r3", "r4")
+            taper = self.sliders["taper"].value
+            if not np.isclose(taper, np.prod([self._job.bounds_for(k)[2] for k in keys])):
+                ratio = float(np.clip(taper**0.25, 0.65, 1.0))
+                for rk in keys:
+                    _set_bound_start(rk, ratio, strict_lo_hi=True)
             _set_bound_start("tw_tip", self.sliders["tw_tip"].value)
         _set_bound_start("camber", self.sliders["camber"].value)
         _set_bound_start("reflex", self.sliders["reflex"].value)
@@ -1377,10 +1475,34 @@ class PropertiesEditor(QFrame):
 
         tail_style: Any = self.combo_tail_style.currentText() or "cone"
         tail_mat: Any = self.combo_tail_material.currentText() or "carbon_composite"
-        if job.tail.afterbody is not None:
-            job.tail.afterbody.enabled = self.sec_tail.is_section_enabled
+        advanced = job.tail.afterbody
+        if tail_style == "Twin-Boom":
+            tail_style = "cone"
+            if advanced is None or advanced.architecture != "twin_boom":
+                advanced = AfterbodyTailConfig(architecture="twin_boom", empennage_type="h_tail")
+            root_scale = self.sliders["tail_root_diam"].value / max(advanced.root_width_m, advanced.root_height_m)
+            base_scale = self.sliders["tail_tip_diam"].value / max(advanced.base_width_m, advanced.base_height_m)
+            advanced = replace(
+                advanced,
+                enabled=self.sec_tail.is_section_enabled,
+                length_m=self.sliders["tail_length"].value,
+                root_width_m=advanced.root_width_m * root_scale,
+                root_height_m=advanced.root_height_m * root_scale,
+                base_width_m=advanced.base_width_m * base_scale,
+                base_height_m=advanced.base_height_m * base_scale,
+                boom_diameter_m=self.sliders["tail_boom_diam"].value,
+                forebody_length_m=self.sliders["forebody_length_m"].value,
+                boom_length_m=self.sliders["boom_length_m"].value,
+                boom_spacing_m=self.sliders["boom_spacing_m"].value,
+                panel_span_m=self.sliders["panel_span_m"].value,
+                panel_chord_m=self.sliders["panel_chord_m"].value,
+            )
+        elif advanced and advanced.architecture == "twin_boom":
+            advanced = None
+        elif advanced:
+            advanced.enabled = self.sec_tail.is_section_enabled
         job.tail = TailConfig(
-            afterbody=job.tail.afterbody,
+            afterbody=advanced,
             enabled=self.sec_tail.is_section_enabled,
             style=tail_style,
             length_m=float(self.sliders["tail_length"].value),
@@ -1398,7 +1520,8 @@ class PropertiesEditor(QFrame):
         diam = float(self.sliders["prop_diameter"].value)
         hub_d = min(float(self.sliders["prop_hub_diameter"].value), 0.45 * diam)
         job.propeller = PropellerConfig(
-            folding=job.propeller.folding, motor_kv_rpm_per_volt=job.propeller.motor_kv_rpm_per_volt,
+            folding=job.propeller.folding,
+            motor_kv_rpm_per_volt=job.propeller.motor_kv_rpm_per_volt,
             enabled=(prop_mode == "propeller"),
             diameter_m=diam,
             pitch_m=float(self.sliders["prop_pitch"].value),
@@ -1415,9 +1538,16 @@ class PropertiesEditor(QFrame):
         )
 
         jet_sub: Any = self.combo_jet_subtype.currentText() or "micro_turbine"
+        spacing = 0.0
+        if jet_sub == "edf" and self.chk_integrated_edf.isChecked():
+            spacing = float(self.sliders["edf_spacing"].value)
+        limit = spacing / (1.12 * 1.03) if spacing else 0.40
+        self.sliders["jet_inlet_diam"].set_range(0.010, min(limit, 0.40))
+        self.sliders["jet_exhaust_diam"].set_range(0.010, min(limit, 0.35))
         job.jet = JetConfig(
             enabled=(prop_mode == "jet"),
             subtype=jet_sub,
+            pair_spacing_m=spacing,
             edf_constant_jet_power=self.chk_edf_momentum.isChecked(),
             exhaust_velocity_ms=job.jet.exhaust_velocity_ms,
             thrust_static_n=float(self.sliders["jet_thrust"].value),
@@ -1485,7 +1615,11 @@ class PropertiesEditor(QFrame):
         """Compute mass and CG using the active mass model."""
         job = self._job
         return compute_mass_and_cg(
-            pf, job.fins, job.mission, tail=job.tail,
+            pf,
+            job.fins,
+            job.mission,
+            winglets=job.winglets,
+            tail=job.tail,
             propeller=job.propeller if job.active_propulsion_mode == "propeller" else None,
             jet=job.jet if job.active_propulsion_mode == "jet" else None,
             mass_breakdown=job.mass_breakdown,
@@ -1500,7 +1634,8 @@ class PropertiesEditor(QFrame):
 
         if self._job.jet.enabled:
             ve = self._job.jet.effective_exhaust_velocity_ms(rho)
-            t_net = self._job.jet.available_thrust_n(self._job.mission.v_cruise, rho)
+            budget = max(0.0, self._job.mission.p_max_elec_w - self._job.mission.p_avionics_w)
+            t_net = self._job.jet.available_thrust_n(self._job.mission.v_cruise, rho, edf_power_limit_w=budget)
             mdot = self._job.jet.static_mass_flow_kg_s(rho)
             self.lbl_jet_perf.setText(f"V_e = {ve:.0f} m/s | ṁ = {mdot:.3f} kg/s | T_net = {t_net:.1f} N")
         else:
@@ -1530,6 +1665,6 @@ class PropertiesEditor(QFrame):
             self.lbl_static_margin.setStyleSheet(
                 f"color: {color}; font-weight: 700; font-size: 11px; padding: 1px 4px;"
             )
-        except Exception:
+        except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError):
             if not math.isfinite(self._job.mission.fixed_mass_kg):
                 return

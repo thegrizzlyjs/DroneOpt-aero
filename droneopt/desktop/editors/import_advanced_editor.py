@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-import pyqtgraph as pg  # type: ignore[import-untyped]
+import pyqtgraph as pg
 from PySide6.QtCore import QLineF, Qt, Signal
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
@@ -415,9 +415,7 @@ class ImportAdvancedEditor(QWidget):
         """Validate a detached configuration before dispatching it to the Studio."""
         if self.spec is not None and self.spec.kind == "hardware" and self.spec.project is not None:
             candidate = JobConfig.from_dict(self.job.to_dict())
-            candidate.apply_hardware_dict(
-                self.spec.project, source_path=str(self._path) if self._path else None
-            )
+            candidate.apply_hardware_dict(self.spec.project, source_path=str(self._path) if self._path else None)
             return candidate
         if not values:
             raise ValueError("Aucune destination active.")
@@ -500,8 +498,10 @@ class ImportAdvancedEditor(QWidget):
             self._prepared_job = candidate if self.apply_button.isEnabled() else None
             self.diagnostic_log.setPlainText("\n".join(issues))
             if (
-                not hardware and self.ghost_checkbox.isChecked()
-                and candidate is not None and candidate.active_propulsion_mode == "jet"
+                not hardware
+                and self.ghost_checkbox.isChecked()
+                and candidate is not None
+                and candidate.active_propulsion_mode == "jet"
             ):
                 self._preview_ghost(candidate, blocked or bad_rows or bool(diagnostics))
             else:

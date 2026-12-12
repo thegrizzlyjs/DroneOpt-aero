@@ -1,4 +1,5 @@
 """Fenêtre principale native PySide6 de l'atelier DroneOpt."""
+
 from __future__ import annotations
 
 import math
@@ -219,7 +220,7 @@ class DroneOptMainWindow(QMainWindow):
         self._solver_state = "IDLE"
         self._cfd_binaries_available: bool = True
         self.solver_availability: SolverAvailability | Mapping[str, Any] | None = None
-        self.thread_pool = QThreadPool(self)
+        self.thread_pool = QThreadPool.globalInstance()
         self._active_workers: set[WorkerRunnable] = set()
 
         preset_names = list(DRONE_PRESETS.keys())
@@ -259,15 +260,11 @@ class DroneOptMainWindow(QMainWindow):
         if isinstance(avail, Mapping):
             cfd_ok = bool(avail.get("su2_cfd")) or bool(avail.get("has_native_solver"))
         else:
-            cfd_ok = bool(getattr(avail, "su2_cfd", None)) or bool(
-                getattr(avail, "has_native_solver", False)
-            )
+            cfd_ok = bool(getattr(avail, "su2_cfd", None)) or bool(getattr(avail, "has_native_solver", False))
 
         self._cfd_binaries_available = cfd_ok
         self.pareto_cfd_tab.apply_solver_availability(avail)
-        self.export_tab.apply_solver_availability(
-            avail, python_gmsh_available=python_gmsh_available
-        )
+        self.export_tab.apply_solver_availability(avail, python_gmsh_available=python_gmsh_available)
         self.update_kpi_badges(solver_status=self._solver_state)
         if not cfd_ok:
             self.append_log(
@@ -323,11 +320,17 @@ class DroneOptMainWindow(QMainWindow):
         header_layout.addStretch(1)
 
         # 4 Badges KPI temps réel
-        self.badge_sm = KpiBadgeWidget("Marge Statique", "—", status="idle", dark_mode=self._dark_mode, parent=self.header_bar)
+        self.badge_sm = KpiBadgeWidget(
+            "Marge Statique", "—", status="idle", dark_mode=self._dark_mode, parent=self.header_bar
+        )
         self.badge_sm.setObjectName("KpiBadge")
-        self.badge_mass = KpiBadgeWidget("Masse Totale", "—", status="info", dark_mode=self._dark_mode, parent=self.header_bar)
+        self.badge_mass = KpiBadgeWidget(
+            "Masse Totale", "—", status="info", dark_mode=self._dark_mode, parent=self.header_bar
+        )
         self.badge_mass.setObjectName("KpiBadge")
-        self.badge_solver = KpiBadgeWidget("Solveur", "IDLE", status="idle", dark_mode=self._dark_mode, parent=self.header_bar)
+        self.badge_solver = KpiBadgeWidget(
+            "Solveur", "IDLE", status="idle", dark_mode=self._dark_mode, parent=self.header_bar
+        )
         self.badge_solver.setObjectName("KpiBadge")
         self.badge_mpi = KpiBadgeWidget(
             "Cœurs MPI",
@@ -449,7 +452,7 @@ class DroneOptMainWindow(QMainWindow):
         self.job = factory()
         try:
             self.current_metrics = evaluate_start_design(self.job)
-        except Exception as exc:
+        except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError) as exc:
             self.current_metrics = {"valid": False, "error": str(exc)}
             self.append_log(f"[Erreur évaluation] {exc}")
 
@@ -490,7 +493,7 @@ class DroneOptMainWindow(QMainWindow):
         try:
             pf = planform(decode(self.job.start(), self.job.param_mode))
             x_te_root = float(pf.x_le[0]) + float(pf.c[0])
-        except Exception:
+        except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError):
             _, _, c0, _ = self.job.bounds_for("c0")
             x_te_root = float(c0)
         tail = getattr(self.job, "tail", None)
@@ -604,5 +607,6 @@ class DroneOptMainWindow(QMainWindow):
         self.project_tab.close_resources()
         self.postproc_3d_tab.close_resources()
         self.viewport_3d.close_plotter()
-        self.thread_pool.waitForDone(500)
+        for worker in tuple(self._active_workers):
+            worker.cancel()
         super().closeEvent(event)

@@ -1,4 +1,5 @@
 """Système de design QSS Studio et jetons chromatiques pour DroneOpt Studio."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -62,7 +63,7 @@ STUDIO_DARK_TOKENS = StudioThemeTokens(
     border_hover="#454545",
     status_ok="#6BBF4E",
     status_warn="#E87D0D",
-    status_error="#E05252",
+    status_error="#FF8585",
     font_family='"Inter", "Roboto", "Segoe UI", sans-serif',
     font_size_pt=10,
     font_size_px=13,
@@ -139,11 +140,11 @@ def get_studio_tokens(
 def studio_icon(icon_name: str, color: str = "#CCCCCC") -> QIcon:
     """Resolve a FontAwesome icon via qtawesome with safe fallback for headless runs."""
     try:
-        import qtawesome as qta  # type: ignore[import-untyped]
+        import qtawesome as qta
 
         icon = qta.icon(icon_name, color=color)
         return icon if isinstance(icon, QIcon) else QIcon()
-    except Exception:
+    except (ImportError, KeyError, ValueError, RuntimeError):
         return QIcon()
 
 
@@ -388,7 +389,7 @@ QCheckBox::indicator:checked {{
 def _sync_pyqtgraph_studio_theme(tokens: StudioThemeTokens) -> None:
     """Apply Studio tokens to PyQtGraph global options when PyQtGraph is installed."""
     try:
-        import pyqtgraph as pg  # type: ignore[import-untyped]
+        import pyqtgraph as pg
     except ImportError:
         return
     pg.setConfigOption("background", tokens.bg_header)

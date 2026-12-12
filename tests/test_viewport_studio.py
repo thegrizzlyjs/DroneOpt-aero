@@ -1,4 +1,5 @@
 """Tests unitaires Qt6/PyVista du Viewport 3D Studio, HUD et Pie Menu."""
+
 from __future__ import annotations
 
 import math
@@ -606,5 +607,41 @@ def test_n_panel_camera_and_t_panel_tools(qtbot) -> None:
         assert dist == pytest.approx(1.5, abs=1e-6)
         assert distances == [pytest.approx(1.5, abs=1e-6)]
         assert "1.500 m" in studio.hud_overlay.lbl_probe_info.text()
+    finally:
+        studio.close_resources()
+
+
+def test_integrated_edf_studio_skin(qtbot) -> None:
+    from droneopt.presets import integrated_twin_edf, pure_glider
+
+    studio = Viewport3DStudio()
+    qtbot.addWidget(studio)
+    try:
+        job = integrated_twin_edf()
+        original = job.to_dict()
+        studio.set_job_config(job)
+        assert studio._part_meshes["wing"].n_open_edges == 0
+        wing = studio._part_meshes["wing"]
+        tips = studio._part_meshes["winglets"]
+        exits = studio._part_meshes["jet_nacelle"]
+        assert exits.n_open_edges == 0
+        assert exits.bounds[1] > wing.bounds[1]
+        for side in (-1, 1):
+            y = side * wing.bounds[3]
+            boundary = wing.points[np.isclose(wing.points[:, 1], y)]
+            root = tips.points[np.isclose(tips.points[:, 1], y)]
+            assert len(boundary) > 10
+            for point in boundary:
+                assert np.min(np.linalg.norm(root - point, axis=1)) < 1e-7
+            assert np.min(tips.points[:, 2]) >= boundary[:, 2].min() - 1e-7
+            assert (side * exits.points[:, 1] > 0).any()
+        for mode in ("X-Ray", "Solid Clay", "CFD Physics", "Wireframe"):
+            studio.set_shading_mode(mode)
+            assert bool(studio._propulsion_overlays["engine_envelope"].GetVisibility()) == (mode == "X-Ray")
+            assert studio.jet_nacelle_actor is not None
+            assert set(studio._propulsion_overlays) == {"engine_envelope"}
+        assert job.to_dict() == original
+        studio.set_job_config(pure_glider())
+        assert "engine_envelope" not in studio._propulsion_overlays
     finally:
         studio.close_resources()

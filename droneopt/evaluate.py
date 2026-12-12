@@ -1,9 +1,13 @@
 """Évaluation complète d'un design : masse, VLM, traînée, performances, contraintes, objectifs."""
+
 from __future__ import annotations
+
+from typing import Any, cast
 
 import numpy as np
 
 from .aero import (
+    dynamic_pressure,
     isa,
     isa_speed_of_sound,
     profile_cd0,
@@ -12,7 +16,19 @@ from .aero import (
     stall_estimate,
     vlm_trim,
 )
-from .config import OBJECTIVES, JetConfig, JobConfig, PropellerConfig, TailConfig, decode, planform
+from .config import (
+    OBJECTIVES,
+    FinConfig,
+    JetConfig,
+    JobConfig,
+    Mission,
+    Planform,
+    PropellerConfig,
+    TailConfig,
+    decode,
+    planform,
+)
+from .errors import DroneOptPhysicsError
 from .geometry import build_airplane
 from .structure import compute_base_wing_mass, converge_mass
 
@@ -37,19 +53,63 @@ PENALTY = 1e3
 DEFAULT_Z_GROUND_M = -0.18
 
 METRIC_KEYS = [
-    "span_m", "area_m2", "aspect_ratio", "mac_m", "tip_chord_m", "mass_kg", "struct_mass_kg",
-    "wing_loading_Npm2", "CL_cruise", "alpha_trim_deg", "cm_trim", "CLa_per_rad", "x_np_m", "x_cg_m",
-    "x_cg_frac_root", "static_margin_pct", "CD0", "CDi", "CD", "oswald", "finesse", "drag_N",
-    "power_W", "endurance_min", "v_endurance_ms", "vmax_ms", "vstall_ms", "stall_ratio", "CLmax_wing",
-    "cl_ratio_max_cruise", "eta_cl_ratio_max", "cnb", "clb", "tail_volume_v",
-    "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-    "winglet_mass_kg", "fin_mass_kg", "tail_mass_kg", "jet_mass_kg", "fuel_mass_kg",
-    "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
-    "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
+    "CD_cruise",
+    "v_cruise",
+    "eta_prop",
+    "span_m",
+    "area_m2",
+    "aspect_ratio",
+    "mac_m",
+    "tip_chord_m",
+    "mass_kg",
+    "struct_mass_kg",
+    "wing_loading_Npm2",
+    "CL_cruise",
+    "alpha_trim_deg",
+    "cm_trim",
+    "CLa_per_rad",
+    "x_np_m",
+    "x_cg_m",
+    "x_cg_frac_root",
+    "static_margin_pct",
+    "CD0",
+    "CDi",
+    "CD",
+    "oswald",
+    "finesse",
+    "drag_N",
+    "power_W",
+    "endurance_min",
+    "v_endurance_ms",
+    "vmax_ms",
+    "vstall_ms",
+    "stall_ratio",
+    "CLmax_wing",
+    "cl_ratio_max_cruise",
+    "eta_cl_ratio_max",
+    "cnb",
+    "clb",
+    "tail_volume_v",
+    "physical_cg_x_m",
+    "physical_cg_y_m",
+    "physical_cg_z_m",
+    "cg_error_mac",
+    "winglet_mass_kg",
+    "fin_mass_kg",
+    "tail_mass_kg",
+    "jet_mass_kg",
+    "fuel_mass_kg",
+    "battery_position_feasible",
+    "battery_x_required_m",
+    "battery_x_opt_m",
+    "Ixx_kg_m2",
+    "Iyy_kg_m2",
+    "Izz_kg_m2",
+    "Ixz_kg_m2",
 ]
 
 
-def _nan_metrics() -> dict:
+def _nan_metrics() -> dict[str, Any]:
     """Create a metric dictionary initialized to NaN values."""
     return {k: float("nan") for k in METRIC_KEYS}
 
@@ -75,9 +135,13 @@ def validate_propeller_clearance(
     if not all(np.isfinite(v) for v in (x_clear, z_offset, diameter, min_ground_clear, z_gnd)):
         raise ValueError("Les paramètres géométriques de l'hélice et du plan d'atterrissage doivent être finis.")
     if x_clear < 0.015:
-        raise ValueError(
-            f"Garde longitudinale hélice insuffisante : x_clearance_m={x_clear:.4f} m < 0.015 m."
-        )
+        raise ValueError(f"Garde longitudinale hélice insuffisante : x_clearance_m={x_clear:.4f} m < 0.015 m.")
+    if tail and tail.enabled and tail.afterbody and tail.afterbody.architecture == "twin_boom":
+        pair = tail.afterbody
+        if diameter + 1.12 * pair.boom_diameter_m >= pair.boom_spacing_m:
+            raise ValueError("Le disque de l’hélice chevauche les poutres.")
+        if pair.panels() and tail.length_m + x_clear >= pair.panels()[0][0][0]:
+            raise ValueError("L’hélice doit rester en avant de l’empennage.")
     z_blade_min = z_offset - 0.5 * diameter
     ground_clearance = z_blade_min - z_gnd
     if ground_clearance < min_ground_clear - 1e-12:
@@ -91,7 +155,7 @@ def validate_propeller_clearance(
 validate_propeller_geometry = validate_propeller_clearance
 
 
-def min_power_speed(design: dict, job: JobConfig) -> float:
+def min_power_speed(design: dict[str, Any], job: JobConfig) -> float:
     """Find the minimum-power (or minimum-fuel-flow in micro-turbine mode) endurance speed.
 
     Args:
@@ -134,6 +198,7 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
         raise ValueError("No feasible endurance-speed interval")
 
     def total_cost(V: float) -> float:
+        """Return propulsion cost at true airspeed V in m/s."""
         q = 0.5 * rho * V**2
         CL = W / (q * plan["S"])
         CD0 = float(profile_cd0(plan, mission, V, fins=job.fins, tail=tail_cfg, jet=jet_cfg)[0])
@@ -142,14 +207,14 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
         if jet_cfg is not None:
             tilt_cos = max(0.1, float(np.cos(np.radians(jet_cfg.thrust_tilt_deg))))
             if jet_cfg.subtype == "micro_turbine":
-                return drag / tilt_cos
+                return float(drag / tilt_cos)
             return jet_cfg.edf_electric_power_w(drag / tilt_cos, V, rho) + mission.p_avionics_w
         if prop_cfg is not None:
             perf = propeller_momentum_performance(prop_cfg, drag, V, rho)
             tilt_cos = max(0.1, float(np.cos(np.radians(prop_cfg.thrust_tilt_deg))))
             eta_eff = float(mission.eta_total) * float(perf["ideal_efficiency"]) * tilt_cos
-            return drag * V / max(eta_eff, 1e-9) + mission.p_avionics_w
-        return drag * V / mission.eta_total + mission.p_avionics_w
+            return float(drag * V / max(eta_eff, 1e-9) + mission.p_avionics_w)
+        return float(drag * V / mission.eta_total + mission.p_avionics_w)
 
     from scipy.optimize import minimize_scalar
 
@@ -162,12 +227,12 @@ def min_power_speed(design: dict, job: JobConfig) -> float:
 
 
 def vmax_estimate(
-    plan,
-    mission,
-    W,
-    CD_i_factor,
-    eta_mech_power,
-    fins=None,
+    plan: Planform,
+    mission: Mission,
+    W: float,
+    CD_i_factor: float,
+    eta_mech_power: float,
+    fins: FinConfig | None = None,
     *,
     tail: TailConfig | None = None,
     jet: JetConfig | None = None,
@@ -244,7 +309,7 @@ def vmax_estimate(
     return float(V[last] + (V[last + 1] - V[last]) * f0 / (f0 + f1))
 
 
-def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
+def constraint_vector(m: dict[str, Any], job: JobConfig) -> np.ndarray:
     """Normalize every active design constraint into a feasibility vector.
 
     Args:
@@ -283,25 +348,21 @@ def constraint_vector(m: dict, job: JobConfig) -> np.ndarray:
             g[10] = (cnb_min - m["cnb"]) / max(abs(cnb_min), 0.02)
         else:
             g[10] = PENALTY
-    g[11] = (
-        m["cl_ratio_max_cruise"] - c.cl_ratio_cruise_max
-    ) / c.cl_ratio_cruise_max
+    g[11] = (m["cl_ratio_max_cruise"] - c.cl_ratio_cruise_max) / c.cl_ratio_cruise_max
     if c.check_ar:
         g[12] = (c.ar_min - m["aspect_ratio"]) / c.ar_min
     if job.mass_breakdown.enabled:
         if np.isfinite(m["cg_error_mac"]):
-            val = (
-                m["cg_error_mac"] - c.cg_tolerance_mac
-            ) / max(c.cg_tolerance_mac, 1e-3)
+            val = (m["cg_error_mac"] - c.cg_tolerance_mac) / max(c.cg_tolerance_mac, 1e-3)
             if m.get("battery_position_feasible") is False:
                 val = max(val, 1.0)
             g[13] = val
         else:
             g[13] = PENALTY
-    return np.nan_to_num(g, nan=PENALTY)
+    return cast(np.ndarray, np.nan_to_num(g, nan=PENALTY))
 
 
-def objective_vector(m: dict, objectives: list[str]) -> np.ndarray:
+def objective_vector(m: dict[str, Any], objectives: list[str]) -> np.ndarray:
     """Convert selected metrics into a minimization objective vector.
 
     Args:
@@ -317,7 +378,7 @@ def objective_vector(m: dict, objectives: list[str]) -> np.ndarray:
         o = OBJECTIVES[k]
         v = m[o["metric"]]
         out.append(-v if o["maximize"] else v)
-    return np.nan_to_num(np.array(out, dtype=float), nan=PENALTY, posinf=PENALTY, neginf=PENALTY)
+    return cast(np.ndarray, np.nan_to_num(np.array(out, dtype=float), nan=PENALTY, posinf=PENALTY, neginf=PENALTY))
 
 
 def _propulsion_rate_and_endurance(
@@ -366,7 +427,7 @@ def _propulsion_rate_and_endurance(
     return power_w, power_w, endurance_min
 
 
-def evaluate_design(x, job: JobConfig) -> dict:
+def evaluate_design(x: np.ndarray, job: JobConfig) -> dict[str, Any]:
     """Evaluate a design vector and never propagate invalid-design exceptions.
 
     Args:
@@ -397,6 +458,28 @@ def evaluate_design(x, job: JobConfig) -> dict:
         if tail_active and tail_cfg.afterbody is not None:
             m["warnings"].extend(tail_cfg.afterbody.warnings())
 
+        if tail_active and tail_cfg.afterbody and tail_cfg.afterbody.architecture == "twin_boom":
+            pair = tail_cfg.afterbody
+            station = pair.boom_spacing_m / 2
+            start = plan.c[0] - pair.boom_overlap_m
+            edge = np.interp(station, plan.y, plan.x_le + plan.c)
+            if (
+                station + pair.boom_diameter_m / 2 >= plan.span / 2
+                or start >= edge
+                or pair.forebody_length_m <= plan.c[0]
+                or abs(tail_cfg.z_offset_m) >= pair.root_height_m / 2
+                or np.interp(station, plan.y, plan.x_le) >= plan.c[0] + pair.boom_length_m
+            ):
+                raise ValueError("Raccord aile, nez ou poutres impossible.")
+        if job.jet.integrated_edf:
+            center = job.jet.pair_spacing_m / 2
+            if center + job.jet.outer_diameter_m() / 2 >= plan.span / 2:
+                raise ValueError("EDF hors de l’envergure disponible")
+            chord_le = float(np.interp(center, plan.y, plan.x_le))
+            chord_te = chord_le + float(np.interp(center, plan.y, plan.c))
+            mounts = job.jet.mass_properties(plan, tail=tail_cfg)
+            if mounts["x_inlet_m"] < chord_le or mounts["x_exhaust_m"] <= chord_te:
+                raise ValueError("Les EDF ne tiennent pas dans la corde ou leur sortie est masquée.")
         if prop_active:
             validate_propeller_clearance(job.propeller, tail=tail_cfg)
             if job.propeller.x_clearance_m < 0.15 * float(plan.c[0]):
@@ -406,8 +489,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         mass_inventory_enabled = mass_breakdown.enabled
         detailed = mass_breakdown.uses_detailed_inventory
         inventory_properties = (
-            compute_base_wing_mass(plan, mission, mass_breakdown=mass_breakdown)
-            if detailed else None
+            compute_base_wing_mass(plan, mission, mass_breakdown=mass_breakdown) if detailed else None
         )
         winglet_mass = winglet_x = winglet_y = winglet_z = 0.0
         winglet_components = []
@@ -434,7 +516,9 @@ def evaluate_design(x, job: JobConfig) -> dict:
             tail_props = tail_cfg.mass_properties(plan)
             if tail_cfg.afterbody is not None:
                 m["afterbody_volume_m3"] = tail_props["volume_m3"]
-                m["effective_tail_horizontal_m2"], m["effective_tail_vertical_m2"] = tail_cfg.afterbody.effective_tail_areas()
+                m["effective_tail_horizontal_m2"], m["effective_tail_vertical_m2"] = (
+                    tail_cfg.afterbody.effective_tail_areas()
+                )
             if not detailed:
                 tail_mass = float(tail_props["mass_kg"])
                 tail_components = tail_cfg.components(plan)
@@ -465,8 +549,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
         if mass_inventory_enabled:
             inventory_mass = mass_breakdown.fixed_mass_kg()
             structure_override = (
-                mass_breakdown.manual_wing_structure_mass_kg
-                if mass_breakdown.structure_mode == "manual" else None
+                mass_breakdown.manual_wing_structure_mass_kg if mass_breakdown.structure_mode == "manual" else None
             )
             structure_cg = (
                 (
@@ -474,21 +557,15 @@ def evaluate_design(x, job: JobConfig) -> dict:
                     mass_breakdown.manual_wing_structure_cg_y_m,
                     mass_breakdown.manual_wing_structure_cg_z_m,
                 )
-                if mass_breakdown.structure_mode == "manual" else None
+                if mass_breakdown.structure_mode == "manual"
+                else None
             )
         else:
             inventory_mass = mission.fixed_mass_kg
             structure_override = None
             structure_cg = None
 
-        fixed_mass = (
-            inventory_mass
-            + winglet_mass
-            + fin_mass
-            + tail_mass
-            + prop_mass
-            + jet_total_mass
-        )
+        fixed_mass = inventory_mass + winglet_mass + fin_mass + tail_mass + prop_mass + jet_total_mass
 
         if inventory_properties is not None:
             mass = inventory_properties.total_mass
@@ -504,13 +581,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
         W = mass * mission.g
         rho, _ = isa(mission.altitude_m)
         V = mission.v_cruise
-        q = 0.5 * rho * V**2
+        q = dynamic_pressure(rho, V)
         S = plan["S"]
+        if not np.isfinite([S, plan["mac"]]).all() or min(S, plan["mac"]) <= 1e-9:
+            raise DroneOptPhysicsError("Surface ou corde moyenne invalide")
         CL_req = W / (q * S)
 
-        airplane, _, _ = build_airplane(
-            x, mission, job.param_mode, winglets=job.winglets, fins=job.fins, tail=tail_cfg
-        )
+        airplane, _, _ = build_airplane(x, mission, job.param_mode, winglets=job.winglets, fins=job.fins, tail=tail_cfg)
         check_directional = (
             job.constraints.check_directional
             or (job.param_mode == "smooth" and job.winglets.enabled)
@@ -576,7 +653,13 @@ def evaluate_design(x, job: JobConfig) -> dict:
             battery_x_opt = cg_res.battery_x_opt_m
             battery_position_feasible = bool(cg_res.battery_fits_bay and cg_res.cg_aligned)
             if cg_res.battery_fits_bay:
-                inertia_extra = [*winglet_components, *fin_components, *tail_components, *prop_components, *jet_components]
+                inertia_extra = [
+                    *winglet_components,
+                    *fin_components,
+                    *tail_components,
+                    *prop_components,
+                    *jet_components,
+                ]
                 inertia = mass_breakdown.compute_inertia(
                     cg_m=(physical_cg_x, physical_cg_y, physical_cg_z),
                     structure_mass_kg=float(st["total"]),
@@ -652,20 +735,51 @@ def evaluate_design(x, job: JobConfig) -> dict:
             drag, v_endurance, rho, job, prop_active=prop_active, jet_active=jet_active
         )
 
+        cruise_cd = CD0_cruise + CDi_cruise
+        cruise_drag = 0.5 * rho * V**2 * S * cruise_cd
+        _, cruise_power, _ = _propulsion_rate_and_endurance(
+            cruise_drag, V, rho, job, prop_active=prop_active, jet_active=jet_active
+        )
+        shaft_input = cruise_power - mission.p_avionics_w
         m.update(
-            span_m=d["span"], area_m2=S, aspect_ratio=plan["AR"], mac_m=plan["mac"],
-            tip_chord_m=float(d["chords"][-1]), mass_kg=mass, struct_mass_kg=st["total"],
-            wing_loading_Npm2=W / S, CL_cruise=CL_req, alpha_trim_deg=a["alpha_trim"],
+            CD_cruise=cruise_cd,
+            v_cruise=V,
+            eta_prop=cruise_drag * V / shaft_input if shaft_input > 0 else 1.0,
+            span_m=d["span"],
+            area_m2=S,
+            aspect_ratio=plan["AR"],
+            mac_m=plan["mac"],
+            tip_chord_m=float(d["chords"][-1]),
+            mass_kg=mass,
+            struct_mass_kg=st["total"],
+            wing_loading_Npm2=W / S,
+            CL_cruise=CL_req,
+            alpha_trim_deg=a["alpha_trim"],
             cm_trim=a["cm_trim"],
-            CLa_per_rad=a["CLa"], x_np_m=a["x_np"], x_cg_m=a["x_cg"],
+            CLa_per_rad=a["CLa"],
+            x_np_m=a["x_np"],
+            x_cg_m=a["x_cg"],
             x_cg_frac_root=a["x_cg"] / float(d["chords"][0]),
-            static_margin_pct=100.0 * a["static_margin"], CD0=CD0, CDi=CDi, CD=CD,
+            static_margin_pct=100.0 * a["static_margin"],
+            CD0=CD0,
+            CDi=CDi,
+            CD=CD,
             oswald=CL_endurance**2 / (np.pi * plan["AR"] * CDi) if CDi > 0 else float("nan"),
-            finesse=CL_endurance / CD, drag_N=drag, power_W=power, endurance_min=endurance,
-            v_endurance_ms=v_endurance, vmax_ms=vmax, vstall_ms=vstall, stall_ratio=V / vstall, CLmax_wing=stall["CLmax"],
-            cl_ratio_max_cruise=cl_ratio_max_cruise, eta_cl_ratio_max=eta_cl_ratio_max,
-            cnb=a["cnb"], clb=a["clb"],
-            tail_volume_v=tail_volume_v, Vv=tail_volume_v,
+            finesse=CL_endurance / CD,
+            drag_N=drag,
+            power_W=power,
+            endurance_min=endurance,
+            v_endurance_ms=v_endurance,
+            vmax_ms=vmax,
+            vstall_ms=vstall,
+            stall_ratio=V / vstall,
+            CLmax_wing=stall["CLmax"],
+            cl_ratio_max_cruise=cl_ratio_max_cruise,
+            eta_cl_ratio_max=eta_cl_ratio_max,
+            cnb=a["cnb"],
+            clb=a["clb"],
+            tail_volume_v=tail_volume_v,
+            Vv=tail_volume_v,
             physical_cg_x_m=physical_cg_x,
             physical_cg_y_m=physical_cg_y,
             physical_cg_z_m=physical_cg_z,
@@ -683,39 +797,66 @@ def evaluate_design(x, job: JobConfig) -> dict:
             Izz_kg_m2=izz_kg_m2,
             Ixz_kg_m2=ixz_kg_m2,
         )
+        # X aft, Y starboard, Z up. Stability derivatives are per radian.
+        m["cm_alpha_per_rad"] = -float(m["CLa_per_rad"]) * float(m["static_margin_pct"]) / 100
+        m["longitudinal_stable"] = bool(m["cm_alpha_per_rad"] < 0 and m["static_margin_pct"] > 0)
+        m["directional_stable"] = bool(m["cnb"] > 0 and m["clb"] < 0) if check_directional else None
+        if not m["longitudinal_stable"]:
+            m["warnings"].append("Stabilité longitudinale non confirmée (Cmα, SM)")
+        if m["directional_stable"] is False:
+            m["warnings"].append("Stabilité latérale-directionnelle non confirmée (Cnβ, Clβ)")
         if check_directional and not np.isfinite(m["cnb"]):
             m["warnings"].append("Cn_beta (cnb) non calculable: stabilité directionnelle non évaluable")
         optional_metrics = {"cnb", "clb"}
         if detailed:
-            optional_metrics.update({
-                "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
-            })
+            optional_metrics.update(
+                {
+                    "battery_position_feasible",
+                    "battery_x_required_m",
+                    "battery_x_opt_m",
+                }
+            )
         elif not mass_inventory_enabled:
-            optional_metrics.update({
-                "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-                "battery_position_feasible", "battery_x_required_m", "battery_x_opt_m",
-                "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
-            })
+            optional_metrics.update(
+                {
+                    "physical_cg_x_m",
+                    "physical_cg_y_m",
+                    "physical_cg_z_m",
+                    "cg_error_mac",
+                    "battery_position_feasible",
+                    "battery_x_required_m",
+                    "battery_x_opt_m",
+                    "Ixx_kg_m2",
+                    "Iyy_kg_m2",
+                    "Izz_kg_m2",
+                    "Ixz_kg_m2",
+                }
+            )
         elif cg_res is not None and not cg_res.battery_fits_bay:
-            optional_metrics.update({
-                "physical_cg_x_m", "physical_cg_y_m", "physical_cg_z_m", "cg_error_mac",
-                "battery_x_opt_m",
-                "Ixx_kg_m2", "Iyy_kg_m2", "Izz_kg_m2", "Ixz_kg_m2",
-            })
+            optional_metrics.update(
+                {
+                    "physical_cg_x_m",
+                    "physical_cg_y_m",
+                    "physical_cg_z_m",
+                    "cg_error_mac",
+                    "battery_x_opt_m",
+                    "Ixx_kg_m2",
+                    "Iyy_kg_m2",
+                    "Izz_kg_m2",
+                    "Ixz_kg_m2",
+                }
+            )
         m["valid"] = bool(all(np.isfinite(m[k]) for k in METRIC_KEYS if k not in optional_metrics))
         m["mass_inventory_enabled"] = mass_inventory_enabled
         m["mass_data_provisional"] = (
             any(item.provisional for item in mass_breakdown.components())
-            if detailed else mass_breakdown.source_is_provisional
+            if detailed
+            else mass_breakdown.source_is_provisional
         )
         if detailed and cg_error_mac > job.constraints.cg_tolerance_mac:
-            m["warnings"].append(
-                f"CG de l’inventaire écarté du CG de trim de {cg_error_mac:.1%} CMA."
-            )
+            m["warnings"].append(f"CG de l’inventaire écarté du CG de trim de {cg_error_mac:.1%} CMA.")
         if cg_res is not None and not cg_res.battery_fits_bay:
-            m["warnings"].append(
-                "La batterie dépasse les dimensions physiques de sa baie."
-            )
+            m["warnings"].append("La batterie dépasse les dimensions physiques de sa baie.")
         elif cg_res is not None and not cg_res.cg_aligned:
             m["warnings"].append(
                 f"CG physique écarté du CG de trim de {cg_error_mac:.1%} CMA "
@@ -728,7 +869,7 @@ def evaluate_design(x, job: JobConfig) -> dict:
                 f"Batterie en butée de baie ({cg_res.battery_x_opt_m:.3f} m, requis {cg_res.battery_x_required_m:.3f} m) "
                 f"mais écart CG de {cg_error_mac:.1%} CMA dans la tolérance ({job.constraints.cg_tolerance_mac:.1%})."
             )
-    except Exception as e:
+    except (ValueError, RuntimeError, ArithmeticError, OSError, ImportError, np.linalg.LinAlgError) as e:
         m["error"] = f"{type(e).__name__}: {e}"
     if m["valid"]:
         g = constraint_vector(m, job)
@@ -749,7 +890,4 @@ def violated_constraints(g: np.ndarray, tol: float = 1e-9) -> list[str]:
 
 def active_constraints(g: np.ndarray, tol: float = 0.02) -> list[str]:
     """Return human-readable names of constraints within normalized tolerance of zero."""
-    return [
-        name for name, val in zip(CONSTRAINT_NAMES, g)
-        if np.isfinite(val) and abs(float(val)) < tol
-    ]
+    return [name for name, val in zip(CONSTRAINT_NAMES, g) if np.isfinite(val) and abs(float(val)) < tol]

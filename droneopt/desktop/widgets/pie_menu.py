@@ -1,4 +1,5 @@
 """Menu radial (Pie Menu) Studio déclenché par la touche Z."""
+
 from __future__ import annotations
 
 import math
@@ -15,10 +16,10 @@ class PieMenuOverlay(QWidget):
     modeSelected = Signal(str)
 
     MODES: ClassVar[list[tuple[str, float]]] = [
-        ("Solid Clay", 90.0),    # Haut
-        ("CFD Physics", 0.0),    # Droite
-        ("X-Ray", 270.0),        # Bas
-        ("Wireframe", 180.0),    # Gauche
+        ("Solid Clay", 90.0),  # Haut
+        ("CFD Physics", 0.0),  # Droite
+        ("X-Ray", 270.0),  # Bas
+        ("Wireframe", 180.0),  # Gauche
     ]
 
     def __init__(self, parent: QWidget | None = None) -> None:

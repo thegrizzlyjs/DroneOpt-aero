@@ -1,4 +1,5 @@
 """Onglet 4 : Soufflerie Numérique 3D native et barres d'outils VTK rétractables."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping

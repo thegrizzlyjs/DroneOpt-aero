@@ -1,0 +1,40 @@
+name: DroneOPT one-file
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYVISTA_OFF_SCREEN: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.15"
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libglu1-mesa libegl1 libxrender1 libxkbcommon0 libxcb-cursor0 xvfb
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run mypy --strict droneopt/
+      - if: runner.os == 'Linux'
+        run: xvfb-run -a uv run pytest --tb=short -v tests/
+      - if: runner.os != 'Linux'
+        run: uv run pytest --tb=short -v tests/
+      - run: uv run python packaging/build_onefile.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DroneOPT-${{ matrix.os }}-${{ runner.arch }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

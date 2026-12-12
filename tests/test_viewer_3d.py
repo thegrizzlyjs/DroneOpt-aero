@@ -1,4 +1,5 @@
 """Tests for the native 3D rendering backend and viewer context."""
+
 from __future__ import annotations
 
 import ctypes.util

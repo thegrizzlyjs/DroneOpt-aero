@@ -1,12 +1,18 @@
 """Moteur d'exécution asynchrone non-bloquant sur QThreadPool pour DroneOpt Desktop."""
+
 from __future__ import annotations
 
 import inspect
 import traceback
 from collections.abc import Callable
+from concurrent.futures import CancelledError
+from subprocess import SubprocessError
+from threading import Event
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
+
+from droneopt.cancellation import cancellation_scope
 
 
 class WorkerSignals(QObject):
@@ -26,6 +32,7 @@ class WorkerRunnable(QRunnable):
         """Initialize the runnable with the target callable and its arguments."""
         super().__init__()
         self.setAutoDelete(False)
+        self.cancel_event = Event()
         self.fn = fn
         self.args = args
         self.kwargs = dict(kwargs)
@@ -49,12 +56,10 @@ class WorkerRunnable(QRunnable):
 
         def _should_inject(param_name: str) -> bool:
             """Check whether the parameter is declared and still unbound."""
-            return (
-                param_name in params
-                and param_name not in call_kwargs
-                and param_name not in already_positional
-            )
+            return param_name in params and param_name not in call_kwargs and param_name not in already_positional
 
+        if _should_inject("cancel_event"):
+            call_kwargs["cancel_event"] = self.cancel_event
         if _should_inject("signals"):
             call_kwargs["signals"] = self.signals
         if _should_inject("progress_callback"):
@@ -64,15 +69,24 @@ class WorkerRunnable(QRunnable):
 
         return call_kwargs
 
+    def cancel(self) -> None:
+        """Request cancellation without waiting on the UI thread."""
+        self.cancel_event.set()
+
     @Slot()
     def run(self) -> None:
         """Execute the worker callable in a pool thread and emit result or error signals."""
         try:
             call_kwargs = self._build_call_kwargs()
-            result = self.fn(*self.args, **call_kwargs)
-        except Exception as exc:
-            self.signals.sig_error.emit(str(exc), traceback.format_exc())
+            with cancellation_scope(self.cancel_event):
+                result = self.fn(*self.args, **call_kwargs)
+        except CancelledError:
+            return
+        except (ValueError, RuntimeError, ArithmeticError, OSError, ImportError, SubprocessError) as exc:
+            if not self.cancel_event.is_set():
+                self.signals.sig_error.emit(str(exc), traceback.format_exc())
         else:
-            self.signals.sig_result.emit(result)
+            if not self.cancel_event.is_set():
+                self.signals.sig_result.emit(result)
         finally:
             self.signals.sig_finished.emit()

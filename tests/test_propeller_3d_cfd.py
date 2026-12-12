@@ -1,4 +1,5 @@
 """Unit and Gmsh/SU2 integration tests for Bloc 7 Step 2: 3D rear propeller and actuator disk."""
+
 from __future__ import annotations
 
 import math
@@ -252,12 +253,7 @@ def test_mesh_validity_with_propeller(tmp_path: Path):
 
     # Verify tetrahedra directly adjacent to actuator disk faces have strictly positive volumes
     pts, tets, marker_faces = _parse_su2_mesh(su2_wing_prop)
-    disk_verts = {
-        v
-        for tag in ("actdisk_inlet", "actdisk_outlet")
-        for face in marker_faces[tag]
-        for v in face
-    }
+    disk_verts = {v for tag in ("actdisk_inlet", "actdisk_outlet") for face in marker_faces[tag] for v in face}
     adj_tets = [t for t in tets if any(v in disk_verts for v in t)]
     assert len(adj_tets) > 0
     adj_arr = np.asarray(adj_tets, dtype=np.int64)

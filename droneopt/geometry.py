@@ -1,11 +1,24 @@
 """Géométrie : profil paramétrique, objet AeroSandbox, maillage STL de l'aile."""
+
 from __future__ import annotations
 
 import struct
+from typing import Any
 
 import numpy as np
 
-from .config import AirfoilProfile, FinConfig, TailConfig, WingletConfig, decode, planform
+from .config import (
+    AirfoilProfile,
+    FinConfig,
+    Mission,
+    Planform,
+    TailConfig,
+    WingDesign,
+    WingletConfig,
+    decode,
+    edf_thickness_scale,
+    planform,
+)
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -23,8 +36,11 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     profile = AirfoilProfile(camber=camber, reflex=reflex, thickness_ratio=thickness, n_points=n)
     beta = np.linspace(0.0, np.pi, profile.n_points)
     x = 0.5 * (1.0 - np.cos(beta))
-    yt = 5.0 * profile.thickness_ratio * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2
-                                          + 0.2843 * x**3 - 0.1036 * x**4)
+    yt = (
+        5.0
+        * profile.thickness_ratio
+        * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4)
+    )
     yc = 4.0 * profile.camber * x * (1.0 - x) - 6.75 * profile.reflex * x**2 * (1.0 - x)
     dyc = 4.0 * profile.camber * (1.0 - 2.0 * x) - 6.75 * profile.reflex * (2.0 * x - 3.0 * x**2)
     th = np.arctan(dyc)
@@ -35,7 +51,18 @@ def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int =
     return np.column_stack([X, Y])
 
 
-def build_fin_wing(plan, fins: FinConfig, *, tail: TailConfig | None = None):
+def body_section(xy: np.ndarray, y: float, spacing: float) -> np.ndarray:
+    """Scale paired upper/lower ordinates about the original camber line."""
+    if not spacing:
+        return xy
+    profile = xy.copy()
+    scale = edf_thickness_scale(np.array([y]), spacing)[0]
+    t = np.clip(xy[:, 0], 0, 1)
+    profile[:, 1] += (xy[:, 1] - xy[::-1, 1]) * (scale - 1) * (0.25 + 2.3 * t**3)
+    return profile
+
+
+def build_fin_wing(plan: Planform, fins: FinConfig, *, tail: TailConfig | None = None) -> Any:
     """Build an AeroSandbox vertical stabilizer wing (single/central or symmetric twin fins)."""
     import aerosandbox as asb
 
@@ -102,13 +129,13 @@ def build_fin_wing(plan, fins: FinConfig, *, tail: TailConfig | None = None):
 
 
 def build_airplane(
-    x_vec,
-    mission,
+    x_vec: np.ndarray,
+    mission: Mission,
     param_mode: str = "smooth",
     winglets: WingletConfig | None = None,
     fins: FinConfig | None = None,
     tail: TailConfig | None = None,
-):
+) -> tuple[Any, Planform, WingDesign]:
     """Build an AeroSandbox airplane model and return its planform and design.
 
     Args:
@@ -130,8 +157,14 @@ def build_airplane(
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio)
     af = asb.Airfoil(name="custom", coordinates=coords)
     xsecs = [
-        asb.WingXSec(xyz_le=[float(p["x_le"][i]), float(p["y"][i]), 0.0],
-                     chord=float(p["c"][i]), twist=float(twists[i]), airfoil=af)
+        asb.WingXSec(
+            xyz_le=[float(p["x_le"][i]), float(p["y"][i]), 0.0],
+            chord=float(p["c"][i]),
+            twist=float(twists[i]),
+            airfoil=asb.Airfoil(name="edf", coordinates=body_section(coords, p.y[i], d.edf_spacing_m))
+            if d.edf_spacing_m
+            else af,
+        )
         for i in range(len(p.y))
     ]
     wing = asb.Wing(name="Aile", symmetric=True, xsecs=xsecs)
@@ -171,23 +204,29 @@ def build_airplane(
         wings.append(build_fin_wing(p, fins, tail=tail))
     advanced = tail.afterbody if tail is not None and tail.enabled else None
     if advanced is not None and tail is not None:
-        origin = np.array([p.c[0], 0., tail.z_offset_m])
+        origin = np.array([p.c[0], 0.0, tail.z_offset_m])
         for root, tip in advanced.panels():
             if tip[1] < root[1]:
                 root, tip = tip, root
-                chords = [.75*advanced.panel_chord_m, advanced.panel_chord_m]
+                chords = [0.75 * advanced.panel_chord_m, advanced.panel_chord_m]
             else:
-                chords = [advanced.panel_chord_m, .75*advanced.panel_chord_m]
-            wings.append(asb.Wing(name="Empennage", xsecs=[
-                asb.WingXSec(xyz_le=point+origin, chord=chord, airfoil=asb.Airfoil("naca0010"))
-                for point, chord in zip((root, tip), chords)]))
+                chords = [advanced.panel_chord_m, 0.75 * advanced.panel_chord_m]
+            wings.append(
+                asb.Wing(
+                    name="Empennage",
+                    xsecs=[
+                        asb.WingXSec(xyz_le=point + origin, chord=chord, airfoil=asb.Airfoil("naca0010"))
+                        for point, chord in zip((root, tip), chords)
+                    ],
+                )
+            )
     airplane = asb.Airplane(name="aile_volante", wings=wings, xyz_ref=[x_ref, 0.0, 0.0])
     if advanced is not None:
         airplane.afterbody_derivatives = advanced.barrowman_derivatives(p.c[0], x_ref, p.S, p.mac, p.span)
     return airplane, p, d
 
 
-def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
+def sections_table(x_vec: np.ndarray, mission: Mission, param_mode: str = "smooth") -> list[dict[str, Any]]:
     """Return planform-section data for CAD or visualization export.
 
     Args:
@@ -201,15 +240,24 @@ def sections_table(x_vec, mission, param_mode: str = "smooth") -> list[dict]:
     d = decode(x_vec, param_mode, mission)
     p = planform(d)
     twists = d.twist_at(p.y)
-    return [{"station": i, "y_m": float(p["y"][i]), "x_le_m": float(p["x_le"][i]),
-                 "chord_m": float(p["c"][i]), "twist_deg": float(twists[i])}
-            for i in range(len(p.y))]
+    return [
+        {
+            "station": i,
+            "y_m": float(p["y"][i]),
+            "x_le_m": float(p["x_le"][i]),
+            "chord_m": float(p["c"][i]),
+            "twist_deg": float(twists[i]),
+        }
+        for i in range(len(p.y))
+    ]
 
 
 # --------------------------------------------------------------------------- #
 # Export STL (ASCII/binaire) : aile pleine, envergure complète, unités en mm
 # --------------------------------------------------------------------------- #
-def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: str = "smooth") -> np.ndarray:
+def wing_triangles(
+    x_vec: np.ndarray, mission: Mission, n_pts: int = 60, n_sub: int = 6, param_mode: str = "smooth"
+) -> np.ndarray:
     """Generate a closed triangular mesh for the full symmetric wing.
 
     Args:
@@ -228,11 +276,12 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
     p = planform(d)
     twists = d.twist_at(p.y)
     coords = airfoil_coordinates(d["camber"], d["reflex"], mission.thickness_ratio, n_pts)
-    if np.allclose(coords[0], coords[-1], atol=1e-9):   # bord de fuite vif : point dupliqué -> maillage dégénéré
+    full_section = coords
+    if np.allclose(coords[0], coords[-1], atol=1e-9):  # bord de fuite vif : point dupliqué -> maillage dégénéré
         coords = coords[:-1]
 
     # Sous-division spanwise pour un rendu lisse (interpolation linéaire de la géométrie)
-    y_half = np.linspace(0.0, p["span"] / 2.0, n_sub * (len(p.y) - 1) + 1)
+    y_half = np.r_[np.linspace(p.y[:-1], p.y[1:], n_sub, endpoint=False).T.ravel(), p.y[-1]]
     c = np.interp(y_half, p["y"], p["c"])
     xle = np.interp(y_half, p["y"], p["x_le"])
     tw = np.interp(y_half, p["y"], twists)
@@ -243,12 +292,13 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
 
     rings_list = []
     for yk, ck, xk, tk in zip(y_all, c_all, xle_all, tw_all):
-        px, pz = coords[:, 0] * ck, coords[:, 1] * ck
-        th = np.radians(tk)   # positif = cabré : le bord de fuite descend
+        local = body_section(full_section, yk, d.edf_spacing_m)[: len(coords)]
+        px, pz = local[:, 0] * ck, local[:, 1] * ck
+        th = np.radians(tk)  # positif = cabré : le bord de fuite descend
         xr = px * np.cos(th) + pz * np.sin(th)
         zr = pz * np.cos(th) - px * np.sin(th)
         rings_list.append(np.column_stack([xk + xr, np.full_like(xr, yk), zr]))
-    rings = np.array(rings_list)            # (K, N, 3)
+    rings = np.array(rings_list)  # (K, N, 3)
     K, N, _ = rings.shape
 
     tris = []
@@ -266,7 +316,9 @@ def wing_triangles(x_vec, mission, n_pts: int = 60, n_sub: int = 6, param_mode: 
     return np.array(tris)
 
 
-def planform_outline(x_vec, param_mode: str = "smooth", mission=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def planform_outline(
+    x_vec: np.ndarray, param_mode: str = "smooth", mission: Mission | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build mirrored spanwise, leading-edge, and trailing-edge coordinates for a planform."""
     p = planform(decode(x_vec, param_mode, mission))
     y = np.concatenate([-p.y[::-1], p.y[1:]])
@@ -275,7 +327,7 @@ def planform_outline(x_vec, param_mode: str = "smooth", mission=None) -> tuple[n
     return y, le, te
 
 
-def export_wing_stl(path: str, x_vec, mission, param_mode: str = "smooth") -> None:
+def export_wing_stl(path: str, x_vec: np.ndarray, mission: Mission, param_mode: str = "smooth") -> None:
     """Generate and write a binary STL mesh for the given design vector."""
     tris = wing_triangles(x_vec, mission, param_mode=param_mode)
     write_stl(path, tris)

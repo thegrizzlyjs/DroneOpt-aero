@@ -1,4 +1,5 @@
 """Tests for SU2 MPI stability, bidirectional marker reconciliation, error diagnostics, and propulsion BCs."""
+
 from __future__ import annotations
 
 import json
@@ -120,7 +121,10 @@ def test_su2_config_propeller_populates_takeoff_and_cruise_slots_and_omits_low_m
     assert "ACTDISK_TYPE= VARIABLES_JUMP" in cfg_ratio
     assert "ACTDISK_JUMP= RATIO" in cfg_ratio
     assert f"DELTA_P_PA= {dp_pa:.6f}" in cfg_ratio
-    assert f"MARKER_ACTDISK= ( actdisk_inlet, actdisk_outlet, {pt_ratio:.6f}, 1.0, 0.0, {pt_ratio:.6f}, 1.0, 0.0 )" in cfg_ratio
+    assert (
+        f"MARKER_ACTDISK= ( actdisk_inlet, actdisk_outlet, {pt_ratio:.6f}, 1.0, 0.0, {pt_ratio:.6f}, 1.0, 0.0 )"
+        in cfg_ratio
+    )
     # Because actdisk_rim was omitted from available_markers, MARKER_EULER must NOT reference actdisk_rim.
     assert "actdisk_rim" not in cfg_ratio
 
@@ -138,7 +142,9 @@ def test_su2_config_propeller_populates_takeoff_and_cruise_slots_and_omits_low_m
     )
     assert "MARKER_EULER= ( actdisk_rim )" in cfg_diff
     assert "ACTDISK_JUMP= DIFFERENCE" in cfg_diff
-    assert f"MARKER_ACTDISK= ( actdisk_inlet, actdisk_outlet, {dp_pa:.6f}, 0.0, 0.0, {dp_pa:.6f}, 0.0, 0.0 )" in cfg_diff
+    assert (
+        f"MARKER_ACTDISK= ( actdisk_inlet, actdisk_outlet, {dp_pa:.6f}, 0.0, 0.0, {dp_pa:.6f}, 0.0, 0.0 )" in cfg_diff
+    )
 
 
 def test_su2_config_jet_mode_exclusivity_cfl_guardrails_and_extra_wall_markers() -> None:
@@ -289,7 +295,7 @@ sys.exit(1)
     msg = str(exc_info.value)
     assert msg.startswith('Error in "void CConfig::SetMarkers()": | Marker ORPHAN_EDGE not found in mesh.')
     assert "NOTE: invoking MPI_ABORT" not in msg
-    assert any("Error in \"void CConfig::SetMarkers()\"" in ln for ln in seen_logs)
+    assert any('Error in "void CConfig::SetMarkers()"' in ln for ln in seen_logs)
 
 
 def test_mpi_rank_capping_and_native_worker_serial_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -416,7 +422,9 @@ def test_real_su2_integration_twin_fins_tail_propeller_and_jet(tmp_path: Path) -
     assert "ACTDISK_TYPE= VARIABLES_JUMP" in prop_cfg_txt
     assert "ACTDISK_JUMP= RATIO" in prop_cfg_txt
     assert "LOW_MACH_PREC=" not in prop_cfg_txt
-    prop_su2_info = inspect_su2_mesh(Path(res_prop.folder_path) / "geometry" / "volume_mesh.su2", check_orientation=True)
+    prop_su2_info = inspect_su2_mesh(
+        Path(res_prop.folder_path) / "geometry" / "volume_mesh.su2", check_orientation=True
+    )
     assert prop_su2_info["n_negative_volume_tets"] == 0
     assert prop_su2_info["n_misoriented_boundary_faces"] == 0
     validate_su2_cfg_markers(Path(res_prop.folder_path) / "0" / "su2_config.cfg", prop_su2_info)

@@ -1,4 +1,5 @@
 """Unit and physical tests for Bloc 7 Step 1: parametric rear PropellerConfig, mass/CG/inertia balance, and clearance."""
+
 from __future__ import annotations
 
 import sys
@@ -52,9 +53,7 @@ def test_propeller_disabled_regression():
     pf = planform(decode(default_vector("smooth"), "smooth"))
     base = compute_base_wing_mass(pf, job.mission)
     disabled_via_cg = compute_mass_and_cg(pf, job.mission, PropellerConfig(enabled=False))
-    disabled_via_bd = compute_mass_breakdown(
-        pf, None, job.mission, propeller=PropellerConfig(enabled=False)
-    )
+    disabled_via_bd = compute_mass_breakdown(pf, None, job.mission, propeller=PropellerConfig(enabled=False))
     none_prop = compute_mass_and_cg(pf, job.mission)
 
     bloc4_fields = (
@@ -158,9 +157,7 @@ def test_propeller_cg_backward_shift():
     m_motor = prop_cfg.motor_mass_kg
     m_esc = prop_cfg.esc_mass_kg
     m_total_exp = m_airframe + m_prop + m_motor + m_esc
-    x_cg_exp = (
-        m_airframe * res_off.x_cg + m_prop * x_prop + m_motor * x_motor + m_esc * x_esc
-    ) / m_total_exp
+    x_cg_exp = (m_airframe * res_off.x_cg + m_prop * x_prop + m_motor * x_motor + m_esc * x_esc) / m_total_exp
 
     assert res_on.propeller_mass == pytest.approx(m_prop, rel=1e-12)
     assert res_on.motor_mass == pytest.approx(m_motor, rel=1e-12)
@@ -208,9 +205,7 @@ def test_propeller_inertia_positive_increase():
     assert res_on.i_yy == pytest.approx(expected_iyy, rel=1e-12)
 
     # Increasing x_clearance_m further aft strictly increases pitch and yaw moments of inertia
-    res_further = compute_mass_and_cg(
-        pf, mission, PropellerConfig(enabled=True, x_clearance_m=0.08, z_offset_m=0.02)
-    )
+    res_further = compute_mass_and_cg(pf, mission, PropellerConfig(enabled=True, x_clearance_m=0.08, z_offset_m=0.02))
     assert res_further.i_yy > res_on.i_yy
     assert res_further.i_zz > res_on.i_zz
 

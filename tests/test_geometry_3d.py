@@ -1,4 +1,5 @@
 """Unit and integration tests for 3D wing reconstruction and watertight STL export."""
+
 from __future__ import annotations
 
 import sys
@@ -124,7 +125,9 @@ def test_enforce_minimum_te_thickness_thickens_sharp_airfoil():
 def test_polydata_mesh_is_clean_triangulated_and_manifold(with_winglets: bool):
     """Cleaned PyVista PolyData has no isolated points, all triangles, valid normals, and is watertight."""
     x_vec = default_vector("smooth")
-    winglets = WingletConfig(enabled=True, height_m=0.08, cant_angle_deg=80.0, toe_in_deg=6.0) if with_winglets else None
+    winglets = (
+        WingletConfig(enabled=True, height_m=0.08, cant_angle_deg=80.0, toe_in_deg=6.0) if with_winglets else None
+    )
     dihedral = 2.5 if with_winglets else 0.0
 
     airplane = build_airplane_3d(

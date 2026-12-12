@@ -1,4 +1,5 @@
 """Tests for external hardware configuration (config_materiel.json) and hard CG constraints."""
+
 from __future__ import annotations
 
 import json
@@ -75,9 +76,7 @@ def test_hard_cg_constraint_slides_battery_and_rejects_unachievable_trim():
     # 1) Baie suffisamment reculée : l'alignement à 0% CMA est possible
     job_ok = JobConfig(param_mode="smooth")
     job_ok.load_hardware_json(ROOT / "config_materiel.json")
-    job_ok.mass_breakdown.battery_bay = BatteryBay(
-        x_min_m=0.02, x_max_m=0.55, width_m=0.06, height_m=0.04
-    )
+    job_ok.mass_breakdown.battery_bay = BatteryBay(x_min_m=0.02, x_max_m=0.55, width_m=0.06, height_m=0.04)
     job_ok.mass_breakdown.battery.x_min_m = 0.02
     job_ok.mass_breakdown.battery.x_max_m = 0.55
     res_ok = evaluate_design(x, job_ok)
@@ -91,9 +90,7 @@ def test_hard_cg_constraint_slides_battery_and_rejects_unachievable_trim():
     # 2) Baie trop courte/avancée : impossible d'atteindre ±1% CMA, même si check_physical_cg=False
     job_fail = JobConfig(param_mode="smooth")
     job_fail.load_hardware_json(ROOT / "config_materiel.json")
-    job_fail.mass_breakdown.battery_bay = BatteryBay(
-        x_min_m=0.01, x_max_m=0.14, width_m=0.06, height_m=0.04
-    )
+    job_fail.mass_breakdown.battery_bay = BatteryBay(x_min_m=0.01, x_max_m=0.14, width_m=0.06, height_m=0.04)
     job_fail.mass_breakdown.battery.x_min_m = 0.01
     job_fail.mass_breakdown.battery.x_max_m = 0.14
     job_fail.mass_breakdown.battery.x_m = 0.075
@@ -111,9 +108,7 @@ def test_optimizer_hard_rejects_unbalanceable_bay(tmp_path: Path):
     """NSGA-II produces zero feasible designs when the battery bay cannot meet ±1% MAC."""
     job = JobConfig(param_mode="smooth")
     job.load_hardware_json(ROOT / "config_materiel.json")
-    job.mass_breakdown.battery_bay = BatteryBay(
-        x_min_m=0.01, x_max_m=0.13, width_m=0.06, height_m=0.04
-    )
+    job.mass_breakdown.battery_bay = BatteryBay(x_min_m=0.01, x_max_m=0.13, width_m=0.06, height_m=0.04)
     job.mass_breakdown.battery.x_min_m = 0.01
     job.mass_breakdown.battery.x_max_m = 0.13
     job.mass_breakdown.battery.x_m = 0.07

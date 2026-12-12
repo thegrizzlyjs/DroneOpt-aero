@@ -1,4 +1,5 @@
 """Tests for Step 3 fixes: Cm(alpha) curve about trim CG, winglet Y/Z coords, and inertia."""
+
 from __future__ import annotations
 
 import sys
@@ -75,9 +76,7 @@ def test_winglets_have_real_yz_coordinates_and_contribute_to_global_inertia(tmp_
     # Job without winglets
     job_no_wl = JobConfig(param_mode="smooth")
     job_no_wl.load_hardware_json(ROOT / "config_materiel.json")
-    job_no_wl.mass_breakdown.battery_bay = BatteryBay(
-        x_min_m=0.02, x_max_m=0.55, width_m=0.06, height_m=0.04
-    )
+    job_no_wl.mass_breakdown.battery_bay = BatteryBay(x_min_m=0.02, x_max_m=0.55, width_m=0.06, height_m=0.04)
     job_no_wl.mass_breakdown.battery.x_min_m = 0.02
     job_no_wl.mass_breakdown.battery.x_max_m = 0.55
     res_no_wl = evaluate_design(x, job_no_wl)
@@ -86,9 +85,7 @@ def test_winglets_have_real_yz_coordinates_and_contribute_to_global_inertia(tmp_
     # Job with winglets
     job_wl = JobConfig(param_mode="smooth")
     job_wl.load_hardware_json(ROOT / "config_materiel.json")
-    job_wl.mass_breakdown.battery_bay = BatteryBay(
-        x_min_m=0.02, x_max_m=0.55, width_m=0.06, height_m=0.04
-    )
+    job_wl.mass_breakdown.battery_bay = BatteryBay(x_min_m=0.02, x_max_m=0.55, width_m=0.06, height_m=0.04)
     job_wl.mass_breakdown.battery.x_min_m = 0.02
     job_wl.mass_breakdown.battery.x_max_m = 0.55
     job_wl.winglets.enabled = True
@@ -96,9 +93,7 @@ def test_winglets_have_real_yz_coordinates_and_contribute_to_global_inertia(tmp_
     assert res_wl["valid"], res_wl["error"]
 
     # 1) WingletConfig.components() returns left (-Y) and right (+Y) with real Z > 0
-    wl_comps = job_wl.winglets.components(
-        float(p["c"][-1]), float(p["x_le"][-1]), half_span_m=half_span
-    )
+    wl_comps = job_wl.winglets.components(float(p["c"][-1]), float(p["x_le"][-1]), half_span_m=half_span)
     assert len(wl_comps) == 2
     left, right = wl_comps
     assert left.y_m < 0.0 and right.y_m > 0.0

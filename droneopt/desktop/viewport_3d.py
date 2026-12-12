@@ -1,4 +1,5 @@
 """Moteur de post-traitement 3D haute mobilité basé sur PyVistaQt et VTK."""
+
 from __future__ import annotations
 
 import inspect
@@ -6,7 +7,7 @@ import os
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import numpy as np
 import pyvista as pv
@@ -99,7 +100,10 @@ def is_headless_qt() -> bool:
     if env_platform in {"offscreen", "minimal", "minimalegl"}:
         return True
     app = QGuiApplication.instance()
-    return bool(isinstance(app, QGuiApplication) and app.platformName().strip().lower() in {"offscreen", "minimal", "minimalegl"})
+    return bool(
+        isinstance(app, QGuiApplication)
+        and app.platformName().strip().lower() in {"offscreen", "minimal", "minimalegl"}
+    )
 
 
 def compute_scalar_clim(
@@ -240,12 +244,15 @@ def _streamlines_with_compat(
         kwargs["max_time"] = float(max_length)
 
     if source is not None:
-        return dataset.streamlines_from_source(source, **kwargs)
-    return dataset.streamlines(
-        source_center=source_center,
-        source_radius=float(source_radius),
-        n_points=int(n_points),
-        **kwargs,
+        return cast(pv.PolyData, dataset.streamlines_from_source(source, **kwargs))
+    return cast(
+        pv.PolyData,
+        dataset.streamlines(
+            source_center=source_center,
+            source_radius=float(source_radius),
+            n_points=int(n_points),
+            **kwargs,
+        ),
     )
 
 
@@ -288,7 +295,7 @@ class _OffscreenInteractorWidget(QFrame):
         if plotter is not None:
             try:
                 plotter.window_size = (w, h)
-            except Exception:
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
                 pass
         super().resizeEvent(event)
 
@@ -469,14 +476,14 @@ class AerodynamicViewport3D(QWidget):
         """Instantiate hardware QtInteractor on live displays or safe _HeadlessQtPlotter offscreen."""
         if not self.is_offscreen:
             try:
-                from pyvistaqt import QtInteractor  # type: ignore[import-untyped]
+                from pyvistaqt import QtInteractor
 
                 interactor = QtInteractor(self, auto_update=False, multi_samples=4)
                 interactor.setObjectName("PyVistaQtInteractor")
                 self._probe_filter = _ProbeClickFilter(self)
                 interactor.installEventFilter(self._probe_filter)
                 return interactor
-            except Exception:
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
                 self.is_offscreen = True
 
         return _HeadlessQtPlotter(self, viewport=self)
@@ -486,11 +493,11 @@ class AerodynamicViewport3D(QWidget):
         self._apply_plotter_theme()
         try:
             self.plotter.add_axes(interactive=not self.is_offscreen)
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, KeyError):
             pass
         try:
             self.plotter.show_grid(color="#334155")
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, KeyError):
             pass
 
     def _apply_plotter_theme(self) -> None:
@@ -519,9 +526,7 @@ class AerodynamicViewport3D(QWidget):
         if hasattr(self, "btn_projection"):
             self.btn_projection.blockSignals(True)
             self.btn_projection.setChecked(bool(enabled))
-            self.btn_projection.setText(
-                "Proj: Orthographique" if enabled else "Proj: Perspective"
-            )
+            self.btn_projection.setText("Proj: Orthographique" if enabled else "Proj: Perspective")
             self.btn_projection.blockSignals(False)
         if self.plotter is not None:
             if enabled:
@@ -752,9 +757,7 @@ class AerodynamicViewport3D(QWidget):
         has_3d = bool(len(cell_types) > 0 and np.any(np.asarray(cell_types) >= 10))
         self.mesh_volume = norm
         self.mesh_surface = (
-            norm
-            if isinstance(norm, pv.PolyData) and not has_3d
-            else norm.extract_surface(algorithm="dataset_surface")
+            norm if isinstance(norm, pv.PolyData) and not has_3d else norm.extract_surface(algorithm="dataset_surface")
         )
         if scalars is not None and scalars in self.mesh_surface.point_data:
             self.set_scalar_field(scalars, cmap=self.active_cmap, auto_percentile=True)
@@ -831,12 +834,8 @@ class AerodynamicViewport3D(QWidget):
         """Render or refresh the main surface actor with current scalar, cmap, clim, and opacity."""
         if self.mesh_surface is None or self.plotter is None:
             return
-        has_active_scalar = (
-            bool(self.active_scalar)
-            and (
-                self.active_scalar in self.mesh_surface.point_data
-                or self.active_scalar in self.mesh_surface.cell_data
-            )
+        has_active_scalar = bool(self.active_scalar) and (
+            self.active_scalar in self.mesh_surface.point_data or self.active_scalar in self.mesh_surface.cell_data
         )
         if has_active_scalar:
             text_color = "#F8FAFC" if self._dark_mode else "#0F172A"
@@ -926,7 +925,7 @@ class AerodynamicViewport3D(QWidget):
             return
         try:
             self.plotter.remove_actor(actor_or_name)
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, KeyError):
             pass
 
     def clear_slice(self) -> None:
@@ -1068,9 +1067,7 @@ class AerodynamicViewport3D(QWidget):
         target_ds = dataset if dataset is not None else self.mesh_volume
         if target_ds is None or self.plotter is None or target_ds.n_cells == 0:
             return None
-        vec_key = "Velocity" if "Velocity" in target_ds.point_data else (
-            "U" if "U" in target_ds.point_data else None
-        )
+        vec_key = "Velocity" if "Velocity" in target_ds.point_data else ("U" if "U" in target_ds.point_data else None)
         if vec_key is None:
             return None
 
@@ -1119,11 +1116,7 @@ class AerodynamicViewport3D(QWidget):
 
         tubes = raw_sl.tube(radius=max(0.0005, float(tube_radius)))
         self.current_streamlines_mesh = tubes
-        color_scalar = (
-            "Velocity_Magnitude"
-            if "Velocity_Magnitude" in tubes.point_data
-            else vec_key
-        )
+        color_scalar = "Velocity_Magnitude" if "Velocity_Magnitude" in tubes.point_data else vec_key
         sl_cmap = cmap if cmap in ALLOWED_COLORMAPS else "turbo"
         self.current_streamlines_actor = self.plotter.add_mesh(
             tubes,
@@ -1133,7 +1126,7 @@ class AerodynamicViewport3D(QWidget):
             name="cfd_streamlines",
         )
         self.plotter.render()
-        return tubes
+        return cast(pv.PolyData | None, tubes)
 
     def _extract_streamline_polylines(self) -> list[np.ndarray]:
         """Extract individual coordinate arrays for each streamline polyline."""
@@ -1221,8 +1214,10 @@ class AerodynamicViewport3D(QWidget):
             return None
         if "Q_Criterion" in self.mesh_volume.point_data:
             return np.asarray(self.mesh_volume.point_data["Q_Criterion"], dtype=float)
-        vec_key = "Velocity" if "Velocity" in self.mesh_volume.point_data else (
-            "U" if "U" in self.mesh_volume.point_data else None
+        vec_key = (
+            "Velocity"
+            if "Velocity" in self.mesh_volume.point_data
+            else ("U" if "U" in self.mesh_volume.point_data else None)
         )
         if vec_key is None or self.mesh_volume.n_cells == 0:
             return None
@@ -1283,7 +1278,7 @@ class AerodynamicViewport3D(QWidget):
                 name="cfd_isosurface",
             )
         self.plotter.render()
-        return iso_mesh
+        return cast(pv.PolyData | None, iso_mesh)
 
     # ------------------------------------------------------------------ #
     # Point Probe (vtkPointPicker + OSD)
@@ -1298,7 +1293,11 @@ class AerodynamicViewport3D(QWidget):
             return None
         if len(xyz) != 3 or not all(np.isfinite(float(v)) for v in xyz):
             return None
-        target = self.mesh_surface if (self.mesh_surface is not None and self.mesh_surface.n_points > 0) else self.mesh_volume
+        target = (
+            self.mesh_surface
+            if (self.mesh_surface is not None and self.mesh_surface.n_points > 0)
+            else self.mesh_volume
+        )
         if target is None or target.n_points == 0:
             return None
 
@@ -1362,7 +1361,7 @@ class AerodynamicViewport3D(QWidget):
                     color="#F8FAFC" if self._dark_mode else "#0F172A",
                     name="probe_osd",
                 )
-            except Exception:
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
                 pass
         self.plotter.render()
         self.sig_probe_updated.emit(result)
@@ -1382,7 +1381,11 @@ class AerodynamicViewport3D(QWidget):
         """Pick world 3D coordinates under screen pixel (x_px, y_px) with HiDPI scaling."""
         if self.plotter is None or self.plotter.renderer is None:
             return None
-        target = self.mesh_surface if (self.mesh_surface is not None and self.mesh_surface.n_points > 0) else self.mesh_volume
+        target = (
+            self.mesh_surface
+            if (self.mesh_surface is not None and self.mesh_surface.n_points > 0)
+            else self.mesh_volume
+        )
         if target is None or target.n_points == 0:
             return None
 
@@ -1419,7 +1422,7 @@ class AerodynamicViewport3D(QWidget):
                 picked = (float(p_pos[0]), float(p_pos[1]), float(p_pos[2]))
                 if all(np.isfinite(v) for v in picked):
                     return picked
-        except Exception:
+        except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
             return None
         return None
 
@@ -1497,11 +1500,20 @@ class AerodynamicViewport3D(QWidget):
                 try:
                     interactor._plotter = None
                     interactor._viewport = None
-                except Exception:
+                except (
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                    IndexError,
+                    OSError,
+                    ImportError,
+                ):
                     pass
             try:
                 self.plotter.close()
-            except Exception:
+            except (RuntimeError, ValueError, AttributeError, KeyError):
                 pass
             self.plotter = None
 
@@ -1586,9 +1598,7 @@ class AerodynamicControlPanel(QFrame):
         self.slider_slice_mm.setRange(-1000, 1500)
         self.slider_slice_mm.setValue(400)
         self.lbl_slice_mm = QLabel("400 mm", slice_box)
-        self.slider_slice_mm.valueChanged.connect(
-            lambda v: self.lbl_slice_mm.setText(f"{int(v)} mm")
-        )
+        self.slider_slice_mm.valueChanged.connect(lambda v: self.lbl_slice_mm.setText(f"{int(v)} mm"))
         slider_row.addWidget(self.slider_slice_mm)
         slider_row.addWidget(self.lbl_slice_mm)
         slice_form.addRow("Position :", slider_row)
@@ -1700,18 +1710,12 @@ class AerodynamicControlPanel(QFrame):
             self._viewport.load_flow_results(file_path)
 
     def _on_scalar_changed(self) -> None:
-        if self._viewport is None or (
-            self._viewport.mesh_surface is None and self._viewport.mesh_volume is None
-        ):
+        if self._viewport is None or (self._viewport.mesh_surface is None and self._viewport.mesh_volume is None):
             return
         auto = self.chk_auto_percentile.isChecked()
         self.spin_clim_min.setEnabled(not auto)
         self.spin_clim_max.setEnabled(not auto)
-        manual_clim = (
-            None
-            if auto
-            else (float(self.spin_clim_min.value()), float(self.spin_clim_max.value()))
-        )
+        manual_clim = None if auto else (float(self.spin_clim_min.value()), float(self.spin_clim_max.value()))
         self._viewport.set_scalar_field(
             self.combo_scalar.currentText(),
             cmap=self.combo_cmap.currentText(),

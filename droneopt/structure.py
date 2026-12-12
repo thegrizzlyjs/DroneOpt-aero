@@ -1,5 +1,6 @@
 """Modèle de masse de l'aile : peau/nervures imprimées + semelles de longeron dimensionnées
 en résistance et en rigidité (charge elliptique, facteur de charge ultime)."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -17,8 +18,10 @@ from .config import (
     PropellerConfig,
     TailConfig,
     WingDesign,
+    WingletConfig,
     _MappingDataclassMixin,
     decode,
+    edf_thickness_scale,
     planform,
     trapz,
 )
@@ -55,7 +58,7 @@ def _head_integral(f: np.ndarray, y: np.ndarray) -> np.ndarray:
     return out
 
 
-def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: float) -> dict:
+def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: float) -> dict[str, Any]:
     """Estimate wing skin, spar, web, miscellaneous structural mass, and cantilever deflection.
 
     Args:
@@ -77,6 +80,9 @@ def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: flo
 
     # Peau + nervures
     swet = 2.0 * S * (1.0 + 0.25 * t)
+    local_t = t * edf_thickness_scale(y, mission.edf_spacing_m)
+    if mission.edf_spacing_m:
+        swet = 4.0 * trapz(c * (1.0 + 0.25 * local_t), y)
     m_skin = mission.skin_density_kg_m2 * swet
 
     # Charge elliptique sur une demi-aile
@@ -88,9 +94,9 @@ def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: flo
     moment = _tail_integral(shear, y)
 
     # Semelles : max(résistance, rigidité, section minimale)
-    depth = 0.70 * t * c
+    depth = 0.70 * local_t * c
     a_stress = moment / (mission.cap_sigma_pa * depth)
-    kappa_max = 2.0 * (mission.max_tip_deflection * h) / h**2      # courbure admissible (flèche en bout)
+    kappa_max = 2.0 * (mission.max_tip_deflection * h) / h**2  # courbure admissible (flèche en bout)
     # Charge de service ~ charge ultime / 1.5
     a_stiff = (moment / 1.5) / (mission.cap_E_pa * kappa_max * depth**2 / 2.0)
     area = np.maximum(np.maximum(a_stress, a_stiff), np.full_like(y, mission.cap_min_area_m2))
@@ -109,10 +115,8 @@ def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: flo
     m_web = mission.web_fraction * m_caps
     m_misc = mission.misc_fraction * (m_skin + m_caps + m_web)
     total = m_skin + m_caps + m_web + m_misc
-    skin_line_mass = mission.skin_density_kg_m2 * 4.0 * (1.0 + 0.25 * t) * c
-    caps_line_mass = (
-        mission.spar_knockdown * mission.cap_density * 4.0 * area
-    )
+    skin_line_mass = mission.skin_density_kg_m2 * 4.0 * (1.0 + 0.25 * local_t) * c
+    caps_line_mass = mission.spar_knockdown * mission.cap_density * 4.0 * area
     web_line_mass = mission.web_fraction * caps_line_mass
     misc_line_mass = mission.misc_fraction * (skin_line_mass + caps_line_mass + web_line_mass)
     line_mass = skin_line_mass + caps_line_mass + web_line_mass + misc_line_mass
@@ -141,10 +145,14 @@ def structure_mass(plan: Mapping[str, Any], mission: Mission, total_mass_kg: flo
     }
 
 
-def converge_mass(plan: Mapping[str, Any], mission: Mission, n_iter: int = 8,
-                  fixed_mass_kg: float | None = None,
-                  structure_mass_override_kg: float | None = None,
-                  structure_cg_m: tuple[float, float, float] | None = None) -> tuple[float, dict]:
+def converge_mass(
+    plan: Mapping[str, Any],
+    mission: Mission,
+    n_iter: int = 8,
+    fixed_mass_kg: float | None = None,
+    structure_mass_override_kg: float | None = None,
+    structure_cg_m: tuple[float, float, float] | None = None,
+) -> tuple[float, dict[str, Any]]:
     """Solve the fixed-point relation between aircraft mass and wing structural mass.
 
     Args:
@@ -169,8 +177,7 @@ def converge_mass(plan: Mapping[str, Any], mission: Mission, n_iter: int = 8,
                 st[inertia_key] = float(st[inertia_key]) * scale
         st["total"] = float(structure_mass_override_kg)
         if structure_cg_m is not None:
-            st.update(cg_x_m=float(structure_cg_m[0]), cg_y_m=float(structure_cg_m[1]),
-                      cg_z_m=float(structure_cg_m[2]))
+            st.update(cg_x_m=float(structure_cg_m[0]), cg_y_m=float(structure_cg_m[1]), cg_z_m=float(structure_cg_m[2]))
         return fixed_mass + float(structure_mass_override_kg), st
 
     m = fixed_mass + 0.3
@@ -258,6 +265,7 @@ def compute_base_wing_mass(
     payload_x_cg_m: float | None = None,
     payload_z_cg_m: float = 0.0,
     mass_breakdown: ComponentMassBreakdown | None = None,
+    installed_load_kg: float = 0.0,
 ) -> AircraftMassBreakdown:
     """Compute baseline wing + payload mass, 3D CG, and inertia without vertical fins."""
     pf = _resolve_planform(wing_geom)
@@ -266,24 +274,27 @@ def compute_base_wing_mass(
     if mass_breakdown is not None and mass_breakdown.uses_detailed_inventory:
         mass = mass_breakdown.fixed_mass_kg()
         cg = mass_breakdown.fixed_cg()
-        inertia = mass_breakdown.compute_inertia(
-            cg_m=cg, structure_mass_kg=0.0, structure_cg_m=cg
-        )
+        inertia = mass_breakdown.compute_inertia(cg_m=cg, structure_mass_kg=0.0, structure_cg_m=cg)
         totals = mass_breakdown.category_totals_kg()
         return AircraftMassBreakdown(
-            total_mass=mass, wing_mass=0.0, payload_mass=totals["civil_payload"],
-            fin_mass=0.0, x_cg=cg[0], y_cg=cg[1], z_cg=cg[2],
-            i_xx=inertia.Ixx_kg_m2, i_yy=inertia.Iyy_kg_m2,
-            i_zz=inertia.Izz_kg_m2, i_xz=inertia.Ixz_kg_m2,
+            total_mass=mass,
+            wing_mass=0.0,
+            payload_mass=totals["civil_payload"],
+            fin_mass=0.0,
+            x_cg=cg[0],
+            y_cg=cg[1],
+            z_cg=cg[2],
+            i_xx=inertia.Ixx_kg_m2,
+            i_yy=inertia.Iyy_kg_m2,
+            i_zz=inertia.Izz_kg_m2,
+            i_xz=inertia.Ixz_kg_m2,
         )
 
     if mass_breakdown is not None and mass_breakdown.enabled:
         payload_mass = float(mass_breakdown.fixed_mass_kg())
         px, py, pz = mass_breakdown.fixed_cg()
         struct_override = (
-            float(mass_breakdown.manual_wing_structure_mass_kg)
-            if mass_breakdown.structure_mode == "manual"
-            else None
+            float(mass_breakdown.manual_wing_structure_mass_kg) if mass_breakdown.structure_mode == "manual" else None
         )
         struct_cg = (
             (
@@ -297,10 +308,11 @@ def compute_base_wing_mass(
         total_mass, st = converge_mass(
             pf,
             mission_obj,
-            fixed_mass_kg=payload_mass,
+            fixed_mass_kg=payload_mass + installed_load_kg,
             structure_mass_override_kg=struct_override,
             structure_cg_m=struct_cg,
         )
+        total_mass -= installed_load_kg
         wing_mass = float(st["total"])
         x_cg = float((wing_mass * float(st["cg_x_m"]) + payload_mass * px) / total_mass)
         y_cg = float((wing_mass * float(st["cg_y_m"]) + payload_mass * py) / total_mass)
@@ -330,7 +342,8 @@ def compute_base_wing_mass(
         )
 
     payload_mass = float(mission_obj.fixed_mass_kg)
-    total_mass, st = converge_mass(pf, mission_obj, fixed_mass_kg=payload_mass)
+    total_mass, st = converge_mass(pf, mission_obj, fixed_mass_kg=payload_mass + installed_load_kg)
+    total_mass -= installed_load_kg
     wing_mass = float(st["total"])
     x_wing = float(st["cg_x_m"])
     z_wing = float(st["cg_z_m"])
@@ -344,11 +357,7 @@ def compute_base_wing_mass(
     dx_p, dz_p = x_payload - x_cg, z_payload - z_cg
 
     i_xx = float(st["Ixx_cg_kg_m2"] + wing_mass * (dz_w**2) + payload_mass * (dz_p**2))
-    i_yy = float(
-        st["Iyy_cg_kg_m2"]
-        + wing_mass * (dx_w**2 + dz_w**2)
-        + payload_mass * (dx_p**2 + dz_p**2)
-    )
+    i_yy = float(st["Iyy_cg_kg_m2"] + wing_mass * (dx_w**2 + dz_w**2) + payload_mass * (dx_p**2 + dz_p**2))
     i_zz = float(st["Izz_cg_kg_m2"] + wing_mass * (dx_w**2) + payload_mass * (dx_p**2))
     i_xz = float(wing_mass * dx_w * dz_w + payload_mass * dx_p * dz_p)
 
@@ -448,13 +457,31 @@ def compute_mass_breakdown(
     payload_z_cg_m: float = 0.0,
     z_wing_surface_m: float = 0.0,
     mass_breakdown: ComponentMassBreakdown | None = None,
+    winglets: WingletConfig | None = None,
 ) -> AircraftMassBreakdown:
     """Compute aircraft mass, 3D CG, and parallel-axis inertia with optional fins, tail, propeller, and jet."""
     pf = _resolve_planform(wing_geom)
     mission_obj = mission or Mission()
+    jet_cfg = jet if jet is not None else jet_config
+    coupled = jet_cfg is not None and jet_cfg.enabled and mission_obj.edf_spacing_m > 0
+    tips = (
+        winglets.components(pf.c[-1], pf.x_le[-1], half_span_m=pf.span / 2)
+        if winglets is not None and winglets.enabled
+        else []
+    )
+    load = sum(part.mass_kg for part in tips)
+    if coupled and jet_cfg is not None:
+        load += jet_cfg.dry_mass_kg
+        if tail is not None and tail.enabled:
+            load += float(tail.mass_properties(pf)["mass_kg"])
+        if fin_config is not None and fin_config.enabled:
+            load += float(
+                fin_config.mass_properties(pf, mission_obj.areal_structural_density, tail=tail)["mass_total_kg"]
+            )
     base = compute_base_wing_mass(
         pf,
         mission_obj,
+        installed_load_kg=load,
         payload_x_cg_m=payload_x_cg_m,
         payload_z_cg_m=payload_z_cg_m,
         mass_breakdown=mass_breakdown,
@@ -470,10 +497,12 @@ def compute_mass_breakdown(
     prop_active = prop_cfg is not None and prop_cfg.enabled
     jet_active = jet_cfg is not None and jet_cfg.enabled
 
-    if not (fins_active or tail_active or prop_active or jet_active):
+    if not (fins_active or tail_active or prop_active or jet_active or tips):
         return base
 
     additions: list[tuple[float, float, float, float, tuple[float, float, float]]] = []
+    for part in tips:
+        additions.append((part.mass_kg, part.x_m, part.y_m, part.z_m, (0.0, 0.0, 0.0)))
     updates: dict[str, float] = {}
 
     if fins_active:
@@ -546,7 +575,9 @@ def compute_mass_breakdown(
         x_jet = float(jet_props["x_jet_m"])
         z_jet = float(jet_props["z_jet_m"])
         if m_dry > 0.0:
-            additions.append((m_dry, x_jet, 0.0, z_jet, (0.0, 0.0, 0.0)))
+            centers = jet_cfg.lateral_centers
+            for y_jet in centers:
+                additions.append((m_dry / len(centers), x_jet, y_jet, z_jet, (0.0, 0.0, 0.0)))
         if m_fuel > 0.0:
             x_fuel = float(pf.x_le[0]) + 0.45 * float(pf.c[0])
             additions.append((m_fuel, x_fuel, 0.0, 0.0, (0.0, 0.0, 0.0)))
@@ -575,6 +606,7 @@ def compute_mass_and_cg(
     payload_z_cg_m: float = 0.0,
     z_wing_surface_m: float = 0.0,
     mass_breakdown: ComponentMassBreakdown | None = None,
+    winglets: WingletConfig | None = None,
 ) -> AircraftMassBreakdown:
     """Flexible entry point to compute total mass, 3D CG, and inertia with optional fins, tail, prop, and jet."""
     for arg in args:
@@ -587,6 +619,8 @@ def compute_mass_and_cg(
                 fin_config = arg.fins
             if tail is None and tail_config is None:
                 tail = arg.tail
+            if winglets is None:
+                winglets = arg.winglets
             prop_mode = arg.active_propulsion_mode
             if propeller is None and propeller_config is None and prop_mode == "propeller":
                 propeller = arg.propeller
@@ -619,13 +653,12 @@ def compute_mass_and_cg(
                 raise TypeError("Argument MassBreakdown spécifié en double dans compute_mass_and_cg.")
             mass_breakdown = arg
         else:
-            raise TypeError(
-                f"Argument positionnel non pris en charge dans compute_mass_and_cg : {type(arg).__name__}"
-            )
+            raise TypeError(f"Argument positionnel non pris en charge dans compute_mass_and_cg : {type(arg).__name__}")
 
     return compute_mass_breakdown(
         wing_geom,
         fin_config=fin_config,
+        winglets=winglets,
         mission=mission,
         propeller=propeller,
         propeller_config=propeller_config,

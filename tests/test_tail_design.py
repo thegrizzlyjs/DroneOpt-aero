@@ -74,3 +74,49 @@ def test_fpv_reference_and_civil_presets():
     assert row["mass_kg"] == pytest.approx(0.78, abs=0.002)
     assert row["CL_cruise"] == pytest.approx(0.191, abs=0.002)
     assert job.propeller.folding and job.propeller.motor_kv_rpm_per_volt == 1280
+
+
+def test_twin_boom_pod_and_clearances():
+    from droneopt.config import decode, planform
+    from droneopt.evaluate import evaluate_design
+    from droneopt.geometry_3d import build_afterbody_preview_parts
+    from droneopt.presets import endurance_twin_boom
+
+    job = endurance_twin_boom()
+    wing = planform(decode(job.start(), job.param_mode, job.mission))
+    parts = build_afterbody_preview_parts(job.tail, wing.c[0])
+    assert parts["tail_cone"].bounds[0] < 0
+    assert parts["tail_cone"].bounds[1] == pytest.approx(wing.c[0] + job.tail.length_m)
+    assert len(parts["tail_booms"].split_bodies()) == 2
+    assert len(parts["tail_empennage"].split_bodies()) == 3
+    assert all(part.n_open_edges == 0 for part in parts.values())
+    cfg = job.tail.afterbody
+    shell = job.tail.mass_properties(wing)
+    cfg.forebody_length_m += 0.1
+    longer = job.tail.mass_properties(wing)
+    assert longer["mass_kg"] > shell["mass_kg"]
+    assert longer["x_cg_m"] < shell["x_cg_m"]
+    cfg.boom_spacing_m = job.propeller.diameter_m
+    result = evaluate_design(job.start(), job)
+    assert not result["valid"] and "poutres" in result["error"]
+
+
+def test_twin_boom_editor_round_trip(qtbot):
+    from droneopt.config import JobConfig
+    from droneopt.desktop.editors import PropertiesEditor
+    from droneopt.presets import endurance_twin_boom
+
+    job = endurance_twin_boom()
+    editor = PropertiesEditor(job)
+    qtbot.addWidget(editor)
+    assert editor.combo_tail_style.currentText() == "Twin-Boom"
+    editor.sliders["boom_spacing_m"].set_value(0.44, emit=True)
+    updated = JobConfig.from_dict(editor.job_config.to_dict())
+    assert updated.tail.afterbody.boom_spacing_m == pytest.approx(0.44)
+    assert updated.tail.afterbody.root_height_m == pytest.approx(0.10)
+    assert updated.tail.afterbody.empennage_type == "h_tail"
+    np.testing.assert_allclose(updated.start(), job.start())
+    editor.combo_tail_style.setCurrentText("cone")
+    assert editor.job_config.tail.afterbody is None
+    editor.combo_tail_style.setCurrentText("Twin-Boom")
+    assert editor.job_config.tail.afterbody.architecture == "twin_boom"

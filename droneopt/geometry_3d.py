@@ -1,8 +1,10 @@
 """3D aircraft reconstruction, PyVista PolyData mesh extraction, and watertight STL export."""
+
 from __future__ import annotations
 
 import atexit
 import ctypes.util
+import itertools
 import json
 import os
 import shutil
@@ -21,6 +23,7 @@ import aerosandbox as asb
 import numpy as np
 import pyvista as pv
 
+from .cancellation import checkpoint
 from .config import (
     FinConfig,
     JetConfig,
@@ -35,7 +38,8 @@ from .config import (
     keys_for,
     planform,
 )
-from .geometry import airfoil_coordinates
+from .errors import MeshGenerationError
+from .geometry import airfoil_coordinates, body_section
 
 _TData = TypeVar("_TData", bound=pv.DataSet)
 
@@ -46,6 +50,7 @@ def _read_polydata_clean(path: str | Path, tolerance: float = 1e-7) -> pv.PolyDa
     poly = raw if isinstance(raw, pv.PolyData) else raw.extract_surface(algorithm="dataset_surface")
     cleaned = poly.clean(tolerance=tolerance, absolute=True)
     return cast(pv.PolyData, cleaned if cleaned is not None else poly)
+
 
 DEFAULT_MIN_TE_THICKNESS: float = 0.002
 DEFAULT_FIN_ANCHOR_DEPTH_M: float = 0.003
@@ -85,7 +90,7 @@ def _finalize_gmsh_at_exit() -> None:
 
         if gmsh.isInitialized():
             gmsh.finalize()
-    except Exception:
+    except (RuntimeError, OSError):
         pass
 
 
@@ -110,7 +115,7 @@ def _gmsh_session(model_name: str) -> Iterator[Any]:
         finally:
             try:
                 gmsh.model.remove()
-            except Exception:
+            except (RuntimeError, OSError):
                 pass
 
 
@@ -126,6 +131,7 @@ def _wing_design_to_dict(wing_design: WingDesign) -> dict[str, Any]:
         "chords": [float(v) for v in wing_design.chords],
         "sweeps": [float(v) for v in wing_design.sweeps],
         "eta": None if wing_design.eta is None else wing_design.eta.tolist(),
+        "edf_spacing_m": wing_design.edf_spacing_m,
         "twists": [float(v) for v in wing_design.twists],
         "camber": float(wing_design.camber),
         "reflex": float(wing_design.reflex),
@@ -150,7 +156,8 @@ def _run_gmsh_subprocess_job(payload: dict[str, Any]) -> dict[str, Any]:
         out_path = tmp_dir / "gmsh_out.json"
         job_path.write_text(json.dumps(payload), encoding="utf-8")
 
-        proc = subprocess.run(
+        checkpoint()
+        with subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -162,15 +169,28 @@ def _run_gmsh_subprocess_job(payload: dict[str, Any]) -> dict[str, Any]:
             ],
             cwd=str(project_root),
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            check=False,
-        )
+        ) as proc:
+            try:
+                while True:
+                    checkpoint()
+                    try:
+                        stdout, stderr = proc.communicate(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+
         if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"Sous-processus Gmsh échoué (code={proc.returncode}): {detail}")
+            detail = (stderr or stdout or "").strip()
+            raise MeshGenerationError(f"Sous-processus Gmsh échoué (code={proc.returncode}): {detail}")
         if out_path.exists():
             return dict(json.loads(out_path.read_text(encoding="utf-8")))
         return {}
@@ -192,6 +212,7 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
             camber=float(wd["camber"]),
             reflex=float(wd["reflex"]),
             eta=wd.get("eta"),
+            edf_spacing_m=wd.get("edf_spacing_m", 0.0),
         )
     mission = (
         Mission(thickness_ratio=float(payload["thickness_ratio"]))
@@ -332,6 +353,8 @@ def _execute_gmsh_job_cli(job_path: Path, out_path: Path | None) -> None:
         out_p = Path(out_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(result), encoding="utf-8")
+
+
 ALLOWED_CFD_SCALARS: tuple[str, ...] = ("Cp", "p", "Mach", "U_mag")
 ALLOWED_CFD_CMAPS: tuple[str, ...] = ("coolwarm", "jet", "turbo", "viridis", "RdBu_r")
 _SCALAR_TITLES: dict[str, str] = {
@@ -365,18 +388,14 @@ class Viewer3DOptions:
         min_te = _validate_finite_non_negative(self.minimum_te_thickness, "minimum_te_thickness")
         dihedral = float(self.dihedral_deg)
         if not np.isfinite(dihedral) or not (-45.0 < dihedral < 45.0):
-            raise ValueError(
-                f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {self.dihedral_deg!r})."
-            )
+            raise ValueError(f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {self.dihedral_deg!r}).")
         if len(self.window_size) != 2:
             raise ValueError("window_size doit contenir exactement deux entiers (largeur, hauteur).")
         width, height = int(self.window_size[0]), int(self.window_size[1])
         if width <= 0 or height <= 0:
             raise ValueError("window_size doit contenir des dimensions strictement positives.")
         if self.scalar_field not in ALLOWED_CFD_SCALARS:
-            raise ValueError(
-                f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {self.scalar_field!r})."
-            )
+            raise ValueError(f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {self.scalar_field!r}).")
         if self.cmap not in ALLOWED_CFD_CMAPS:
             raise ValueError(f"cmap doit appartenir à {ALLOWED_CFD_CMAPS} (reçu {self.cmap!r}).")
         object.__setattr__(self, "wireframe", bool(self.wireframe))
@@ -448,7 +467,7 @@ def _probe_nvidia_gpu_name(which_fn: Callable[[str], str | None] | None = None) 
         )
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip().splitlines()[0].strip()
-    except Exception:
+    except (OSError, subprocess.SubprocessError, IndexError):
         return None
     return None
 
@@ -641,7 +660,7 @@ def configure_headless_vtk(
         import vtk
 
         vtk.vtkObject.GlobalWarningDisplayOff()
-    except Exception:
+    except (AttributeError, RuntimeError, ImportError):
         pass
 
     backend = select_render_backend(
@@ -661,7 +680,7 @@ def configure_headless_vtk(
     if backend.mode == "offscreen_xvfb":
         try:
             pv.start_xvfb()
-        except Exception:
+        except (OSError, RuntimeError, AttributeError):
             pass
 
     info = backend.to_dict()
@@ -709,9 +728,7 @@ def _coerce_mission(raw_mission: Mission | Mapping[str, Any] | None) -> Mission 
         return Mission(**asdict(cast(Any, raw_mission)))
     if isinstance(raw_mission, Mapping):
         return Mission(**dict(raw_mission))
-    raise ValueError(
-        f"mission doit être une instance de Mission, un dict ou None (reçu {type(raw_mission).__name__})."
-    )
+    raise ValueError(f"mission doit être une instance de Mission, un dict ou None (reçu {type(raw_mission).__name__}).")
 
 
 def _coerce_job_config(raw_job: Any) -> JobConfig:
@@ -722,12 +739,13 @@ def _coerce_job_config(raw_job: Any) -> JobConfig:
         return JobConfig.from_dict(raw_job.to_dict())
     if isinstance(raw_job, Mapping):
         return JobConfig.from_dict(dict(raw_job))
-    raise ValueError(
-        f"job doit être une instance de JobConfig ou un dict (reçu {type(raw_job).__name__})."
-    )
+    raise ValueError(f"job doit être une instance de JobConfig ou un dict (reçu {type(raw_job).__name__}).")
 
 
-def _resolve_dataclass_config(raw: Any, cls: type, label: str) -> Any:
+_ConfigT = TypeVar("_ConfigT")
+
+
+def _resolve_dataclass_config(raw: Any, cls: type[_ConfigT], label: str) -> _ConfigT | None:
     """Normalize an optional dataclass (including reloaded copies) or mapping into cls."""
     if raw is None:
         return None
@@ -737,12 +755,12 @@ def _resolve_dataclass_config(raw: Any, cls: type, label: str) -> Any:
         return cls(**asdict(raw))
     if isinstance(raw, Mapping):
         return cls(**dict(raw))
-    raise ValueError(
-        f"{label} doit être une instance de {cls.__name__}, un dict ou None (reçu {type(raw).__name__})."
-    )
+    raise ValueError(f"{label} doit être une instance de {cls.__name__}, un dict ou None (reçu {type(raw).__name__}).")
 
 
-def _extract_embedded_config(design: Any, field_name: str, cls: type, explicit: Any = None) -> Any:
+def _extract_embedded_config(
+    design: Any, field_name: str, cls: type[_ConfigT], explicit: Any = None
+) -> _ConfigT | None:
     """Resolve an optional sub-config from explicit argument, JobConfig, Mapping, or Airplane context."""
     resolved = _resolve_dataclass_config(explicit, cls, field_name)
     if resolved is not None:
@@ -870,6 +888,7 @@ def _normalize_design_inputs(
             camber=float(design.camber),
             reflex=float(design.reflex),
             eta=getattr(design, "eta", None),
+            edf_spacing_m=getattr(design, "edf_spacing_m", 0.0),
         )
     elif _is_dataclass_named(design, JobConfig):
         job_cfg = _coerce_job_config(design)
@@ -907,6 +926,7 @@ def _normalize_design_inputs(
                 sweeps=np.asarray(design["sweeps"], dtype=float),
                 twists=np.asarray(design.get("twists", np.zeros_like(design["chords"])), dtype=float),
                 eta=design.get("eta"),
+                edf_spacing_m=design.get("edf_spacing_m", 0.0),
                 camber=float(design.get("camber", 0.015)),
                 reflex=float(design.get("reflex", 0.010)),
             )
@@ -924,14 +944,10 @@ def _normalize_design_inputs(
     elif isinstance(design, (Sequence, np.ndarray)) and not isinstance(design, (str, bytes)):
         wing_design = decode(design, param_mode, resolved_mission)
     else:
-        raise ValueError(
-            f"Type de conception non pris en charge pour la reconstruction 3D : {type(design).__name__}."
-        )
+        raise ValueError(f"Type de conception non pris en charge pour la reconstruction 3D : {type(design).__name__}.")
 
     if not np.isfinite(resolved_dihedral) or not (-45.0 < resolved_dihedral < 45.0):
-        raise ValueError(
-            f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {resolved_dihedral!r})."
-        )
+        raise ValueError(f"dihedral_deg doit être fini et compris dans ]-45°, 45°[ (reçu {resolved_dihedral!r}).")
 
     thickness_ratio = (
         thickness_override
@@ -939,9 +955,7 @@ def _normalize_design_inputs(
         else (resolved_mission.thickness_ratio if resolved_mission is not None else Mission().thickness_ratio)
     )
     if not np.isfinite(thickness_ratio) or not (0.0 < thickness_ratio <= 0.5):
-        raise ValueError(
-            f"thickness_ratio doit être fini et compris dans ]0, 0.5] (reçu {thickness_ratio!r})."
-        )
+        raise ValueError(f"thickness_ratio doit être fini et compris dans ]0, 0.5] (reçu {thickness_ratio!r}).")
 
     return wing_design, float(thickness_ratio), resolved_winglets, float(resolved_dihedral)
 
@@ -1029,7 +1043,12 @@ def build_airplane_3d(
             xyz_le=[float(xk), float(yk), float(zk)],
             chord=float(ck),
             twist=float(tk),
-            airfoil=main_airfoil,
+            airfoil=asb.Airfoil(
+                name="edf",
+                coordinates=body_section(np.asarray(main_airfoil.coordinates), yk, wing_design.edf_spacing_m),
+            )
+            if wing_design.edf_spacing_m
+            else main_airfoil,
         )
         for xk, yk, zk, ck, tk in zip(x_le_full, y_full, z_le_full, c_full, tw_full)
     ]
@@ -1075,7 +1094,7 @@ def build_airplane_3d(
         or (resolved_propeller is not None and resolved_propeller.enabled)
         or (resolved_jet is not None and resolved_jet.enabled)
     ):
-        airplane._droneopt_fins_ctx = {  # type: ignore[attr-defined]
+        airplane._droneopt_fins_ctx = {
             "wing_design": wing_design,
             "thickness_ratio": thickness_ratio,
             "winglets": resolved_winglets,
@@ -1145,7 +1164,9 @@ def _fin_section_points_3d(
         ec = float(np.cos(toe_rad)) * ec0 - float(side) * float(np.sin(toe_rad)) * en0
         en = float(side) * float(np.sin(toe_rad)) * ec0 + float(np.cos(toe_rad)) * en0
 
-    pts = np.asarray(origin_xyz, dtype=float)[None, :] + np.outer(ux * float(chord), ec) + np.outer(un * float(chord), en)
+    pts = (
+        np.asarray(origin_xyz, dtype=float)[None, :] + np.outer(ux * float(chord), ec) + np.outer(un * float(chord), en)
+    )
     if z_chord_offset is not None:
         pts[:, 2] += z_chord_offset
     return pts
@@ -1235,25 +1256,25 @@ def _populate_occ_tail(
         occ = gmsh_mod.model.occ
         volumes = []
         for component, rings in enumerate(tail_cfg.afterbody.components()):
-            if component == 0:
+            if component == 0 and tail_cfg.afterbody.architecture != "twin_boom":
                 # The leading collar sits inside the actual root airfoil. Use its
                 # ordinates at the attachment chord, including local camber.
-                fraction = max(.1, 1 - 2*ov/wing_chord_root)
+                fraction = max(0.1, 1 - 2 * ov / wing_chord_root)
                 le = int(np.argmin(root_airfoil[:, 0]))
-                upper, lower = root_airfoil[:le+1][::-1], root_airfoil[le:]
-                zu = wing_chord_root*np.interp(fraction, upper[:, 0], upper[:, 1])
-                zl = wing_chord_root*np.interp(fraction, lower[:, 0], lower[:, 1])
+                upper, lower = root_airfoil[: le + 1][::-1], root_airfoil[le:]
+                zu = wing_chord_root * np.interp(fraction, upper[:, 0], upper[:, 1])
+                zl = wing_chord_root * np.interp(fraction, lower[:, 0], lower[:, 1])
                 collar = rings[0].copy()
-                collar[:, 0] = -2*ov
-                collar[:, 2] *= .8*(zu-zl)/tail_cfg.afterbody.root_height_m
-                collar[:, 2] += (zu+zl)/2-z_tail
+                collar[:, 0] = -2 * ov
+                collar[:, 2] *= 0.8 * (zu - zl) / tail_cfg.afterbody.root_height_m
+                collar[:, 2] += (zu + zl) / 2 - z_tail
                 rings = np.concatenate(([collar], rings))
 
             elif component > 0 and np.allclose(rings[0, :, 0], 0):
-                rings[0, :, 0] -= 2*ov
+                rings[0, :, 0] -= 2 * ov
             section_wires = []
             for ring in rings:
-                pts = [occ.addPoint(x_te_root+x, y, z_tail+z) for x, y, z in ring]
+                pts = [occ.addPoint(x_te_root + x, y, z_tail + z) for x, y, z in ring]
                 if component == 0:
                     curves = [occ.addSpline([*pts, pts[0]])]
                 else:
@@ -1263,7 +1284,9 @@ def _populate_occ_tail(
                         tags = [pts[i] for i in indices]
                         curves.append(occ.addSpline([*tags, pts[(indices[-1] + 1) % len(pts)]]))
                 section_wires.append(occ.addWire(curves))
-            volumes.extend(occ.addThruSections(section_wires, makeSolid=True, makeRuled=False, maxDegree=3, continuity="C2"))
+            volumes.extend(
+                occ.addThruSections(section_wires, makeSolid=True, makeRuled=False, maxDegree=3, continuity="C2")
+            )
         return volumes
     if tail_cfg.style == "cone":
         # Avoid placing a loft section edge directly on the wing TE line x=x_te_root
@@ -1349,16 +1372,6 @@ def _populate_occ_jet_nacelle(
     # Carve intake and convergent exhaust cavities using strictly positive-dx cones
     in_depth = min(0.22 * length, 0.045)
     ex_depth = min(0.24 * length, 0.050)
-    c_in = gmsh_mod.model.occ.addCone(
-        x_inlet - 0.002,
-        0.0,
-        z_jet,
-        in_depth + 0.002,
-        0.0,
-        0.0,
-        r_in,
-        0.74 * r_in,
-    )
     c_ex = gmsh_mod.model.occ.addCone(
         x_exhaust - ex_depth,
         0.0,
@@ -1369,32 +1382,46 @@ def _populate_occ_jet_nacelle(
         0.68 * r_ex,
         r_ex,
     )
-    cut_res, _ = gmsh_mod.model.occ.cut(shroud_dt, [(3, c_in), (3, c_ex)])
+    if jet_cfg.integrated_edf:
+        # External envelope only. No inlet cavity or floating internal parts.
+        nacelle_dt, _ = gmsh_mod.model.occ.cut(shroud_dt, [(3, c_ex)])
+    else:
+        c_in = gmsh_mod.model.occ.addCone(
+            x_inlet - 0.002,
+            0.0,
+            z_jet,
+            in_depth + 0.002,
+            0.0,
+            0.0,
+            r_in,
+            0.74 * r_in,
+        )
+        cut_res, _ = gmsh_mod.model.occ.cut(shroud_dt, [(3, c_in), (3, c_ex)])
 
-    # Add centered intake bullet and exhaust plug overlapped by >= 4 mm into solid core
-    bullet_len = max(0.15 * length, 0.015)
-    plug_len = max(0.17 * length, 0.015)
-    c_bullet = gmsh_mod.model.occ.addCone(
-        x_inlet + 0.02 * length,
-        0.0,
-        z_jet,
-        bullet_len + 0.004,
-        0.0,
-        0.0,
-        0.001,
-        0.38 * r_in,
-    )
-    c_plug = gmsh_mod.model.occ.addCone(
-        x_exhaust - plug_len - 0.004,
-        0.0,
-        z_jet,
-        plug_len,
-        0.0,
-        0.0,
-        0.40 * r_ex,
-        0.002,
-    )
-    nacelle_dt, _ = gmsh_mod.model.occ.fuse(cut_res, [(3, c_bullet), (3, c_plug)])
+        # Add centered intake bullet and exhaust plug overlapped by >= 4 mm into solid core
+        bullet_len = max(0.15 * length, 0.015)
+        plug_len = max(0.17 * length, 0.015)
+        c_bullet = gmsh_mod.model.occ.addCone(
+            x_inlet + 0.02 * length,
+            0.0,
+            z_jet,
+            bullet_len + 0.004,
+            0.0,
+            0.0,
+            0.001,
+            0.38 * r_in,
+        )
+        c_plug = gmsh_mod.model.occ.addCone(
+            x_exhaust - plug_len - 0.004,
+            0.0,
+            z_jet,
+            plug_len,
+            0.0,
+            0.0,
+            0.40 * r_ex,
+            0.002,
+        )
+        nacelle_dt, _ = gmsh_mod.model.occ.fuse(cut_res, [(3, c_bullet), (3, c_plug)])
 
     if abs(float(jet_cfg.thrust_tilt_deg)) > 1e-9:
         gmsh_mod.model.occ.rotate(
@@ -1412,7 +1439,9 @@ def _populate_occ_jet_nacelle(
     z_host = tail_z if (tail_active and x_exhaust > float(x_te_root)) else 0.0
     if abs(z_jet - z_host) > 0.003:
         x_attach_max = float(x_te_root) + tail_ext - 0.005 if tail_active else float(x_te_root) - 0.005
-        x_p_start = min(max(x_inlet + 0.16 * length, float(x_te_root) - 0.50 * float(wing_chord_root)), x_attach_max - 0.03)
+        x_p_start = min(
+            max(x_inlet + 0.16 * length, float(x_te_root) - 0.50 * float(wing_chord_root)), x_attach_max - 0.03
+        )
         x_p_end = min(x_exhaust - 0.16 * length, x_attach_max)
         pylon_chord = max(0.04, x_p_end - x_p_start)
         if x_p_end <= x_p_start + 0.02:
@@ -1423,6 +1452,12 @@ def _populate_occ_jet_nacelle(
         pylon_dt = _populate_occ_streamlined_pylon(gmsh_mod, x_p_start, pylon_chord, z_lo, z_hi)
         nacelle_dt, _ = gmsh_mod.model.occ.fuse(nacelle_dt, pylon_dt)
 
+    if jet_cfg.pair_spacing_m:
+        left, right = jet_cfg.lateral_centers
+        other = gmsh_mod.model.occ.copy(nacelle_dt)
+        gmsh_mod.model.occ.translate(nacelle_dt, 0, left, 0)
+        gmsh_mod.model.occ.translate(other, 0, right, 0)
+        nacelle_dt.extend(other)
     return [(int(d), int(t)) for d, t in nacelle_dt]
 
 
@@ -1462,9 +1497,13 @@ def _populate_fused_occ_aircraft(
     if tail is not None and tail.enabled and tail.afterbody is not None:
         # Recess the central trailing edge; keep the outer wing stations fixed.
         width = tail.afterbody.root_width_m
-        c_full = c_full - tail.afterbody.notch_depth_m*np.exp(-(y_full/width)**2)
+        c_full = c_full - tail.afterbody.notch_depth_m * np.exp(-((y_full / width) ** 2))
     wing_wires = [
-        _add_airfoil_wire_occ(gmsh_mod, _wing_section_points_3d(af_xy, xk, yk, zk, ck, tk), le_idx_w)
+        _add_airfoil_wire_occ(
+            gmsh_mod,
+            _wing_section_points_3d(body_section(af_xy, yk, wing_design.edf_spacing_m), xk, yk, zk, ck, tk),
+            le_idx_w,
+        )
         for xk, yk, zk, ck, tk in zip(x_full, y_full, z_full, c_full, tw_full)
     ]
     wing_vols = list(gmsh_mod.model.occ.addThruSections(wing_wires, makeSolid=True, makeRuled=True))
@@ -1484,7 +1523,7 @@ def _populate_fused_occ_aircraft(
         tip_c = float(pf.c[-1])
         tip_x = float(pf.x_le[-1])
         tip_tw = float(wing_design.twists[-1])
-        y_overlap = max(0.0, half_span - 0.003)
+        y_overlap = half_span
         for side in (-1.0, 1.0):
             pts_r = _wing_section_points_3d(af_xy, tip_x, side * y_overlap, y_overlap * tan_dih, tip_c, tip_tw)
             pts_t = _wing_section_points_3d(
@@ -1494,7 +1533,7 @@ def _populate_fused_occ_aircraft(
                 half_span * tan_dih + float(winglets.height_m),
                 tip_c * float(winglets.taper_ratio),
                 float(winglets.toe_in_deg),
-                roll_rad=side * (0.5 * np.pi - cant_wl),
+                roll_rad=side * cant_wl,
             )
             w_r = _add_airfoil_wire_occ(gmsh_mod, pts_r, le_idx_w)
             w_t = _add_airfoil_wire_occ(gmsh_mod, pts_t, le_idx_wl)
@@ -1653,11 +1692,15 @@ def build_single_fin_mesh(
     cant_rad = float(np.radians(cant_deg_eff))
     fin_half_thick = float(np.max(np.abs(fin_xy[:, 1]))) * c_fin_root
 
-    mount_on_tail = bool(tail_cfg is not None and tail_cfg.enabled and tail_cfg.mount_fins_on_tail and fin_cfg.is_single and side == 0.0)
+    mount_on_tail = bool(
+        tail_cfg is not None and tail_cfg.enabled and tail_cfg.mount_fins_on_tail and fin_cfg.is_single and side == 0.0
+    )
     if mount_on_tail and tail_cfg is not None:
         x_te_root = float(pf.x_le[0]) + float(pf.c[0])
         x_fin_le = x_te_root + float(tail_cfg.length_m) - c_fin_root
-        u_tail = np.clip((x_fin_le + fin_xy[:, 0] * c_fin_root - x_te_root) / max(float(tail_cfg.length_m), 1e-6), 0.0, 1.0)
+        u_tail = np.clip(
+            (x_fin_le + fin_xy[:, 0] * c_fin_root - x_te_root) / max(float(tail_cfg.length_m), 1e-6), 0.0, 1.0
+        )
         r_tail_u = tail_cfg.radius_profile(u_tail)
         z_tail_top = float(tail_cfg.z_offset_m) + r_tail_u
         z_anchor = z_tail_top - np.minimum(float(anchor_depth_m), 0.45 * np.maximum(r_tail_u, 1e-3))
@@ -1734,12 +1777,15 @@ def build_single_fin_mesh(
 
     if not mesh.is_all_triangles:
         mesh = cast(pv.PolyData, mesh.triangulate().clean(tolerance=1e-7, absolute=True))
-    return mesh.compute_normals(
-        cell_normals=True,
-        point_normals=True,
-        consistent_normals=True,
-        auto_orient_normals=True,
-        split_vertices=False,
+    return cast(
+        pv.PolyData,
+        mesh.compute_normals(
+            cell_normals=True,
+            point_normals=True,
+            consistent_normals=True,
+            auto_orient_normals=True,
+            split_vertices=False,
+        ),
     )
 
 
@@ -1763,6 +1809,7 @@ def _fused_mesh_cache_key(
         "chords": [float(v) for v in wing_design.chords],
         "sweeps": [float(v) for v in wing_design.sweeps],
         "eta": None if wing_design.eta is None else wing_design.eta.tolist(),
+        "edf_spacing_m": wing_design.edf_spacing_m,
         "twists": [float(v) for v in wing_design.twists],
         "camber": float(wing_design.camber),
         "reflex": float(wing_design.reflex),
@@ -1944,13 +1991,7 @@ def naca4412_modified_coordinates(n_points: int = 40, te_thickness: float = 0.01
         (2.0 * m / (p**2)) * (p - x),
         (2.0 * m / ((1.0 - p) ** 2)) * (p - x),
     )
-    yt = 5.0 * t * (
-        0.2969 * np.sqrt(x)
-        - 0.1260 * x
-        - 0.3516 * x**2
-        + 0.2843 * x**3
-        - 0.1036 * x**4
-    ) + 0.5 * te * x
+    yt = 5.0 * t * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4) + 0.5 * te * x
     th = np.arctan(dyc)
     xu, yu = x - yt * np.sin(th), yc + yt * np.cos(th)
     xl, yl = x + yt * np.sin(th), yc - yt * np.cos(th)
@@ -2036,12 +2077,15 @@ def _build_revolved_polydata(
     mesh = pv.PolyData(pts, faces).clean(tolerance=1e-9, absolute=True)
     if not mesh.is_all_triangles:
         mesh = mesh.triangulate()
-    return mesh.compute_normals(
-        cell_normals=True,
-        point_normals=True,
-        consistent_normals=True,
-        auto_orient_normals=True,
-        split_vertices=False,
+    return cast(
+        pv.PolyData,
+        mesh.compute_normals(
+            cell_normals=True,
+            point_normals=True,
+            consistent_normals=True,
+            auto_orient_normals=True,
+            split_vertices=False,
+        ),
     )
 
 
@@ -2059,7 +2103,7 @@ def build_tail_preview_mesh(
         return pv.PolyData()
 
     if cfg.afterbody is not None:
-        return pv.merge(list(build_afterbody_preview_parts(cfg, x_te_root).values()))
+        return cast(pv.PolyData, pv.merge(list(build_afterbody_preview_parts(cfg, x_te_root).values())))
     u = np.linspace(0.0, 1.0, 36 if cfg.style == "boom_pod" else 10)
     xs = float(x_te_root) + u * float(cfg.length_m)
     rs = cfg.radius_profile(u)
@@ -2075,16 +2119,26 @@ def build_afterbody_preview_parts(cfg: TailConfig, x_te_root: float) -> dict[str
     groups: dict[str, list[pv.PolyData]] = {}
     for index, rings in enumerate(advanced.components()):
         key = "tail_cone" if index == 0 else "tail_booms" if index <= boom_count else "tail_empennage"
+        if advanced.architecture == "twin_boom" and index > 0:
+            # Keep cap normals local to the ends, even for long spars.
+            rings = np.concatenate(
+                [np.linspace(a, b, 5, endpoint=False) for a, b in itertools.pairwise(rings)] + [rings[-1:]]
+            )
         count, size, _ = rings.shape
         faces = []
         for station in range(count - 1):
             for point in range(size):
                 next_point = (point + 1) % size
-                faces.extend([
-                    4, station*size+point, station*size+next_point,
-                    (station+1)*size+next_point, (station+1)*size+point,
-                ])
-        faces.extend([size, *reversed(range(size)), size, *range((count-1)*size, count*size)])
+                faces.extend(
+                    [
+                        4,
+                        station * size + point,
+                        station * size + next_point,
+                        (station + 1) * size + next_point,
+                        (station + 1) * size + point,
+                    ]
+                )
+        faces.extend([size, *reversed(range(size)), size, *range((count - 1) * size, count * size)])
         points = rings.reshape(-1, 3) + np.array([x_te_root, 0, cfg.z_offset_m])
         groups.setdefault(key, []).append(pv.PolyData(points, faces).triangulate())
     return {key: pv.merge(meshes) for key, meshes in groups.items()}
@@ -2125,12 +2179,12 @@ def build_jet_preview_mesh(
             x_inlet + 0.02 * length,  # Front bullet apex
             x_inlet + 0.16 * length,  # Bullet shoulder
             x_inlet + 0.18 * length,  # Intake cavity base
-            x_inlet,                  # Intake inner lip
-            x_inlet,                  # Intake outer lip
+            x_inlet,  # Intake inner lip
+            x_inlet,  # Intake outer lip
             x_inlet + 0.25 * length,  # Outer barrel forward
             x_inlet + 0.72 * length,  # Outer barrel aft
-            x_exhaust,                # Nozzle outer lip
-            x_exhaust,                # Nozzle inner lip
+            x_exhaust,  # Nozzle outer lip
+            x_exhaust,  # Nozzle inner lip
             x_exhaust - 0.18 * length,  # Nozzle cavity base
             x_exhaust - 0.16 * length,  # Exhaust plug base
             x_exhaust - 0.01 * length,  # Exhaust plug apex
@@ -2154,6 +2208,10 @@ def build_jet_preview_mesh(
         ],
         dtype=float,
     )
+    if cfg.integrated_edf:
+        # Match the closed front and recessed rear of the CAD envelope.
+        xs = np.r_[x_inlet, xs[4:9], x_exhaust - min(0.24 * length, 0.050), x_exhaust - min(0.24 * length, 0.050)]
+        rs = np.r_[0.0, rs[4:9], 0.68 * r_ex, 0.0]
     mesh = _build_revolved_polydata(xs, rs, z_jet, n_theta=int(n_theta))
     if abs(float(cfg.thrust_tilt_deg)) > 1e-9:
         mesh = mesh.rotate_y(
@@ -2161,6 +2219,9 @@ def build_jet_preview_mesh(
             point=(x_mid, 0.0, z_jet),
             inplace=False,
         )
+    if cfg.pair_spacing_m:
+        left, right = cfg.lateral_centers
+        mesh = mesh.translate((0, left, 0), inplace=False).merge(mesh.translate((0, right, 0), inplace=False))
     return mesh
 
 
@@ -2209,9 +2270,8 @@ def _populate_occ_propeller_assembly(
     z_off = tail_z + float(prop_cfg.z_offset_m)
     n_blades = int(prop_cfg.num_blades)
 
-    l_hub = max(0.018, 0.65 * float(prop_cfg.hub_diameter_m))
-    x_hub0 = x_prop - 0.55 * l_hub
-    x_base = x_hub0 + l_hub
+    x_hub0, x_base = prop_cfg.hub_extent(x_prop, tail)
+    l_hub = x_base - x_hub0
 
     cyl = gmsh_mod.model.occ.addCylinder(x_hub0, 0.0, z_off, l_hub, 0.0, 0.0, r_hub)
     if l_spin > 1e-6:
@@ -2422,9 +2482,8 @@ def build_fast_propeller_preview_mesh(
     z_off = tail_z + float(prop_cfg.z_offset_m)
     n_blades = int(prop_cfg.num_blades)
 
-    l_hub = max(0.018, 0.65 * float(prop_cfg.hub_diameter_m))
-    x_hub0 = x_prop - 0.55 * l_hub
-    x_base = x_hub0 + l_hub
+    x_hub0, x_base = prop_cfg.hub_extent(x_prop, tail_cfg)
+    l_hub = x_base - x_hub0
 
     parts: list[pv.PolyData] = [
         pv.Cylinder(
@@ -2493,7 +2552,7 @@ def build_fast_propeller_preview_mesh(
             point=(x_prop, 0.0, z_off),
             inplace=False,
         )
-    return merged
+    return cast(pv.PolyData, merged)
 
 
 def build_fast_aircraft_preview_mesh(
@@ -2565,8 +2624,12 @@ def build_fast_aircraft_preview_mesh(
             c_tip = float(resolved_fins.resolved_tip_chord_m)
             if mount_on_tail and resolved_tail is not None:
                 x_fin_le = x_te_root + float(resolved_tail.length_m) - c_root
-                u_mid = float(np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(resolved_tail.length_m), 1e-6), 0.0, 1.0))
-                z_w = float(resolved_tail.z_offset_m) + float(resolved_tail.radius_profile(np.asarray([u_mid], dtype=float))[0])
+                u_mid = float(
+                    np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(resolved_tail.length_m), 1e-6), 0.0, 1.0)
+                )
+                z_w = float(resolved_tail.z_offset_m) + float(
+                    resolved_tail.radius_profile(np.asarray([u_mid], dtype=float))[0]
+                )
             else:
                 z_w = y_abs * tan_dih + 0.04 * c_w
                 x_fin_le = x_w_le + float(resolved_fins.x_offset_fraction) * c_w
@@ -2604,7 +2667,9 @@ def build_fast_aircraft_preview_mesh(
 
     jet_active = resolved_jet is not None and resolved_jet.enabled
     if jet_active and resolved_jet is not None:
-        jet_mesh = build_jet_preview_mesh(resolved_jet, x_te_root=x_te_root, tail=resolved_tail if tail_active else None)
+        jet_mesh = build_jet_preview_mesh(
+            resolved_jet, x_te_root=x_te_root, tail=resolved_tail if tail_active else None
+        )
         if jet_mesh.n_cells > 0:
             parts.append(jet_mesh)
     elif resolved_prop is not None and resolved_prop.enabled:
@@ -2617,7 +2682,7 @@ def build_fast_aircraft_preview_mesh(
         )
 
     merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
-    return merged.triangulate() if not merged.is_all_triangles else merged
+    return cast(pv.PolyData, merged.triangulate() if not merged.is_all_triangles else merged)
 
 
 def export_cad_step_assembly(
@@ -2863,9 +2928,7 @@ def airplane_to_polydata(
         raise ValueError("Le maillage extrait contient des coordonnées non finies.")
 
     n_verts = faces_arr.shape[1]
-    pv_faces = np.hstack(
-        [np.full((faces_arr.shape[0], 1), n_verts, dtype=np.int64), faces_arr]
-    ).ravel()
+    pv_faces = np.hstack([np.full((faces_arr.shape[0], 1), n_verts, dtype=np.int64), faces_arr]).ravel()
 
     mesh = pv.PolyData(pts_arr, pv_faces)
     mesh = mesh.clean(tolerance=tol, absolute=True)
@@ -2879,7 +2942,7 @@ def airplane_to_polydata(
         auto_orient_normals=True,
         split_vertices=False,
     )
-    return mesh
+    return cast(pv.PolyData, mesh)
 
 
 def build_wing_mesh(
@@ -3294,7 +3357,7 @@ def build_3d_plotter(
 
     plotter.view_isometric()
     plotter.reset_camera()
-    return plotter
+    return cast(pv.Plotter, plotter)
 
 
 # --------------------------------------------------------------------------- #
@@ -3350,10 +3413,7 @@ def select_cfd_result_file(results_dir: str | Path) -> dict[str, Any] | None:
         }
 
     candidates = [
-        p
-        for pattern in ("*.vtu", "*.vtk")
-        for p in target_dir.glob(pattern)
-        if p.is_file() and p.stat().st_size > 0
+        p for pattern in ("*.vtu", "*.vtk") for p in target_dir.glob(pattern) if p.is_file() and p.stat().st_size > 0
     ]
     if not candidates:
         return None
@@ -3500,9 +3560,7 @@ def integrate_surface_forces(
     alpha_rad = float(np.radians(alpha_deg))
     lift_n = float(-f_tot[0] * np.sin(alpha_rad) + f_tot[2] * np.cos(alpha_rad))
     drag_n = float(f_tot[0] * np.cos(alpha_rad) + f_tot[2] * np.sin(alpha_rad))
-    my_nm = float(
-        np.sum((float(x_cg_m) - centers[:, 0]) * f_cells[:, 2] - centers[:, 2] * f_cells[:, 0])
-    )
+    my_nm = float(np.sum((float(x_cg_m) - centers[:, 0]) * f_cells[:, 2] - centers[:, 2] * f_cells[:, 0]))
 
     xmin, xmax, _, _, _, _ = surf.bounds
     s_ref = float(s_ref_m2) if (s_ref_m2 is not None and s_ref_m2 > 0.0) else max(1e-4, 0.5 * float(np.sum(areas)))
@@ -3666,7 +3724,9 @@ def ingest_cfd_vtk(
                     streamlines_mesh = _normalize_cfd_fields(sl, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
         else:
             source_kind = "surface"
-            surf_raw = dataset if isinstance(dataset, pv.PolyData) else dataset.extract_surface(algorithm="dataset_surface")
+            surf_raw = (
+                dataset if isinstance(dataset, pv.PolyData) else dataset.extract_surface(algorithm="dataset_surface")
+            )
             surface_mesh = _normalize_cfd_fields(surf_raw, p_inf_pa=p_inf, rho_inf_kg_m3=rho_inf, u_inf_ms=u_inf)
 
     fd_cl = _read_scalar_field_data(dataset, "CL")
@@ -3812,9 +3872,7 @@ def generate_synthetic_cfd_vtu(
     cp_stag = 0.95 * np.exp(-xi / 0.025)
     cp_upper = -1.25 * load_scale * ell * (xi**0.25) * np.exp(-2.8 * xi) + 0.22 * (xi**3)
     cp_lower = 0.32 * load_scale * ell * np.exp(-1.8 * xi) + 0.08 * (1.0 - xi)
-    cp_skin = cp_stag + (1.0 - np.exp(-xi / 0.03)) * (
-        upper_weight * cp_upper + (1.0 - upper_weight) * cp_lower
-    )
+    cp_skin = cp_stag + (1.0 - np.exp(-xi / 0.03)) * (upper_weight * cp_upper + (1.0 - upper_weight) * cp_lower)
 
     if resolved_winglets is not None and resolved_winglets.enabled:
         wl_mask = (y_abs > half_span - 1e-4) & (pts[:, 2] > 0.005)
@@ -3870,7 +3928,7 @@ def generate_synthetic_cfd_vtu(
     dz_v = gpts[:, 2] - gz_v
     r2_bound = dx_v**2 + dz_v**2 + (0.08 * float(pf.mac)) ** 2
     gamma_bound = 0.5 * float(v_inf_ms) * float(pf.mac) * max(0.15, abs(cl_target))
-    span_decay = np.exp(-np.maximum(0.0, np.abs(gpts[:, 1]) - half_span) ** 2 / (0.08 * float(pf.span)) ** 2)
+    span_decay = np.exp(-(np.maximum(0.0, np.abs(gpts[:, 1]) - half_span) ** 2) / (0.08 * float(pf.span)) ** 2)
     u_bound_x = (gamma_bound / (2.0 * np.pi)) * (dz_v / r2_bound) * span_decay
     u_bound_z = -(gamma_bound / (2.0 * np.pi)) * (dx_v / r2_bound) * span_decay
 
@@ -3878,7 +3936,9 @@ def generate_synthetic_cfd_vtu(
     tip_x_q = float(pf.x_le[-1]) + 0.25 * float(pf.c[-1])
     tip_z = half_span * float(np.tan(np.radians(resolved_dihedral)))
     if resolved_winglets is not None and resolved_winglets.enabled:
-        tip_y = half_span + float(resolved_winglets.height_m) / float(np.tan(np.radians(resolved_winglets.cant_angle_deg)))
+        tip_y = half_span + float(resolved_winglets.height_m) / float(
+            np.tan(np.radians(resolved_winglets.cant_angle_deg))
+        )
         tip_z += float(resolved_winglets.height_m)
     else:
         tip_y = half_span
@@ -3959,7 +4019,9 @@ def generate_synthetic_cfd_vtu(
         if k != "region_id":
             del sl_clean.cell_data[k]
 
-    combined = pv.merge([surf_clean.cast_to_unstructured_grid(), sl_clean.cast_to_unstructured_grid()], merge_points=False)
+    combined = pv.merge(
+        [surf_clean.cast_to_unstructured_grid(), sl_clean.cast_to_unstructured_grid()], merge_points=False
+    )
     combined.field_data["CL"] = np.array([cl_target], dtype=float)
     combined.field_data["CD"] = np.array([cd_target], dtype=float)
     combined.field_data["Cm"] = np.array([cm_target], dtype=float)
@@ -3976,7 +4038,7 @@ def generate_synthetic_cfd_vtu(
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         combined.save(str(out), binary=True)
-    return combined
+    return cast(pv.UnstructuredGrid, combined)
 
 
 def _check_and_orient_su2_mesh(
@@ -4102,12 +4164,7 @@ def _check_and_orient_su2_mesh(
     boundary_verts = {v for _, _, a, b, c in marker_faces for v in (a, b, c)}
     face_to_opp: dict[tuple[int, int, int], int] = {}
     for _, v0, v1, v2, v3 in tet_rows:
-        if (
-            (v0 in boundary_verts)
-            + (v1 in boundary_verts)
-            + (v2 in boundary_verts)
-            + (v3 in boundary_verts)
-        ) >= 3:
+        if ((v0 in boundary_verts) + (v1 in boundary_verts) + (v2 in boundary_verts) + (v3 in boundary_verts)) >= 3:
             for tri, opp in (((v0, v1, v2), v3), ((v0, v1, v3), v2), ((v0, v2, v3), v1), ((v1, v2, v3), v0)):
                 s0, s1, s2 = sorted(tri)
                 face_to_opp[(s0, s1, s2)] = opp
@@ -4224,12 +4281,7 @@ def _add_farfield_box_geo(
     y0, y1 = cy - radius, cy + radius
     z0, z1 = cz - radius, cz + radius
 
-    pts = [
-        gmsh_mod.model.geo.addPoint(x, y, z, far_size)
-        for z in (z0, z1)
-        for y in (y0, y1)
-        for x in (x0, x1)
-    ]
+    pts = [gmsh_mod.model.geo.addPoint(x, y, z, far_size) for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)]
     edges = [
         gmsh_mod.model.geo.addLine(pts[0], pts[1]),
         gmsh_mod.model.geo.addLine(pts[1], pts[3]),
@@ -4252,10 +4304,7 @@ def _add_farfield_box_geo(
         [edges[2], edges[11], -edges[6], -edges[10]],
         [edges[3], edges[8], -edges[7], -edges[11]],
     ]
-    return [
-        gmsh_mod.model.geo.addPlaneSurface([gmsh_mod.model.geo.addCurveLoop(loop)])
-        for loop in loops
-    ]
+    return [gmsh_mod.model.geo.addPlaneSurface([gmsh_mod.model.geo.addCurveLoop(loop)]) for loop in loops]
 
 
 def _surface_sample_point_and_type(gmsh_mod: Any, tag: int) -> tuple[np.ndarray, str]:
@@ -4325,7 +4374,14 @@ def _classify_occ_fluid_boundaries(
         j_tilt = float(np.radians(float(jet_cfg.thrust_tilt_deg)))
         j_axis = np.array([float(np.cos(j_tilt)), 0.0, float(np.sin(j_tilt))], dtype=float)
         j_mid = np.array([0.5 * (x_in + x_ex), 0.0, z_j], dtype=float)
-        jet_geom = (j_mid, j_axis, j_len, 0.5 * float(jet_cfg.inlet_diameter_m), 0.5 * float(jet_cfg.exhaust_diameter_m), z_j)
+        jet_geom = (
+            j_mid,
+            j_axis,
+            j_len,
+            0.5 * float(jet_cfg.inlet_diameter_m),
+            0.5 * float(jet_cfg.exhaust_diameter_m),
+            z_j,
+        )
 
     for dim, raw_tag in boundary_surfs:
         if dim != 2:
@@ -4358,6 +4414,8 @@ def _classify_occ_fluid_boundaries(
             j_mid, j_axis, j_len, r_in, r_ex, _z_j = jet_geom
             j_pt, _ = _surface_sample_point_and_type(gmsh_mod, tag)
             j_rel = j_pt - j_mid
+            if jet_cfg is not None and jet_cfg.pair_spacing_m:
+                j_rel[1] = abs(j_rel[1]) - jet_cfg.pair_spacing_m / 2
             j_s = float(np.dot(j_rel, j_axis))
             j_rad = float(np.linalg.norm(j_rel - j_s * j_axis))
             if (-0.5 * j_len - 2e-3) <= j_s <= (-0.5 * j_len + 0.22 * j_len) and j_rad <= 0.99 * r_in:
@@ -4594,19 +4652,19 @@ def generate_volume_mesh(
         or orient_info["n_zero_volume_tets"] > 0
         or orient_info["n_misoriented_boundary_faces"] > 0
     ):
-        raise RuntimeError(f"Échec de ré-orientation du maillage SU2 {out_path} : {orient_info}")
+        raise MeshGenerationError(f"Échec de ré-orientation du maillage SU2 {out_path} : {orient_info}")
 
     su2_info = inspect_su2_mesh(out_path, check_orientation=False)
     if su2_info["nelem"] <= 0 or su2_info["npoin"] <= 0:
-        raise RuntimeError(f"Le maillage SU2 généré ne contient aucun élément : {out_path}")
+        raise MeshGenerationError(f"Le maillage SU2 généré ne contient aucun élément : {out_path}")
     if wall_marker not in su2_info["markers"] or farfield_marker not in su2_info["markers"]:
-        raise RuntimeError(
+        raise MeshGenerationError(
             f"Marqueurs attendus ({wall_marker}, {farfield_marker}) absents dans {out_path} : {su2_info['markers']}"
         )
     if prop_active:
         for req_mark in (actdisk_inlet_marker, actdisk_outlet_marker):
             if int(su2_info["markers"].get(req_mark, 0)) <= 0:
-                raise RuntimeError(
+                raise MeshGenerationError(
                     f"Marqueur disque actuateur manquant ou vide ({req_mark}) dans {out_path} : {su2_info['markers']}"
                 )
     return out_path
@@ -4813,9 +4871,11 @@ def generate_su2_mesh_with_fins(
                 jet_outlet_surfs = []
 
             if not wall_surfs or not far_surfs:
-                raise RuntimeError("Impossible d'identifier les frontières WALL et FARFIELD après fusion CSG OCC.")
+                raise MeshGenerationError(
+                    "Impossible d'identifier les frontières WALL et FARFIELD après fusion CSG OCC."
+                )
             if prop_active and (not actdisk_inlet_surfs or not actdisk_outlet_surfs):
-                raise RuntimeError(
+                raise MeshGenerationError(
                     "Impossible d'identifier actdisk_inlet / actdisk_outlet après découpe CSG OCC."
                 )
 
@@ -4888,12 +4948,8 @@ def generate_su2_mesh_with_fins(
             gmsh.write(str(out_path))
 
         orient_info = _check_and_orient_su2_mesh(out_path, fix_in_place=True)
-        if (
-            orient_info["neg_tets"] > 0
-            or orient_info["zero_tets"] > 0
-            or orient_info["bad_faces"] > 0
-        ):
-            raise RuntimeError(f"Échec d'orientation du maillage SU2 {out_path} : {orient_info}")
+        if orient_info["neg_tets"] > 0 or orient_info["zero_tets"] > 0 or orient_info["bad_faces"] > 0:
+            raise MeshGenerationError(f"Échec d'orientation du maillage SU2 {out_path} : {orient_info}")
     else:
         if not stl_p.exists() and wing_geom is not None:
             build_airplane_3d_with_fins(
@@ -4944,7 +5000,7 @@ def generate_su2_mesh_with_fins(
 
     info = inspect_su2_mesh(out_path, check_orientation=True)
     if info["neg_tets"] > 0 or info["zero_tets"] > 0 or info["bad_faces"] > 0:
-        raise RuntimeError(f"Maillage SU2 invalide après vérification : {info}")
+        raise MeshGenerationError(f"Maillage SU2 invalide après vérification : {info}")
 
     return {
         "status": "SUCCESS",
@@ -4984,8 +5040,10 @@ def build_native_cfd_plotter(
     cfd_data = ingest_cfd_vtk(vtu_path)
     surf = cfd_data.surface_mesh
 
-    active_field = scalar_field if scalar_field in surf.point_data else (
-        cfd_data.available_scalars[0] if cfd_data.available_scalars else None
+    active_field = (
+        scalar_field
+        if scalar_field in surf.point_data
+        else (cfd_data.available_scalars[0] if cfd_data.available_scalars else None)
     )
     bar_title = _SCALAR_TITLES.get(active_field or "", active_field or "Champ")
 
@@ -5036,11 +5094,7 @@ def build_native_cfd_plotter(
                     name="volume_slice_y0",
                 )
 
-    if (
-        show_streamlines
-        and cfd_data.streamlines_mesh is not None
-        and cfd_data.streamlines_mesh.n_cells > 0
-    ):
+    if show_streamlines and cfd_data.streamlines_mesh is not None and cfd_data.streamlines_mesh.n_cells > 0:
         plotter.add_mesh(
             cfd_data.streamlines_mesh,
             color="#0284c7",
@@ -5056,7 +5110,7 @@ def build_native_cfd_plotter(
 
     plotter.view_isometric()
     plotter.reset_camera()
-    return plotter
+    return cast(pv.Plotter, plotter)
 
 
 def launch_native_cfd_viewer(

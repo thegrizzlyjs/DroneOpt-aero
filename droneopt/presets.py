@@ -1,6 +1,8 @@
 """Factory configurations for civil aircraft available from the Studio top bar."""
 
-from .config import FinConfig, JobConfig, Mission, PropellerConfig, TailConfig, WingletConfig
+from collections.abc import Callable
+
+from .config import FinConfig, JetConfig, JobConfig, Mission, PropellerConfig, TailConfig, WingletConfig
 from .tail_design import AfterbodyTailConfig
 
 
@@ -33,10 +35,23 @@ def endurance_twin_boom() -> JobConfig:
     """Create a two-metre endurance aircraft with a twin-boom H-tail."""
     job = JobConfig(
         name="Endurance Twin-Boom",
-        tail=TailConfig(afterbody=AfterbodyTailConfig(enabled=True, architecture="twin_boom", empennage_type="h_tail")),
+        tail=TailConfig(
+            wall_thickness_m=0.0006,
+            afterbody=AfterbodyTailConfig(
+                enabled=True,
+                architecture="twin_boom",
+                empennage_type="h_tail",
+                boom_spacing_m=0.46,
+                boom_length_m=0.64,
+                panel_span_m=0.49,
+                length_m=0.19,
+                base_width_m=0.05,
+                base_height_m=0.05,
+            ),
+        ),
         propeller=PropellerConfig(enabled=True),
     )
-    _set_start(job, span=2.0, sweep_inner=14.0, sweep_outer=14.0, reflex=2.45)
+    _set_start(job, span=2.0, c0=0.46, sweep_inner=9.0, sweep_outer=9.0, reflex=2.8)
     return job
 
 
@@ -55,8 +70,57 @@ def _set_start(job: JobConfig, **values: float) -> None:
         job.bounds[key] = [lo, hi, value, frozen]
 
 
-CIVIL_PRESETS = {
-    "FPV Blended Pusher": fpv_blended_pusher,
-    "Endurance Twin-Boom": endurance_twin_boom,
-    "Planeur Pur": pure_glider,
-}
+def integrated_twin_edf() -> JobConfig:
+    """Civil flying wing with two partially embedded electric ducted fans."""
+    job = JobConfig(
+        name="Drone à deux réacteurs intégrés",
+        jet=JetConfig(
+            enabled=True,
+            subtype="edf",
+            pair_spacing_m=0.18,
+            dry_mass_kg=0.20,
+            fuel_mass_kg=0,
+            thrust_static_n=10,
+            x_offset_m=0.01,
+            z_offset_m=0.0,
+            edf_constant_jet_power=True,
+        ),
+        winglets=WingletConfig(enabled=True),
+    )
+    job.set_propulsion_mode("jet")
+    _set_start(job, reflex=1.8)
+    return job
+
+
+class _CivilPresets(dict[str, Callable[[], JobConfig]]):
+    def __missing__(self, key: str) -> Callable[[], JobConfig]:
+        """Keep old scripts working without listing the retired preset in Studio."""
+        if key == "FPV Blended Pusher":
+            return fpv_blended_pusher
+        raise KeyError(key)
+
+
+CIVIL_PRESETS = _CivilPresets(
+    {
+        "Drone à deux réacteurs intégrés": integrated_twin_edf,
+        "Endurance Twin-Boom": endurance_twin_boom,
+        "Planeur Pur": pure_glider,
+    }
+)
+
+
+def stable_glider() -> JobConfig:
+    """Target a static margin of 8 to 12 percent MAC on the glider."""
+    job = pure_glider()
+    job.name = "Planeur Pur Haute Stabilité"
+    job.constraints.sm_min, job.constraints.sm_max = 0.08, 0.12
+    _set_start(job, span=2.2, sweep_inner=16.0, sweep_outer=16.0, reflex=1.45)
+    return job
+
+
+def fast_reflex() -> JobConfig:
+    """Initialize a compact 1.2 m wing at 24 m/s with 1.45 percent reflex."""
+    job = JobConfig(name="Aile Volante Rapide à Profil Réflexe", mission=Mission(v_cruise=24))
+    job.winglets = WingletConfig(enabled=True)
+    _set_start(job, span=1.2, reflex=1.45)
+    return job

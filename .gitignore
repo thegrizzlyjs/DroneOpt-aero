@@ -3,3 +3,8 @@ __pycache__/
 .pytest_cache/
 cfd_cases/
 runs/
+.DS_Store
+*.egg-info/
+build/
+dist/
+.uv-cache/

@@ -1,4 +1,5 @@
 """Dope Sheet / Timeline interactive Studio pour morphing NSGA-II et advection CFD."""
+
 from __future__ import annotations
 
 import csv
@@ -311,11 +312,7 @@ class TimelineRulerTrack(QWidget):
             self._hovered_keyframe = hit
             self.update()
         if hit is not None:
-            kind_lbl = (
-                "Jalon Pareto (Non dominé)"
-                if hit.kind == "pareto"
-                else "Mutation / Recalage géométrique"
-            )
+            kind_lbl = "Jalon Pareto (Non dominé)" if hit.kind == "pareto" else "Mutation / Recalage géométrique"
             tip = f"Frame {hit.frame:04d} — {kind_lbl}"
             if hit.label:
                 tip = f"{tip}\n{hit.label}"
@@ -456,12 +453,7 @@ class TimelineEditor(QFrame):
         self.setProperty("studioEditor", True)
         self.setFixedHeight(TIMELINE_HEIGHT_PX)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setStyleSheet(
-            "QFrame#TimelineEditor {"
-            " background-color: #242424;"
-            " border-top: 1px solid #181818;"
-            "}"
-        )
+        self.setStyleSheet("QFrame#TimelineEditor { background-color: #242424; border-top: 1px solid #181818;}")
 
         self._max_frames: int = max(0, int(max_frames))
         self._position: float = 0.0
@@ -501,10 +493,7 @@ class TimelineEditor(QFrame):
         self.transport_bar.setObjectName("TimelineTransportBar")
         self.transport_bar.setFixedHeight(30)
         self.transport_bar.setStyleSheet(
-            "QFrame#TimelineTransportBar {"
-            " background-color: #242424;"
-            " border-bottom: 1px solid #222222;"
-            "}"
+            "QFrame#TimelineTransportBar { background-color: #242424; border-bottom: 1px solid #222222;}"
         )
 
         bar = QHBoxLayout(self.transport_bar)
@@ -587,13 +576,9 @@ class TimelineEditor(QFrame):
 
         # Right: Keyframe legend & Loop toggle
         self.lbl_legend_pareto = QLabel("◆ Pareto", self.transport_bar)
-        self.lbl_legend_pareto.setStyleSheet(
-            f"color: {KEYFRAME_COLOR_PARETO}; font-size: 10px; font-weight: 600;"
-        )
+        self.lbl_legend_pareto.setStyleSheet(f"color: {KEYFRAME_COLOR_PARETO}; font-size: 10px; font-weight: 600;")
         self.lbl_legend_mutation = QLabel("◆ Mutation", self.transport_bar)
-        self.lbl_legend_mutation.setStyleSheet(
-            f"color: {KEYFRAME_COLOR_MUTATION}; font-size: 10px; font-weight: 600;"
-        )
+        self.lbl_legend_mutation.setStyleSheet(f"color: {KEYFRAME_COLOR_MUTATION}; font-size: 10px; font-weight: 600;")
         bar.addWidget(self.lbl_legend_pareto)
         bar.addWidget(self.lbl_legend_mutation)
 
@@ -920,9 +905,7 @@ class TimelineEditor(QFrame):
             metadata=dict(metadata) if metadata is not None else {},
         )
         self._keyframes = [
-            existing
-            for existing in self._keyframes
-            if not (existing.frame == kf.frame and existing.kind == kf.kind)
+            existing for existing in self._keyframes if not (existing.frame == kf.frame and existing.kind == kf.kind)
         ]
         self._keyframes.append(kf)
         self._keyframes.sort(key=lambda item: (item.frame, item.kind))
@@ -966,9 +949,9 @@ class TimelineEditor(QFrame):
             and not isinstance(raw_x, (str, bytes))
             and len(raw_x) in (len(smooth_keys), len(legacy_keys))
         ):
-                vals = [_to_finite(v) for v in raw_x]
-                if all(v is not None for v in vals):
-                    return [float(v) for v in vals if v is not None]
+            vals = [_to_finite(v) for v in raw_x]
+            if all(v is not None for v in vals):
+                return [float(v) for v in vals if v is not None]
 
         # Handle numpy arrays cleanly without requiring numpy import here
         if raw_x is not None and hasattr(raw_x, "tolist") and callable(raw_x.tolist):
@@ -1069,9 +1052,8 @@ class TimelineEditor(QFrame):
                 if best_cl == -math.inf or best_cd == math.inf:
                     best_cl = cl
                     best_cd = cd
-                elif (
-                    cl > best_cl + rel_threshold * max(0.05, abs(best_cl))
-                    or cd < best_cd - rel_threshold * max(1e-3, abs(best_cd))
+                elif cl > best_cl + rel_threshold * max(0.05, abs(best_cl)) or cd < best_cd - rel_threshold * max(
+                    1e-3, abs(best_cd)
                 ):
                     auto_pareto = True
                     best_cl = max(best_cl, cl)

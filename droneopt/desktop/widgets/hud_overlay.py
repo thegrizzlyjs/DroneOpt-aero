@@ -1,4 +1,5 @@
 """Widget HUD flottant semi-transparent affichant les métriques temps réel dans le Viewport 3D."""
+
 from __future__ import annotations
 
 import math
@@ -71,9 +72,7 @@ class HudOverlayWidget(QFrame):
         self.lbl_probe_info.setVisible(False)
         self.lbl_probe_info.setWordWrap(True)
         self.lbl_probe_info.setMaximumWidth(520)
-        self.lbl_probe_info.setStyleSheet(
-            "color: #E87D0D; font-family: 'JetBrains Mono', monospace; font-size: 10px;"
-        )
+        self.lbl_probe_info.setStyleSheet("color: #E87D0D; font-family: 'JetBrains Mono', monospace; font-size: 10px;")
 
         grid.addWidget(self.lbl_span, 0, 0)
         grid.addWidget(self.lbl_ld, 0, 1)

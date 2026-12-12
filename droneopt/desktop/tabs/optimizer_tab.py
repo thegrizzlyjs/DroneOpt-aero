@@ -1,16 +1,17 @@
 """Onglet 2 : Moteur Génétique NSGA-II, graphiques PyQtGraph 60 FPS et console colorée."""
+
 from __future__ import annotations
 
 import html
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-import pyqtgraph as pg  # type: ignore[import-untyped]
+import pyqtgraph as pg
 from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QFrame,
@@ -152,9 +153,7 @@ class OptimizerTab(QWidget):
         self.finesse_plot.addLegend()
         self.finesse_plot.setLabel("left", "L/D & Contraintes (%)")
         self.finesse_plot.setLabel("bottom", "Génération")
-        self.curve_max_ld = self.finesse_plot.plot(
-            [], [], pen=pg.mkPen("#22C55E", width=2), name="Finesse Max L/D"
-        )
+        self.curve_max_ld = self.finesse_plot.plot([], [], pen=pg.mkPen("#22C55E", width=2), name="Finesse Max L/D")
         self.curve_feasible_pct = self.finesse_plot.plot(
             [], [], pen=pg.mkPen("#F59E0B", width=2), name="Contraintes OK (%)"
         )
@@ -208,8 +207,7 @@ class OptimizerTab(QWidget):
         self.progress_bar.setValue(0)
         self._set_run_state("RUNNING")
         self.append_log(
-            f"Optimisation NSGA-II démarrée (Pop={self.spin_pop_size.value()}, "
-            f"Gen={self.spin_n_gen.value()}).",
+            f"Optimisation NSGA-II démarrée (Pop={self.spin_pop_size.value()}, Gen={self.spin_n_gen.value()}).",
             level="INFO",
         )
         self.sig_start_requested.emit()
@@ -257,7 +255,9 @@ class OptimizerTab(QWidget):
         output_dir: Path | str | None = None,
     ) -> WorkerRunnable:
         """Launch droneopt.optimizer.run_job on a worker thread with progress polling."""
-        run_root = Path(output_dir) if output_dir is not None else Path("runs") / f"desktop-{time.strftime('%Y%m%d-%H%M%S')}"
+        run_root = (
+            Path(output_dir) if output_dir is not None else Path("runs") / f"desktop-{time.strftime('%Y%m%d-%H%M%S')}"
+        )
         run_root.mkdir(parents=True, exist_ok=True)
         self._active_run_dir = run_root
 
@@ -265,7 +265,7 @@ class OptimizerTab(QWidget):
         job_copy.algo.pop_size = int(self.spin_pop_size.value())
         job_copy.algo.n_gen = int(self.spin_n_gen.value())
 
-        def _worker_fn(log_callback=None) -> str:
+        def _worker_fn(log_callback: Callable[[str], None] | None = None) -> str:
             if log_callback is not None:
                 log_callback(f"[NSGA-II] Dossier run : {run_root}")
             run_job(job_copy, run_root)
@@ -352,8 +352,7 @@ class OptimizerTab(QWidget):
         color = colors.get(level_u, "#94A3B8")
         safe_msg = html.escape(raw)
         self.console_log.append(
-            f'<span style="color:{color}; font-weight:700;">[{level_u}]</span> '
-            f'<span>{safe_msg}</span>'
+            f'<span style="color:{color}; font-weight:700;">[{level_u}]</span> <span>{safe_msg}</span>'
         )
 
     def set_job_config(self, job: JobConfig, metrics: Mapping[str, Any] | None = None) -> None:

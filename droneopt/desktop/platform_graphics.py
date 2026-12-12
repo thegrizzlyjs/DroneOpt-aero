@@ -1,4 +1,5 @@
 """Profilage et configuration graphique multi-OS (macOS Metal, Linux X11/Wayland, Windows WGL)."""
+
 from __future__ import annotations
 
 import os
@@ -160,9 +161,7 @@ def configure_qt_platform_graphics(
             attr = getattr(Qt.ApplicationAttribute, attr_name, None)
             if attr is not None:
                 QApplication.setAttribute(attr, True)
-        QApplication.setHighDpiScaleFactorRoundingPolicy(
-            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-        )
+        QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     return profile
 

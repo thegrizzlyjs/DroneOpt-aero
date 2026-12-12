@@ -1,4 +1,5 @@
 """Tests unitaires Qt6 (pytest-qt) des 5 onglets métier natifs DroneOpt (Sous-Étape 5)."""
+
 from __future__ import annotations
 
 import os
@@ -135,19 +136,42 @@ def test_pareto_cfd_table_population(qtbot) -> None:
     tab.set_job_config(JobConfig())
 
     records = [
-        {"id": "#042", "CL_cruise": 0.450, "CD": 0.0182, "cl_cfd": 0.438, "cd_cfd": 0.0195, "mass_kg": 2.02, "static_margin_pct": 5.2, "status": "CONVERGÉ"},
-        {"id": "#108", "CL_cruise": 0.485, "CD": 0.0191, "cl_cfd": 0.479, "cd_cfd": 0.0201, "mass_kg": 2.08, "static_margin_pct": 4.8, "status": "CONVERGÉ"},
-        {"id": "#015", "CL_cruise": 0.412, "CD": 0.0170, "cl_cfd": 0.398, "cd_cfd": 0.0189, "mass_kg": 1.95, "static_margin_pct": 6.1, "status": "CONVERGÉ"},
+        {
+            "id": "#042",
+            "CL_cruise": 0.450,
+            "CD": 0.0182,
+            "cl_cfd": 0.438,
+            "cd_cfd": 0.0195,
+            "mass_kg": 2.02,
+            "static_margin_pct": 5.2,
+            "status": "CONVERGÉ",
+        },
+        {
+            "id": "#108",
+            "CL_cruise": 0.485,
+            "CD": 0.0191,
+            "cl_cfd": 0.479,
+            "cd_cfd": 0.0201,
+            "mass_kg": 2.08,
+            "static_margin_pct": 4.8,
+            "status": "CONVERGÉ",
+        },
+        {
+            "id": "#015",
+            "CL_cruise": 0.412,
+            "CD": 0.0170,
+            "cl_cfd": 0.398,
+            "cd_cfd": 0.0189,
+            "mass_kg": 1.95,
+            "static_margin_pct": 6.1,
+            "status": "CONVERGÉ",
+        },
     ]
     tab.populate_pareto_results(records)
 
     assert tab.candidates_table.rowCount() == 3
     assert tab.candidates_table.columnCount() == 7
-    assert [
-        hdr.text()
-        for c in range(7)
-        if (hdr := tab.candidates_table.horizontalHeaderItem(c)) is not None
-    ] == [
+    assert [hdr.text() for c in range(7) if (hdr := tab.candidates_table.horizontalHeaderItem(c)) is not None] == [
         "Candidat",
         "CL (VLM)",
         "CD (VLM)",
@@ -170,16 +194,12 @@ def test_pareto_cfd_table_population(qtbot) -> None:
 
     # Tri interactif numérique croissant sur la colonne Δ(L/D) % (colonne 5)
     tab.candidates_table.sortItems(5, Qt.SortOrder.AscendingOrder)
-    ordered_asc = [
-        it.text() for r in range(3) if (it := tab.candidates_table.item(r, 0)) is not None
-    ]
+    ordered_asc = [it.text() for r in range(3) if (it := tab.candidates_table.item(r, 0)) is not None]
     assert ordered_asc == ["#015", "#042", "#108"]
 
     # Tri décroissant sur CL (CFD) (colonne 3)
     tab.candidates_table.sortItems(3, Qt.SortOrder.DescendingOrder)
-    ordered_cl_desc = [
-        it.text() for r in range(3) if (it := tab.candidates_table.item(r, 0)) is not None
-    ]
+    ordered_cl_desc = [it.text() for r in range(3) if (it := tab.candidates_table.item(r, 0)) is not None]
     assert ordered_cl_desc == ["#108", "#042", "#015"]
 
     # Clic sur la première ligne (#108) -> met à jour la fiche et la silhouette

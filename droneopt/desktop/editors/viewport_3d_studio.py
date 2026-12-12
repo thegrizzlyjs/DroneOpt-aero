@@ -1,4 +1,5 @@
 """Viewport 3D omniprésent Studio : modes d'ombrage, T/N-Panels, Gizmo, HUD & Pie Menu."""
+
 from __future__ import annotations
 
 import copy
@@ -6,7 +7,7 @@ import inspect
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pyvista as pv
@@ -21,6 +22,8 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QPen,
+    QResizeEvent,
+    QShowEvent,
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -256,6 +259,7 @@ class OrientationGizmoWidget(QWidget):
         return None
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Highlight the camera axis under the pointer."""
         hit = self._pick_axis_at(event.position())
         if hit != self._hovered_view:
             self._hovered_view = hit
@@ -263,6 +267,7 @@ class OrientationGizmoWidget(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """Select a camera view on left-button release."""
         if event.button() == Qt.MouseButton.LeftButton:
             hit = self._pick_axis_at(event.position())
             if hit is not None:
@@ -272,6 +277,7 @@ class OrientationGizmoWidget(QWidget):
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
+        """Draw the camera axes in logical pixels."""
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -312,6 +318,7 @@ class _ViewportShortcutFilter(QObject):
         self._studio = studio
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Route Studio shortcuts without consuming unrelated Qt events."""
         if event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
             if self._studio._handle_shortcut_key(event):
                 return True
@@ -319,9 +326,10 @@ class _ViewportShortcutFilter(QObject):
             if event.key() == Qt.Key.Key_Z and not event.isAutoRepeat() and self._studio.pie_menu.isVisible():
                 self._studio.pie_menu.keyReleaseEvent(event)
                 return True
-        elif event.type() == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent) and (
-            event.button() == Qt.MouseButton.RightButton
-            and self._studio.active_tool == "ruler"
+        elif (
+            event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(event, QMouseEvent)
+            and (event.button() == Qt.MouseButton.RightButton and self._studio.active_tool == "ruler")
         ):
             self._studio._reset_ruler_on_right_click()
             event.accept()
@@ -373,9 +381,7 @@ def _populate_preview_cfd_fields(mesh: pv.PolyData, v_cruise: float = 18.0) -> N
         mesh.point_data["Velocity_Magnitude"] = vel_mag
         mesh.point_data["|V|"] = vel_mag
     if "Velocity" not in mesh.point_data:
-        vel_vec = np.column_stack(
-            [vel_mag, np.zeros_like(vel_mag), -0.05 * vel_mag * cp_arr]
-        )
+        vel_vec = np.column_stack([vel_mag, np.zeros_like(vel_mag), -0.05 * vel_mag * cp_arr])
         mesh.point_data["Velocity"] = vel_vec
     if "Mach" not in mesh.point_data:
         mesh.point_data["Mach"] = vel_mag / 340.3
@@ -393,12 +399,10 @@ def _naca00xx_xy(airfoil_name: str = "naca0009", n_half: int = 16) -> np.ndarray
     t = fin_thickness_ratio(airfoil_name)
     beta = np.linspace(0.0, math.pi, max(6, int(n_half)))
     x = 0.5 * (1.0 - np.cos(beta))
-    yt = 5.0 * t * (
-        0.2969 * np.sqrt(np.maximum(x, 0.0))
-        - 0.1260 * x
-        - 0.3516 * (x**2)
-        + 0.2843 * (x**3)
-        - 0.1015 * (x**4)
+    yt = (
+        5.0
+        * t
+        * (0.2969 * np.sqrt(np.maximum(x, 0.0)) - 0.1260 * x - 0.3516 * (x**2) + 0.2843 * (x**3) - 0.1015 * (x**4))
     )
     yt = np.maximum(yt, 0.0008 * x)
     x_up = x[::-1]
@@ -422,7 +426,7 @@ def _loft_closed_airfoil_section(pts0: np.ndarray, pts1: np.ndarray) -> pv.PolyD
         faces.extend([3, j, n_sec + j, n_sec + jn, 3, j, n_sec + jn, jn])
         faces.extend([3, i_c0, jn, j])
         faces.extend([3, i_c1, n_sec + j, n_sec + jn])
-    return pv.PolyData(pts, faces).clean()
+    return cast(pv.PolyData, pv.PolyData(pts, faces).clean())
 
 
 def _revolve_profile_mesh(
@@ -460,7 +464,9 @@ def _revolve_profile_mesh(
     if cap_ends:
         i_f = len(pts)
         i_b = len(pts) + 1
-        pts = np.vstack([pts, np.array([[float(x_vals[0]), 0.0, float(z_center)], [float(x_vals[-1]), 0.0, float(z_center)]])])
+        pts = np.vstack(
+            [pts, np.array([[float(x_vals[0]), 0.0, float(z_center)], [float(x_vals[-1]), 0.0, float(z_center)]])]
+        )
         off_last = (n_u - 1) * n_t
         for j in range(n_t):
             jn = (j + 1) % n_t
@@ -473,6 +479,7 @@ def _build_winglet_preview_mesh(
     pf: Any,
     winglets: WingletConfig | None,
     *,
+    wing: pv.PolyData,
     dihedral_deg: float,
 ) -> pv.PolyData | None:
     """Build separate watertight left/right winglet PolyData when winglets are enabled."""
@@ -485,24 +492,21 @@ def _build_winglet_preview_mesh(
     cant_rad = math.radians(float(winglets.cant_angle_deg))
     dy = float(winglets.height_m) / max(math.tan(cant_rad), 1e-4)
     tip_wl_chord = tip_chord * float(winglets.taper_ratio)
-    airfoil_xy = _naca00xx_xy("naca0009", n_half=12)
-
     parts: list[pv.PolyData] = []
     # Vertical/canted winglet sections mapped with normal facing inboard
     cant_from_vert = 90.0 - float(winglets.cant_angle_deg)
     for side in (-1.0, 1.0):
-        p0 = (tip_x_le, side * half_span, tip_z)
+        # Reuse the wing boundary including actual washout, camber and thickness.
+        pts0 = np.asarray(wing.points)[np.isclose(wing.points[:, 1], side * half_span, atol=1e-8)]
+        if len(pts0) < 3:
+            return None
+        section = _naca00xx_xy("naca0009", n_half=len(pts0) // 2 + 1)
+        if len(section) < len(pts0):
+            section = np.vstack((section, [1.0, -section[0, 1]]))
+        section[:, 1] *= -side
         p1 = (tip_x_le, side * (half_span + dy), tip_z + float(winglets.height_m))
-        pts0 = _fin_section_points_3d(
-            airfoil_xy,
-            p0,
-            tip_chord,
-            side=side,
-            cant_deg=cant_from_vert,
-            toe_in_deg=0.0,
-        )
         pts1 = _fin_section_points_3d(
-            airfoil_xy,
+            section,
             p1,
             tip_wl_chord,
             side=side,
@@ -511,7 +515,7 @@ def _build_winglet_preview_mesh(
         )
         parts.append(_loft_closed_airfoil_section(pts0, pts1))
     merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
-    return merged.triangulate() if not merged.is_all_triangles else merged
+    return cast(pv.PolyData | None, merged.triangulate() if not merged.is_all_triangles else merged)
 
 
 def _build_tail_preview_mesh(pf: Any, tail: TailConfig | None) -> pv.PolyData | None:
@@ -528,7 +532,7 @@ def _build_tail_preview_mesh(pf: Any, tail: TailConfig | None) -> pv.PolyData | 
                 res = ext_fn(tail, x_te_root) if "x" in second_name.lower() else ext_fn(tail, pf)
                 if isinstance(res, pv.PolyData) and res.n_cells > 0:
                     return res
-        except Exception:
+        except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
             pass
 
     x_te_root = float(pf.x_le[0]) + float(pf.c[0])
@@ -571,9 +575,7 @@ def _build_fins_preview_mesh(
             x_te_root = float(pf.x_le[0]) + float(pf.c[0])
             avail = max(0.02, float(tail.length_m) - c_root)
             x_fin_le = x_te_root + float(np.clip(fins.x_offset_fraction, 0.0, 1.0)) * avail
-            u_mid = float(
-                np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(tail.length_m), 1e-6), 0.0, 1.0)
-            )
+            u_mid = float(np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(tail.length_m), 1e-6), 0.0, 1.0))
             r_tail = float(tail.radius_profile(np.array([u_mid]))[0])
             if side == 0.0:
                 y_pos = 0.0
@@ -615,7 +617,7 @@ def _build_fins_preview_mesh(
         parts.append(_loft_closed_airfoil_section(pts0, pts1))
 
     merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
-    return merged.triangulate() if not merged.is_all_triangles else merged
+    return cast(pv.PolyData | None, merged.triangulate() if not merged.is_all_triangles else merged)
 
 
 def _build_propeller_split_meshes(
@@ -640,9 +642,8 @@ def _build_propeller_split_meshes(
     z_off = z_tail + float(prop_cfg.z_offset_m)
     n_blades = int(prop_cfg.num_blades)
 
-    l_hub = max(0.018, 0.65 * float(prop_cfg.hub_diameter_m))
-    x_hub0 = x_prop - 0.55 * l_hub
-    x_base = x_hub0 + l_hub
+    x_hub0, x_base = prop_cfg.hub_extent(x_prop, tail)
+    l_hub = x_base - x_hub0
 
     hub_parts: list[pv.PolyData] = [
         pv.Cylinder(
@@ -720,82 +721,8 @@ def _build_jet_preview_mesh(
     """Build 3D preview PolyData for micro-turbine or EDF jet nacelle mounted at rear or tail."""
     if jet is None or not jet.enabled:
         return None
-    ext_fn = getattr(_geometry_3d, "build_jet_preview_mesh", None)
-    if callable(ext_fn):
-        try:
-            sig = inspect.signature(ext_fn)
-            if len(sig.parameters) >= 2:
-                res = ext_fn(jet, pf, tail=tail) if "tail" in sig.parameters else ext_fn(jet, pf)
-                if isinstance(res, pv.PolyData) and res.n_cells > 0:
-                    return res
-        except Exception:
-            pass
-
     x_te_root = float(pf.x_le[0]) + float(pf.c[0])
-    tail_ext = float(tail.length_m) if (tail is not None and tail.enabled) else 0.0
-    tail_z = float(tail.z_offset_m) if (tail is not None and tail.enabled) else 0.0
-    x_exhaust = x_te_root + tail_ext + float(jet.x_offset_m)
-    nac_len = max(0.05, float(jet.nacelle_length_m))
-    x_inlet = x_exhaust - nac_len
-    z_c = tail_z + float(jet.z_offset_m)
-
-    r_in = max(0.010, 0.5 * float(jet.inlet_diameter_m))
-    r_ex = max(0.008, 0.5 * float(jet.exhaust_diameter_m))
-    r_max = max(r_in, r_ex) * (1.20 if jet.subtype == "micro_turbine" else 1.14)
-
-    # Outer cowl + inner duct annular profile revolved cleanly
-    u_out = np.linspace(0.0, 1.0, 14)
-    x_out = x_inlet + u_out * nac_len
-    r_out = np.where(
-        u_out < 0.35,
-        r_in + (r_max - r_in) * np.sin(0.5 * math.pi * u_out / 0.35),
-        r_ex + (r_max - r_ex) * np.cos(0.5 * math.pi * (u_out - 0.35) / 0.65) ** 0.85,
-    )
-    r_out = np.maximum(r_out, 1e-4)
-    wall_t = max(0.003, 0.10 * max(r_in, r_ex))
-    u_in = u_out[::-1]
-    x_in_arr = x_inlet + u_in * nac_len
-    r_in_arr = np.maximum(0.45 * np.minimum(r_in, r_ex), r_in + (r_ex - r_in) * u_in - 0.25 * wall_t)
-    x_prof = np.concatenate([x_out, x_in_arr, [x_out[0]]])
-    r_prof = np.concatenate([r_out, r_in_arr, [r_out[0]]])
-    shroud = _revolve_profile_mesh(x_prof, r_prof, z_center=z_c, n_theta=24, cap_ends=False)
-
-    parts: list[pv.PolyData] = [shroud]
-    # Center spinner / nozzle plug differentiating micro-turbine vs EDF visually
-    plug_len = 0.24 * nac_len if jet.subtype == "micro_turbine" else 0.14 * nac_len
-    r_plug = 0.42 * min(r_in, r_ex)
-    x_core = np.array([
-        x_inlet + 0.04 * nac_len,
-        x_inlet + 0.18 * nac_len,
-        x_exhaust - 0.12 * nac_len,
-        x_exhaust + plug_len,
-    ])
-    r_core = np.array([0.001, r_plug, r_plug * 0.90, 0.001])
-    parts.append(_revolve_profile_mesh(x_core, r_core, z_center=z_c, n_theta=18, cap_ends=True))
-
-    # Vertical mounting pylon if jet is offset vertically from the centerline/tail
-    if abs(float(jet.z_offset_m)) > 0.015:
-        z_anchor = tail_z if (tail is not None and tail.enabled) else 0.0
-        z_mid = 0.5 * (z_c + z_anchor)
-        h_pylon = max(0.012, abs(z_c - z_anchor))
-        pylon = pv.Cube(
-            center=(x_inlet + 0.45 * nac_len, 0.0, z_mid),
-            x_length=0.45 * nac_len,
-            y_length=max(0.008, 0.22 * r_in),
-            z_length=h_pylon,
-        ).triangulate()
-        parts.append(pylon)
-
-    merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
-    if not merged.is_all_triangles:
-        merged = merged.triangulate()
-    if abs(float(jet.thrust_tilt_deg)) > 1e-9:
-        merged = merged.rotate_y(
-            -float(jet.thrust_tilt_deg),
-            point=(x_inlet + 0.5 * nac_len, 0.0, z_c),
-            inplace=False,
-        )
-    return merged
+    return _geometry_3d.build_jet_preview_mesh(jet, x_te_root, tail=tail)
 
 
 _TOOL_ALIASES: dict[str, str] = {
@@ -1109,9 +1036,7 @@ class AerodynamicViewportStudio(QWidget):
         self.n_panel = QFrame(self)
         self.n_panel.setObjectName("StudioNPanel")
         self.n_panel.setFixedWidth(220)
-        self.n_panel.setStyleSheet(
-            "QFrame#StudioNPanel { background-color: #2A2A2A; border-left: 1px solid #222222; }"
-        )
+        self.n_panel.setStyleSheet("QFrame#StudioNPanel { background-color: #2A2A2A; border-left: 1px solid #222222; }")
         n_outer = QVBoxLayout(self.n_panel)
         n_outer.setContentsMargins(6, 6, 6, 6)
         n_outer.setSpacing(6)
@@ -1121,6 +1046,7 @@ class AerodynamicViewportStudio(QWidget):
         n_outer.addWidget(hdr)
 
         scroll = QScrollArea(self.n_panel)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll_body = QWidget(scroll)
@@ -1231,14 +1157,14 @@ class AerodynamicViewportStudio(QWidget):
 
         try:
             self.plotter.add_axes(interactive=not self.viewport_3d.is_offscreen)
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, KeyError):
             pass
         try:
             if self._metric_grid_visible:
                 self.plotter.show_grid(color="#3A3A3A")
             elif hasattr(self.plotter, "remove_bounds_axes"):
                 self.plotter.remove_bounds_axes()
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, KeyError):
             pass
 
         # Éclairage studio 3 points (Key frontal fort, Fill latéral doux, Rim rétro-rasant)
@@ -1251,7 +1177,7 @@ class AerodynamicViewportStudio(QWidget):
             self.studio_lights = [key_light, fill_light, rim_light]
             for light in self.studio_lights:
                 self.plotter.add_light(light)
-        except Exception:
+        except (RuntimeError, ValueError, AttributeError, KeyError):
             pass
 
     def _build_internal_structure_meshes(self, design: Any, pf: Any) -> dict[str, pv.PolyData]:
@@ -1283,9 +1209,7 @@ class AerodynamicViewportStudio(QWidget):
         c_s = float(np.interp(y_servo, y_arr, c_arr))
         x_servo = x_le_s + 0.68 * c_s
         servo_parts = [
-            pv.Box(
-                bounds=(x_servo - 0.012, x_servo + 0.012, sy - 0.016, sy + 0.016, -0.007, 0.007)
-            ).triangulate()
+            pv.Box(bounds=(x_servo - 0.012, x_servo + 0.012, sy - 0.016, sy + 0.016, -0.007, 0.007)).triangulate()
             for sy in (-y_servo, y_servo)
         ]
         servos_mesh = pv.merge(servo_parts, merge_points=False).extract_surface(algorithm="dataset_surface")
@@ -1321,7 +1245,7 @@ class AerodynamicViewportStudio(QWidget):
     def _build_internal_spars_polydata(self, design: Any, pf: Any) -> pv.PolyData:
         """Construct merged internal carbon spars, servos, battery, and propulsion motor polydata."""
         parts = list(self._build_internal_structure_meshes(design, pf).values())
-        return pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
+        return cast(pv.PolyData, pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface"))
 
     def set_job_config(
         self,
@@ -1444,11 +1368,7 @@ class AerodynamicViewportStudio(QWidget):
         if not isinstance(params, Mapping):
             raise TypeError(f"params doit être un Mapping/dict, reçu {type(params).__name__}")
         vec = self._extract_candidate_vector(params)
-        extra_metrics = {
-            k: params[k]
-            for k in _METRIC_KEYS
-            if k in params and _to_finite(params[k]) is not None
-        }
+        extra_metrics = {k: params[k] for k in _METRIC_KEYS if k in params and _to_finite(params[k]) is not None}
         self.update_from_vector(vec, metrics=extra_metrics or None)
 
     def _compute_mass_and_cg_compat(self, pf: Any) -> tuple[float, float, float]:
@@ -1486,9 +1406,7 @@ class AerodynamicViewportStudio(QWidget):
             x_fuel = float(pf.x_le[0]) + 0.45 * float(pf.c[0])
             m_add = m_dry + m_fuel
             if m_add > 0.0 and total_mass + m_add > 0.0:
-                x_cg = (
-                    total_mass * x_cg + m_dry * float(jet_mp["x_jet_m"]) + m_fuel * x_fuel
-                ) / (total_mass + m_add)
+                x_cg = (total_mass * x_cg + m_dry * float(jet_mp["x_jet_m"]) + m_fuel * x_fuel) / (total_mass + m_add)
                 z_cg = (total_mass * z_cg + m_dry * float(jet_mp["z_jet_m"])) / (total_mass + m_add)
                 total_mass += m_add
 
@@ -1520,7 +1438,7 @@ class AerodynamicViewportStudio(QWidget):
         vec = np.asarray(vector, dtype=float)
         design = decode(vec, self._job.param_mode, self._job.mission)
         pf = planform(design)
-        if self._job.mass_breakdown.uses_detailed_inventory:
+        if self._job.mass_breakdown.uses_detailed_inventory or self._job.mission.edf_spacing_m:
             balance = compute_mass_and_cg(pf, self._job)
             total_mass = balance.total_mass
             x_cg_val, y_cg_val, z_cg_val = balance.x_cg, balance.y_cg, balance.z_cg
@@ -1541,7 +1459,7 @@ class AerodynamicViewportStudio(QWidget):
             fins=None,
             propeller=None,
         )
-        winglets_mesh = _build_winglet_preview_mesh(pf, self._job.winglets, dihedral_deg=dihedral)
+        winglets_mesh = _build_winglet_preview_mesh(pf, self._job.winglets, wing=wing_mesh, dihedral_deg=dihedral)
         tail = self._job.tail
         tail_parts = (
             build_afterbody_preview_parts(tail, float(pf.x_le[0] + pf.c[0]))
@@ -1740,7 +1658,7 @@ class AerodynamicViewportStudio(QWidget):
 
         x_cg_raw = _to_finite(metrics.get("x_cg_m"))
         y_cg, z_cg = 0.0, self.cg_position[2]
-        if self._job.mass_breakdown.uses_detailed_inventory:
+        if self._job.mass_breakdown.uses_detailed_inventory or self._job.mission.edf_spacing_m:
             x_cg_raw = _to_finite(metrics.get("physical_cg_x_m"))
             y_cg, z_cg = self.cg_position[1:]
         x_np_raw = _to_finite(metrics.get("x_np_m"))
@@ -1783,9 +1701,7 @@ class AerodynamicViewportStudio(QWidget):
             )
             changed_scene = True
 
-        if vlm_panels and all(
-            k in vlm_panels for k in ("front_left", "front_right", "back_right", "back_left")
-        ):
+        if vlm_panels and all(k in vlm_panels for k in ("front_left", "front_right", "back_right", "back_left")):
             fl = np.asarray(vlm_panels["front_left"], dtype=float)
             fr = np.asarray(vlm_panels["front_right"], dtype=float)
             br = np.asarray(vlm_panels["back_right"], dtype=float)
@@ -1839,7 +1755,7 @@ class AerodynamicViewportStudio(QWidget):
         if self.plotter is not None:
             try:
                 self.plotter.remove_actor("flow_surface")
-            except Exception:
+            except (RuntimeError, ValueError, AttributeError, KeyError):
                 pass
         self.last_cfd_info = dict(info)
         self.last_cfd_path = str(vtu_path)
@@ -1897,8 +1813,10 @@ class AerodynamicViewportStudio(QWidget):
             angle = np.radians(prop.thrust_tilt_deg)
             mesh = pv.Disc(
                 center=(placement["x_prop_m"], 0, placement["z_offset_m"]),
-                inner=prop.hub_diameter_m / 2, outer=prop.diameter_m / 2,
-                normal=(float(np.cos(angle)), 0, float(np.sin(angle))), c_res=64,
+                inner=prop.hub_diameter_m / 2,
+                outer=prop.diameter_m / 2,
+                normal=(float(np.cos(angle)), 0, float(np.sin(angle))),
+                c_res=64,
             )
             key, color = "actuator_disk", "#70A8E8"
         elif mode == "jet" and self._job.jet.subtype == "edf":
@@ -1906,16 +1824,26 @@ class AerodynamicViewportStudio(QWidget):
             placement = jet.mass_properties(pf, tail=self._job.tail)
             center = (placement["x_jet_m"], 0, placement["z_jet_m"])
             mesh = pv.Cylinder(
-                center=center, direction=(1, 0, 0),
-                radius=0.45 * jet.inlet_diameter_m, height=0.65 * jet.nacelle_length_m,
+                center=center,
+                direction=(1, 0, 0),
+                radius=0.45 * jet.inlet_diameter_m,
+                height=0.65 * jet.nacelle_length_m,
             )
             mesh.rotate_y(-jet.thrust_tilt_deg, point=center, inplace=True)
+            if jet.pair_spacing_m:
+                left, right = jet.lateral_centers
+                mesh = mesh.translate((0, left, 0), inplace=False).merge(mesh.translate((0, right, 0), inplace=False))
             key, color = "engine_envelope", "#E87D0D"
         else:
             return
         self._propulsion_overlays[key] = self.plotter.add_mesh(
-            mesh, name=f"studio_{key}", color=color, opacity=0.4,
-            pickable=False, reset_camera=False, render=False,
+            mesh,
+            name=f"studio_{key}",
+            color=color,
+            opacity=0.4,
+            pickable=False,
+            reset_camera=False,
+            render=False,
         )
 
     def set_import_ghost(self, enabled: bool, payload: object) -> None:
@@ -1925,9 +1853,13 @@ class AerodynamicViewportStudio(QWidget):
         self._safe_remove_actor("studio_import_ghost")
         if enabled and isinstance(payload, dict) and isinstance(mesh := payload.get("mesh"), pv.PolyData):
             self.plotter.add_mesh(
-                mesh, name="studio_import_ghost",
+                mesh,
+                name="studio_import_ghost",
                 color="#E87D0D" if payload.get("warning") else "#4772B3",
-                opacity=0.35, pickable=False, reset_camera=False, render=False,
+                opacity=0.35,
+                pickable=False,
+                reset_camera=False,
+                render=False,
             )
         self._apply_import_ghost_shading()
         self._apply_outliner_overrides()
@@ -2021,11 +1953,7 @@ class AerodynamicViewportStudio(QWidget):
         if self._preview_flow_volume is None:
             v_inf = float(getattr(self._job.mission, "v_cruise", 16.0) or 16.0)
             alpha_deg = float(getattr(self._job.mission, "alpha_deg", 3.0) or 3.0)
-            vlm_span = (
-                self._last_vlm_metrics.get("spanwise")
-                if isinstance(self._last_vlm_metrics, Mapping)
-                else None
-            )
+            vlm_span = self._last_vlm_metrics.get("spanwise") if isinstance(self._last_vlm_metrics, Mapping) else None
             self._preview_flow_volume = _build_preview_flow_volume(
                 surf,
                 v_cruise=v_inf,
@@ -2056,11 +1984,17 @@ class AerodynamicViewportStudio(QWidget):
 
         ax = str(axis).strip().upper()
         if ax == "Y":
-            plane = pv.Plane(center=(cx, float(pos_m), cz), direction=(0, 1, 0), i_size=dz, j_size=dx, i_resolution=1, j_resolution=1)
+            plane = pv.Plane(
+                center=(cx, float(pos_m), cz), direction=(0, 1, 0), i_size=dz, j_size=dx, i_resolution=1, j_resolution=1
+            )
         elif ax == "Z":
-            plane = pv.Plane(center=(cx, cy, float(pos_m)), direction=(0, 0, 1), i_size=dx, j_size=dy, i_resolution=1, j_resolution=1)
+            plane = pv.Plane(
+                center=(cx, cy, float(pos_m)), direction=(0, 0, 1), i_size=dx, j_size=dy, i_resolution=1, j_resolution=1
+            )
         else:
-            plane = pv.Plane(center=(float(pos_m), cy, cz), direction=(1, 0, 0), i_size=dz, j_size=dy, i_resolution=1, j_resolution=1)
+            plane = pv.Plane(
+                center=(float(pos_m), cy, cz), direction=(1, 0, 0), i_size=dz, j_size=dy, i_resolution=1, j_resolution=1
+            )
 
         self.slice_plane_actor = self.plotter.add_mesh(
             plane,
@@ -2159,9 +2093,7 @@ class AerodynamicViewportStudio(QWidget):
     def _reset_ruler_on_right_click(self) -> None:
         """Reset active ruler measurement on right-click while keeping the ruler tool armed."""
         self.clear_ruler()
-        self.hud_overlay.set_probe_text(
-            "Règle 3D : mesure réinitialisée — cliquez P1 (Échap pour quitter)"
-        )
+        self.hud_overlay.set_probe_text("Règle 3D : mesure réinitialisée — cliquez P1 (Échap pour quitter)")
 
     def clear_tool_overlays(self, *, keep_tool: str | None = None) -> None:
         """Cleanly remove/hide VTK overlays for all T-Panel tools other than keep_tool."""
@@ -2192,7 +2124,7 @@ class AerodynamicViewportStudio(QWidget):
                 elif hasattr(self.plotter, "remove_bounds_axes"):
                     self.plotter.remove_bounds_axes()
                 self.plotter.render()
-            except Exception:
+            except (RuntimeError, ValueError, AttributeError, KeyError):
                 pass
         return self._metric_grid_visible
 
@@ -2204,9 +2136,7 @@ class AerodynamicViewportStudio(QWidget):
         if self.viewport_3d.mesh_volume is None and self.viewport_3d.mesh_surface is not None:
             self.viewport_3d.mesh_volume = self.viewport_3d.mesh_surface
         bounds = self._active_scene_bounds()
-        if bounds is None or (
-            self.viewport_3d.mesh_volume is None and self.viewport_3d.mesh_surface is None
-        ):
+        if bounds is None or (self.viewport_3d.mesh_volume is None and self.viewport_3d.mesh_surface is None):
             return None
         ax = str(axis).strip().upper()
         if ax not in {"X", "Y", "Z"}:
@@ -2263,11 +2193,7 @@ class AerodynamicViewportStudio(QWidget):
 
         y_vals = seed_points[:, 1]
         half_span = max(0.1, 0.5 * float(span_y))
-        vlm_span = (
-            self._last_vlm_metrics.get("spanwise")
-            if isinstance(self._last_vlm_metrics, Mapping)
-            else None
-        )
+        vlm_span = self._last_vlm_metrics.get("spanwise") if isinstance(self._last_vlm_metrics, Mapping) else None
         v_inf = max(5.0, float(getattr(self._job.mission, "v_cruise", 16.0) or 16.0))
         alpha_rad = math.radians(float(getattr(self._job.mission, "alpha_deg", 3.0) or 3.0))
 
@@ -2397,9 +2323,7 @@ class AerodynamicViewportStudio(QWidget):
 
         has_vlm = isinstance(self._last_vlm_metrics, Mapping) and bool(self._last_vlm_metrics.get("spanwise"))
         source_tag = "CFD 3D" if has_3d_cfd else ("VLM + flux" if has_vlm else "flux aperçu")
-        self.hud_overlay.set_probe_text(
-            f"Peigne ({source_tag}) : {seeds} lignes | X={x_val:.2f} m, Z={z_val:.2f} m"
-        )
+        self.hud_overlay.set_probe_text(f"Peigne ({source_tag}) : {seeds} lignes | X={x_val:.2f} m, Z={z_val:.2f} m")
         return tubes
 
     def trigger_streamlines(self, n_seeds: int = 24, visible: bool = True) -> Any:
@@ -2645,10 +2569,8 @@ class AerodynamicViewportStudio(QWidget):
         ]
         if self.main_surface_actor is not None and self.plotter is not None:
             if norm == "Wireframe":
-                try:
+                if self.plotter.scalar_bars:
                     self.plotter.remove_scalar_bar()
-                except Exception:
-                    pass
                 for _pk, _aa, _an, _col, _mk, comp_actor in component_actors:
                     if comp_actor is None:
                         continue
@@ -2660,10 +2582,8 @@ class AerodynamicViewportStudio(QWidget):
                 self._set_internal_structure_visibility(False)
 
             elif norm == "Solid Clay":
-                try:
+                if self.plotter.scalar_bars:
                     self.plotter.remove_scalar_bar()
-                except Exception:
-                    pass
                 for part_key, _aa, _an, default_col, _mk, comp_actor in component_actors:
                     if comp_actor is None:
                         continue
@@ -2680,10 +2600,8 @@ class AerodynamicViewportStudio(QWidget):
                 self._set_internal_structure_visibility(False)
 
             elif norm == "X-Ray":
-                try:
+                if self.plotter.scalar_bars:
                     self.plotter.remove_scalar_bar()
-                except Exception:
-                    pass
                 for _pk, _aa, _an, _col, _mk, comp_actor in component_actors:
                     if comp_actor is None:
                         continue
@@ -2798,9 +2716,7 @@ class AerodynamicViewportStudio(QWidget):
         if key == "probe":
             self.viewport_3d.point_pick_callback = None
             self.viewport_3d.enable_point_probe(True)
-            self.hud_overlay.set_probe_text(
-                "Sonde ponctuelle : cliquez sur le modèle (Cp, |V|, δ)"
-            )
+            self.hud_overlay.set_probe_text("Sonde ponctuelle : cliquez sur le modèle (Cp, |V|, δ)")
         elif key == "slice":
             self.viewport_3d.enable_point_probe(False)
             self._sync_tool_slider_bounds()
@@ -2848,8 +2764,7 @@ class AerodynamicViewportStudio(QWidget):
     ) -> Any:
         """Advance CFD tracer particles along active (or auto-seeded) SU2/wake streamlines."""
         if (
-            self.viewport_3d.current_streamlines_raw is None
-            or self.viewport_3d.current_streamlines_raw.n_cells == 0
+            self.viewport_3d.current_streamlines_raw is None or self.viewport_3d.current_streamlines_raw.n_cells == 0
         ) and self.viewport_3d.mesh_volume is not None:
             bounds = self._active_scene_bounds()
             if bounds is not None:
@@ -2876,9 +2791,7 @@ class AerodynamicViewportStudio(QWidget):
     def _on_ruler_point_picked(self, xyz: tuple[float, float, float] | None) -> float | None:
         """Handle interactive 3D viewport clicks while the 3D Metric Ruler tool is active."""
         if xyz is None:
-            self.hud_overlay.set_probe_text(
-                "Règle 3D : clic hors géométrie — cliquez sur le modèle"
-            )
+            self.hud_overlay.set_probe_text("Règle 3D : clic hors géométrie — cliquez sur le modèle")
             return None
         return self.add_ruler_point(xyz)
 
@@ -3055,20 +2968,25 @@ class AerodynamicViewportStudio(QWidget):
                     )
                     if a_lbl is not None:
                         actors.append(a_lbl)
-                except Exception:
+                except (
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                    IndexError,
+                    OSError,
+                    ImportError,
+                ):
                     pass
             self.ruler_actors = actors
             self.plotter.render()
 
-        hud_msg = (
-            f"Règle 3D : {dist:.3f} m ({dist * 1e3:.1f} mm) | "
-            f"Δ=({dx:.3f}, {dy:.3f}, {dz:.3f}) m"
-        )
+        hud_msg = f"Règle 3D : {dist:.3f} m ({dist * 1e3:.1f} mm) | Δ=({dx:.3f}, {dy:.3f}, {dz:.3f}) m"
         self.hud_overlay.set_probe_text(hud_msg)
         if hasattr(self, "lbl_ruler_readout"):
             self.lbl_ruler_readout.setText(
-                f"Distance : {dist:.3f} m ({dist * 1e3:.1f} mm)\n"
-                f"ΔX={dx:.3f} ΔY={dy:.3f} ΔZ={dz:.3f} m"
+                f"Distance : {dist:.3f} m ({dist * 1e3:.1f} mm)\nΔX={dx:.3f} ΔY={dy:.3f} ΔZ={dz:.3f} m"
             )
         self.rulerMeasured.emit(dist)
         return dist
@@ -3089,7 +3007,7 @@ class AerodynamicViewportStudio(QWidget):
         re_x = max(1e3, v_inf * x_run / nu_air)
         if re_x < 5e5:
             return float(5.0 * x_run / math.sqrt(re_x))
-        return float(0.37 * x_run / (re_x ** 0.2))
+        return float(0.37 * x_run / (re_x**0.2))
 
     def probe_point(self, xyz: tuple[float, float, float]) -> dict[str, Any] | None:
         """Probe local aerodynamic fields (Cp, |V|, P, boundary layer delta) at 3D coordinates."""
@@ -3119,7 +3037,7 @@ class AerodynamicViewportStudio(QWidget):
                     dcp_arr = np.asarray(panels.get("delta_cp", []), dtype=float).ravel()
                     if idx < dcp_arr.size and math.isfinite(float(dcp_arr[idx])):
                         vlm_dcp = float(dcp_arr[idx])
-            except Exception:
+            except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
                 pass
 
         if isinstance(self._last_vlm_metrics, Mapping):
@@ -3132,7 +3050,16 @@ class AerodynamicViewportStudio(QWidget):
                         val = float(np.interp(abs(float(xyz[1])), np.abs(y_sp), cl_sp))
                         if math.isfinite(val):
                             vlm_cl = val
-                except Exception:
+                except (
+                    RuntimeError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                    KeyError,
+                    IndexError,
+                    OSError,
+                    ImportError,
+                ):
                     pass
         return (vlm_dcp, vlm_cl)
 
@@ -3260,9 +3187,7 @@ class AerodynamicViewportStudio(QWidget):
         if self.plotter is not None:
             pos = self.plotter.camera.position
             pos_str = f"\nPos: ({float(pos[0]):+.2f}, {float(pos[1]):+.2f}, {float(pos[2]):+.2f})"
-        self.lbl_cam_matrix.setText(
-            f"Dir: ({direction[0]:+.2f}, {direction[1]:+.2f}, {direction[2]:+.2f}){pos_str}"
-        )
+        self.lbl_cam_matrix.setText(f"Dir: ({direction[0]:+.2f}, {direction[1]:+.2f}, {direction[2]:+.2f}){pos_str}")
 
     def _on_focal_changed(self, focal_mm: float) -> None:
         if self._syncing_camera_sliders:
@@ -3439,11 +3364,13 @@ class AerodynamicViewportStudio(QWidget):
         self.gizmo.move(gx, margin)
         self.gizmo.raise_()
 
-    def resizeEvent(self, event) -> None:  # type: ignore[override]
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Anchor the HUD after a viewport resize."""
         super().resizeEvent(event)
         self._reposition_overlays()
 
-    def showEvent(self, event) -> None:  # type: ignore[override]
+    def showEvent(self, event: QShowEvent) -> None:
+        """Position the HUD when the viewport becomes visible."""
         super().showEvent(event)
         self._reposition_overlays()
 

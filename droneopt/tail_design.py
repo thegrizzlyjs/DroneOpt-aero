@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal, cast, get_args
 
 import numpy as np
 from scipy.special import beta
@@ -67,6 +67,7 @@ class AfterbodyTailConfig:
     root_superellipse_n: float = 2.0
     exit_superellipse_n: float = 2.0
     notch_depth_m: float = 0.0
+    forebody_length_m: float = 0.68
     boom_length_m: float = 0.55
     boom_diameter_m: float = 0.028
     boom_spacing_m: float = 0.36
@@ -93,6 +94,7 @@ class AfterbodyTailConfig:
             self.root_height_m,
             self.base_width_m,
             self.base_height_m,
+            self.forebody_length_m,
             self.boom_length_m,
             self.boom_diameter_m,
             self.boom_spacing_m,
@@ -131,7 +133,7 @@ class AfterbodyTailConfig:
         """Return the analytical area of each superellipse."""
         a, b = self.axes(u)
         n = self.root_superellipse_n + u * (self.exit_superellipse_n - self.root_superellipse_n)
-        return 4 * a * b * beta(1 / n, 1 + 1 / n) / n
+        return cast(np.ndarray, 4 * a * b * beta(1 / n, 1 + 1 / n) / n)
 
     def rings(self) -> np.ndarray:
         """Sample the lateral surface in local coordinates."""
@@ -144,6 +146,20 @@ class AfterbodyTailConfig:
         x = self.length_m * u[:, None] + np.zeros_like(y)
         z = b[:, None] * np.sign(s) * abs(s) ** (2 / n[:, None]) + x * np.tan(np.radians(self.upsweep_deg))
         return np.stack((x, y, z), axis=-1)
+
+    @property
+    def boom_overlap_m(self) -> float:
+        """Distance upstream of the root trailing edge covered by each fairing."""
+        return min(0.18, self.forebody_length_m * 0.4)
+
+    def forebody(self) -> np.ndarray:
+        """Continue the rear shell forward with a rounded nose and a full wing saddle."""
+        angle = np.linspace(0.01, np.pi / 2, max(8, self.n_longitudinal // 2))
+        u = 1 - np.cos(angle)
+        rings = np.repeat(self.rings()[:1], len(u), axis=0)
+        rings[:, :, 0] = self.forebody_length_m * (u[:, None] - 1)
+        rings[:, :, 1:] *= (np.sin(angle) * (1 + 0.65 * (1 - u) ** 2))[:, None, None]
+        return rings
 
     def panels(self) -> list[tuple[np.ndarray, np.ndarray]]:
         """Return panel root and tip leading edges in local aircraft coordinates."""
@@ -166,7 +182,7 @@ class AfterbodyTailConfig:
                 else:
                     panels.append(((x, 0, 0), (x, sign * dy, dz)))
             else:
-                z = height if kind == "t_tail" else 0
+                z = height if kind == "t_tail" else 0.82 * height if kind == "h_tail" else 0
                 panels.append(((x, 0, z), (x, sign * max(half, spacing if kind == "h_tail" else 0), z)))
                 if kind == "h_tail":
                     panels.append(((x, sign * spacing, 0), (x, sign * spacing, height)))
@@ -177,6 +193,9 @@ class AfterbodyTailConfig:
     def components(self) -> list[np.ndarray]:
         """Build station rings for the central body, booms and tail panels."""
         parts = [self.rings()]
+        twin = self.architecture == "twin_boom"
+        if twin:
+            parts[0] = np.concatenate((self.forebody()[:-1], parts[0]))
         theta = np.arange(self.n_circumferential) * 2 * np.pi / self.n_circumferential
         centers = {"single_boom": [0.0], "twin_boom": [-self.boom_spacing_m / 2, self.boom_spacing_m / 2]}
         for y in centers.get(self.architecture, []):
@@ -187,12 +206,35 @@ class AfterbodyTailConfig:
                     self.boom_diameter_m / 2 * np.sin(theta),
                 )
             )
-            parts.append(np.stack((ring, ring + np.array([self.boom_length_m, 0, 0]))))
+            if twin:
+                # Round the forward fairings into the wing and taper the two tubes aft.
+                stations = [
+                    *(-self.boom_overlap_m * np.array([1, 17 / 18, 14 / 18, 0.5])),
+                    0,
+                    0.2 * self.boom_length_m,
+                    self.boom_length_m,
+                ]
+                loft = np.repeat(ring[None], len(stations), axis=0)
+                loft[:, :, 0] = np.asarray(stations)[:, None]
+                scale = np.array([0.05, 0.76, 1.22, 1.34, 1.12, 1, 0.77])
+                loft[:, :, 1] = y + (loft[:, :, 1] - y) * scale[:, None]
+                loft[:, :, 2] *= scale[:, None]
+                parts.append(loft)
+            else:
+                parts.append(np.stack((ring, ring + np.array([self.boom_length_m, 0, 0]))))
         for root, tip in self.panels():
             axis = tip - root
             normal = np.cross([1.0, 0, 0], axis) / np.linalg.norm(axis)
             shape = np.outer((1 - np.cos(theta)) / 2, [1.0, 0, 0]) + np.outer(0.05 * np.sin(theta), normal)
-            parts.append(np.stack((root + self.panel_chord_m * shape, tip + 0.75 * self.panel_chord_m * shape)))
+            if twin:
+                # A symmetric section with maximum thickness ahead of mid-chord.
+                shape += np.outer(0.018 * np.sin(theta) * np.cos(theta), normal)
+            panel = np.stack((root + self.panel_chord_m * shape, tip + 0.75 * self.panel_chord_m * shape))
+            if self.empennage_type == "h_tail" and axis[1] > 0:
+                # Share the centre section instead of capping both halves at y=0.
+                parts[3] = np.concatenate((parts[3][1:2, (-np.arange(len(theta))) % len(theta)], panel))
+            else:
+                parts.append(panel)
         return parts
 
     def warnings(self) -> list[str]:
@@ -212,6 +254,13 @@ class AfterbodyTailConfig:
         u = np.linspace(0, 1, self.n_longitudinal)
         increments = 2 * np.diff(self.areas(u)) / area
         arms = x_root - x_ref + 0.5 * (u[1:] + u[:-1]) * self.length_m
+        if self.architecture == "twin_boom":
+            nose = self.forebody()
+            radii = np.ptp(nose[:, :, 1], axis=1) / self.root_width_m
+            sections = self.areas(np.array([0.0]))[0] * radii**2
+            increments = np.r_[2 * np.diff(sections) / area, increments]
+            stations = nose[:, 0, 0]
+            arms = np.r_[x_root - x_ref + (stations[1:] + stations[:-1]) / 2, arms]
         moment = float(np.dot(arms, increments))
         return float(increments.sum()), -moment / chord, moment / span
 

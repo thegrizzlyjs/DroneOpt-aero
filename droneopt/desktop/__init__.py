@@ -1,4 +1,5 @@
 """Package de l'interface desktop native PySide6 / PyVistaQt / PyQtGraph de droneopt."""
+
 from __future__ import annotations
 
 from .main_window import DRONE_PRESETS, DroneOptMainWindow, KpiBadgeWidget

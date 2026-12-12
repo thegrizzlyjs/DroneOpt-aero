@@ -1,4 +1,5 @@
 """Tests unitaires et d'intégration pour télémétrie CPU/RAM, outils T-Panel et correctifs SU2_CFD."""
+
 from __future__ import annotations
 
 import math
@@ -72,8 +73,7 @@ def _write_minimal_valid_su2(path: Path, *, include_actdisk: bool = False) -> Pa
         "1.0 0.0 0.0 1\n"
         "0.0 1.0 0.0 2\n"
         "0.0 0.0 1.0 3\n"
-        f"NMARK= {len(markers)}\n"
-        + "".join(markers)
+        f"NMARK= {len(markers)}\n" + "".join(markers)
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -110,8 +110,22 @@ def test_system_telemetry_sampler_and_realtime_timer_lifecycle(qtbot, monkeypatc
         # Simuler une variation en temps réel (ex. pic CPU/RAM pendant NSGA-II / SU2_CFD)
         ticks = iter(
             [
-                {"cpu_pct": 12.0, "ram_used_gb": 8.0, "ram_total_gb": 32.0, "proc_rss_gb": 0.4, "text": "CPU: 12%  RAM: 8.0/32G", "tooltip": "tick 1"},
-                {"cpu_pct": 87.0, "ram_used_gb": 11.4, "ram_total_gb": 32.0, "proc_rss_gb": 0.6, "text": "CPU: 87%  RAM: 11.4/32G", "tooltip": "tick 2"},
+                {
+                    "cpu_pct": 12.0,
+                    "ram_used_gb": 8.0,
+                    "ram_total_gb": 32.0,
+                    "proc_rss_gb": 0.4,
+                    "text": "CPU: 12%  RAM: 8.0/32G",
+                    "tooltip": "tick 1",
+                },
+                {
+                    "cpu_pct": 87.0,
+                    "ram_used_gb": 11.4,
+                    "ram_total_gb": 32.0,
+                    "proc_rss_gb": 0.6,
+                    "text": "CPU: 87%  RAM: 11.4/32G",
+                    "tooltip": "tick 2",
+                },
             ]
         )
         observed: list[str] = []
@@ -120,7 +134,14 @@ def test_system_telemetry_sampler_and_realtime_timer_lifecycle(qtbot, monkeypatc
             """Return deterministic sequential telemetry ticks for timer verification."""
             snap = next(
                 ticks,
-                {"cpu_pct": 87.0, "ram_used_gb": 11.4, "ram_total_gb": 32.0, "proc_rss_gb": 0.6, "text": "CPU: 87%  RAM: 11.4/32G", "tooltip": "tick 2"},
+                {
+                    "cpu_pct": 87.0,
+                    "ram_used_gb": 11.4,
+                    "ram_total_gb": 32.0,
+                    "proc_rss_gb": 0.6,
+                    "text": "CPU: 87%  RAM: 11.4/32G",
+                    "tooltip": "tick 2",
+                },
             )
             observed.append(str(snap["text"]))
             return snap
@@ -347,9 +368,7 @@ def test_su2_config_uses_nts_ducros_with_actuator_disk_and_fd_without() -> None:
     assert "MARKER_ACTDISK=" not in cfg_clean
 
     prop = PropellerConfig(enabled=True, diameter_m=0.254, hub_diameter_m=0.035)
-    cfg_prop = _render_su2_config(
-        cfg, bc, s_ref=0.32, c_ref=0.25, x_cg_m=0.18, propeller=prop, cd_vlm=0.025
-    )
+    cfg_prop = _render_su2_config(cfg, bc, s_ref=0.32, c_ref=0.25, x_cg_m=0.18, propeller=prop, cd_vlm=0.025)
     assert "ROE_LOW_DISSIPATION= NTS_DUCROS" in cfg_prop
     assert "ROE_LOW_DISSIPATION= FD" not in cfg_prop
     assert "MARKER_ACTDISK=" in cfg_prop

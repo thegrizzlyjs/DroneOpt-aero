@@ -1,4 +1,5 @@
 """Onglet 3 : Nuage de Pareto interactif, silhouette géométrique et audit CFD SU2."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -6,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pyqtgraph as pg  # type: ignore[import-untyped]
+import pyqtgraph as pg
 from PySide6.QtCore import Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
     QComboBox,
@@ -56,12 +57,7 @@ def compute_delta_ld_pct(
     """Compute exact relative efficiency delta ((L/D)_CFD - (L/D)_VLM) / (L/D)_VLM * 100."""
     if cl_cfd is None or cd_cfd is None:
         return None
-    if not (
-        np.isfinite(cl_vlm)
-        and np.isfinite(cd_vlm)
-        and np.isfinite(cl_cfd)
-        and np.isfinite(cd_cfd)
-    ):
+    if not (np.isfinite(cl_vlm) and np.isfinite(cd_vlm) and np.isfinite(cl_cfd) and np.isfinite(cd_cfd)):
         return None
     if abs(cd_vlm) <= 1e-12 or abs(cd_cfd) <= 1e-12:
         return None
@@ -220,9 +216,7 @@ class ParetoCfdTab(QWidget):
     def apply_solver_availability(self, availability: Any) -> None:
         """Gracefully disable live CFD runs when external Navier-Stokes binaries are absent."""
         if isinstance(availability, Mapping):
-            cfd_ok = bool(availability.get("su2_cfd")) or bool(
-                availability.get("has_native_solver")
-            )
+            cfd_ok = bool(availability.get("su2_cfd")) or bool(availability.get("has_native_solver"))
         elif availability is None:
             cfd_ok = False
         else:
@@ -234,9 +228,7 @@ class ParetoCfdTab(QWidget):
         self.btn_audit_cfd.setEnabled(cfd_ok)
         self.spin_top_n.setEnabled(cfd_ok)
         if cfd_ok:
-            self.btn_audit_cfd.setToolTip(
-                "Lancer l'audit RANS Navier-Stokes SU2 sur les N meilleurs candidats Pareto."
-            )
+            self.btn_audit_cfd.setToolTip("Lancer l'audit RANS Navier-Stokes SU2 sur les N meilleurs candidats Pareto.")
             self.lbl_cfd_unavailable_banner.clear()
             self.lbl_cfd_unavailable_banner.setVisible(False)
         else:
@@ -381,8 +373,17 @@ class ParetoCfdTab(QWidget):
 
         self.silhouette_plot.clear()
         design_keys = [
-            "span", "c0", "r1", "r2", "r3", "r4",
-            "sweep_inner", "sweep_outer", "tw_tip", "camber", "reflex",
+            "span",
+            "c0",
+            "r1",
+            "r2",
+            "r3",
+            "r4",
+            "sweep_inner",
+            "sweep_outer",
+            "tw_tip",
+            "camber",
+            "reflex",
         ]
         if all(k in rec for k in design_keys):
             pf = planform(decode([float(rec[k]) for k in design_keys], "smooth"))

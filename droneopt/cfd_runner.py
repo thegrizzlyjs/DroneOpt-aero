@@ -1,4 +1,5 @@
 """Asynchronous RANS k-omega SST CFD case generator, runner, and fallback pipeline."""
+
 from __future__ import annotations
 
 import ctypes
@@ -12,16 +13,18 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import pandas as pd
 
 from .aero import isa, profile_cd0
+from .cancellation import checkpoint, stop_flag
 from .cfd_su2_mesh import (
     build_cfd_su2_volume_mesh,
     compute_jet_boundary_conditions,
@@ -44,6 +47,7 @@ from .config import (
     WingletConfig,
     planform,
 )
+from .errors import SolverNotFoundError
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
     _extract_fins_from_design,
@@ -61,6 +65,8 @@ from .geometry_3d import (
     generate_synthetic_cfd_vtu,
     inspect_su2_mesh,
 )
+from .solvers_manager import FOAM_IMAGE, installed_dirs, system_dirs
+from .solvers_manager import default_standard_binary_dirs as default_standard_binary_dirs
 
 SolverMode = Literal["auto", "su2", "openfoam", "openfoam_docker", "openfoam_wsl", "fallback"]
 logger = logging.getLogger(__name__)
@@ -94,8 +100,7 @@ def _validate_design_id(design_id: str) -> str:
     """Validate that design_id is a safe single-segment directory identifier."""
     if not isinstance(design_id, str) or not _DESIGN_ID_RE.match(design_id):
         raise ValueError(
-            "design_id doit contenir entre 1 et 64 caractères alphanumériques, '-' ou '_' "
-            f"(reçu {design_id!r})."
+            f"design_id doit contenir entre 1 et 64 caractères alphanumériques, '-' ou '_' (reçu {design_id!r})."
         )
     return design_id
 
@@ -119,8 +124,8 @@ def _require_finite_range(value: float, lo: float, hi: float, name: str) -> floa
 def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
     """Atomically write a JSON dictionary to disk."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
-    tmp.write_text(json.dumps(dict(data), indent=2, ensure_ascii=False), encoding="utf-8")
     try:
+        tmp.write_text(json.dumps(dict(data), indent=2, ensure_ascii=False), encoding="utf-8")
         for attempt in range(10):
             try:
                 tmp.replace(path)
@@ -129,12 +134,8 @@ def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
                 if attempt == 9:
                     raise
                 time.sleep(0.015)
-    except BaseException:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def normalize_host_path(path: str | Path) -> Path:
@@ -309,7 +310,7 @@ class SolverAvailability:
     platform_name: str = sys.platform
     openfoam_docker_available: bool = False
     openfoam_wsl_available: bool = False
-    openfoam_docker_image: str = "opencfd/openfoam-default"
+    openfoam_docker_image: str = FOAM_IMAGE
 
     @property
     def has_native_solver(self) -> bool:
@@ -420,77 +421,6 @@ def resolve_resource_path(relative_path: Path | str) -> Path:
     return Path(__file__).resolve().parents[1] / rel
 
 
-def default_standard_binary_dirs(
-    platform_name: str | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> list[Path]:
-    """Return ordered standard installation directories for Gmsh, SU2, and MPI across OSes."""
-    env_map = os.environ if env is None else env
-    plat = (platform_name or sys.platform).lower()
-    candidates: list[Path] = []
-
-    for var_name in ("SU2_RUN", "GMSH_BIN_DIR", "MSMPI_BIN"):
-        raw = env_map.get(var_name, "").strip()
-        if raw:
-            candidates.append(Path(raw))
-    for var_name in ("SU2_HOME", "MPI_HOME"):
-        raw = env_map.get(var_name, "").strip()
-        if raw:
-            candidates.append(Path(raw) / "bin")
-
-    if plat == "darwin":
-        candidates.extend(
-            [
-                Path("/opt/homebrew/bin"),
-                Path("/usr/local/bin"),
-                Path("/opt/local/bin"),
-                Path("/opt/su2/bin"),
-                Path("/Applications/Gmsh.app/Contents/MacOS"),
-                Path.home() / "Applications" / "Gmsh.app" / "Contents" / "MacOS",
-            ]
-        )
-    elif plat.startswith("win"):
-        prog_files = Path(env_map.get("ProgramFiles", "C:/Program Files"))
-        prog_files_x86 = Path(env_map.get("ProgramFiles(x86)", "C:/Program Files (x86)"))
-        local_app_data = Path(
-            env_map.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
-        )
-        candidates.extend(
-            [
-                prog_files / "SU2" / "bin",
-                prog_files / "SU2",
-                prog_files / "Gmsh",
-                prog_files_x86 / "Gmsh",
-                prog_files / "Microsoft MPI" / "Bin",
-                prog_files / "MPICH2" / "bin",
-                prog_files / "Intel" / "oneAPI" / "mpi" / "latest" / "bin",
-                local_app_data / "Programs" / "SU2" / "bin",
-                local_app_data / "Programs" / "Gmsh",
-            ]
-        )
-    else:
-        candidates.extend(
-            [
-                Path("/usr/local/bin"),
-                Path("/usr/bin"),
-                Path("/opt/su2/bin"),
-                Path("/opt/gmsh/bin"),
-                Path("/snap/bin"),
-                Path.home() / ".local" / "bin",
-            ]
-        )
-
-    deduped: list[Path] = []
-    seen: set[str] = set()
-    for entry in candidates:
-        key = str(entry)
-        if key not in seen:
-            seen.add(key)
-            deduped.append(entry)
-    return deduped
-
-
 def _find_in_standard_dirs(
     names: tuple[str, ...],
     dirs: Sequence[Path],
@@ -532,7 +462,7 @@ def _probe_wsl_openfoam(wsl_bin: str) -> bool:
             timeout=3.0,
         )
         return res.returncode == 0
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -546,7 +476,7 @@ def _probe_docker_daemon(docker_bin: str) -> bool:
             timeout=3.0,
         )
         return res.returncode == 0
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -557,7 +487,7 @@ def detect_cfd_solvers(
     probe_containers: bool = False,
     docker_probe: Callable[[str], bool] | None = None,
     wsl_probe: Callable[[str], bool] | None = None,
-    docker_image: str = "opencfd/openfoam-default",
+    docker_image: str = FOAM_IMAGE,
     which_fn: Callable[..., str | None] | None = None,
     standard_dirs: Sequence[Path | str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -569,7 +499,7 @@ def detect_cfd_solvers(
     if standard_dirs is not None:
         fallback_dirs = [Path(d) for d in standard_dirs]
     elif search_path is None and which_fn is None:
-        fallback_dirs = default_standard_binary_dirs(plat, env=env)
+        fallback_dirs = [*installed_dirs(), *system_dirs(), *default_standard_binary_dirs(plat, env=env)]
     else:
         fallback_dirs = []
 
@@ -610,14 +540,19 @@ def detect_cfd_solvers(
         else None
     )
 
-    wsl_ok = False
+    session_backend = (
+        os.environ.get("DRONEOPT_FOAM_BACKEND")
+        if all(arg is None for arg in (platform_name, search_path, which_fn, standard_dirs, env))
+        else None
+    )
+    wsl_ok = bool(wsl_bin and session_backend == "WSL")
     if wsl_bin:
         if wsl_probe is not None:
             wsl_ok = bool(wsl_probe(wsl_bin))
         elif probe_containers:
             wsl_ok = _probe_wsl_openfoam(wsl_bin)
 
-    docker_ok = False
+    docker_ok = bool(docker_bin and session_backend == "Docker" and docker_image == FOAM_IMAGE)
     if docker_bin:
         if docker_probe is not None:
             docker_ok = bool(docker_probe(docker_bin))
@@ -647,7 +582,7 @@ def build_solver_command(
     solver_executable: str | None = None,
     n_procs: int = 1,
     platform_name: str | None = None,
-    docker_image: str = "opencfd/openfoam-default",
+    docker_image: str = FOAM_IMAGE,
     mpirun_executable: str | None = None,
 ) -> list[str]:
     """Construct an OS-appropriate CFD command line for SU2, native OpenFOAM, WSL2, or Docker."""
@@ -696,7 +631,9 @@ def build_solver_command(
                 f"cd '{wsl_dir}' && blockMesh && snappyHexMesh -overwrite && "
                 f"decomposePar -force && mpirun -np {procs} simpleFoam -parallel"
             )
-        return [wsl_bin, "-e", "bash", "-lc", inner_cmd]
+        distro = os.environ.get("DRONEOPT_WSL_DISTRO")
+        selection = ["-d", distro] if distro else []
+        return [wsl_bin, *selection, "-e", "bash", "-lc", inner_cmd]
 
     raise ValueError(f"Mode de solveur CFD non exécutable en natif : {mode!r}.")
 
@@ -1378,6 +1315,8 @@ def _render_su2_config(
     prop_cfg = _resolve_propeller_config(propeller)
     jet_active = jet_cfg is not None and jet_cfg.enabled
     prop_active = (prop_cfg is not None and prop_cfg.enabled) and not jet_active
+    external_edf = bool(jet_cfg and jet_cfg.integrated_edf)
+    jet_active = jet_active and not external_edf
     propulsion_active = prop_active or jet_active
     marker_set = _parse_available_marker_set(available_markers)
 
@@ -1386,11 +1325,7 @@ def _render_su2_config(
         # while LOW_MACH_PREC= YES triggers unphysical CL/CD sign flips on 3D wing meshes.
         # NTS_DUCROS preserves dissipation on propulsion discontinuities; clean wings keep FD for
         # backward compatibility with legacy baseline tests.
-        low_diss_line = (
-            "ROE_LOW_DISSIPATION= NTS_DUCROS\n"
-            if propulsion_active
-            else "ROE_LOW_DISSIPATION= FD\n"
-        )
+        low_diss_line = "ROE_LOW_DISSIPATION= NTS_DUCROS\n" if propulsion_active else "ROE_LOW_DISSIPATION= FD\n"
     else:
         low_diss_line = ""
 
@@ -1414,7 +1349,11 @@ def _render_su2_config(
         "jet_outlet",
     }
     if marker_set is not None:
-        wall_markers = [m for m in sorted(marker_set) if m == "WALL" or (m not in reserved_non_wall and not m.upper().startswith(("FAR", "SYM", "EULER")))]
+        wall_markers = [
+            m
+            for m in sorted(marker_set)
+            if m == "WALL" or (m not in reserved_non_wall and not m.upper().startswith(("FAR", "SYM", "EULER")))
+        ]
         if not wall_markers and "WALL" in marker_set:
             wall_markers = ["WALL"]
         if not wall_markers:
@@ -1432,7 +1371,7 @@ def _render_su2_config(
 
     euler_markers: list[str] = []
     actdisk_block = ""
-    jet_block = ""
+    jet_block = "% EDF integrees : aerodynamique externe, sans flux moteur\n" if external_edf else ""
 
     if prop_active and prop_cfg is not None:
         if delta_p_disk_pa is not None:
@@ -1451,9 +1390,7 @@ def _render_su2_config(
                 f"actdisk_type invalide : {actdisk_type!r} ('VARIABLES_JUMP', 'CONSTANT_PRESSURE', 'VARIABLE_LOAD', 'BC_THRUST', 'NET_THRUST' ou 'DRAG_MINUS_THRUST' attendu)."
             )
 
-        has_inlet_outlet = marker_set is None or (
-            "actdisk_inlet" in marker_set and "actdisk_outlet" in marker_set
-        )
+        has_inlet_outlet = marker_set is None or ("actdisk_inlet" in marker_set and "actdisk_outlet" in marker_set)
         has_rim = marker_set is None or "actdisk_rim" in marker_set
         if has_rim:
             euler_markers.append("actdisk_rim")
@@ -1474,7 +1411,9 @@ def _render_su2_config(
                 if jump_mode == "RATIO":
                     pt_ratio = max(1.0, (float(bc.p_inf_pa) + dp_pa) / max(1000.0, float(bc.p_inf_pa)))
                     jump_line = "ACTDISK_JUMP= RATIO\n"
-                    disk_tuple = f"( actdisk_inlet, actdisk_outlet, {pt_ratio:.6f}, 1.0, 0.0, {pt_ratio:.6f}, 1.0, 0.0 )"
+                    disk_tuple = (
+                        f"( actdisk_inlet, actdisk_outlet, {pt_ratio:.6f}, 1.0, 0.0, {pt_ratio:.6f}, 1.0, 0.0 )"
+                    )
                 else:
                     # SU2 reads slots 0..2 for low-Mach / takeoff operating condition and slots 3..5 for cruise.
                     jump_line = "ACTDISK_JUMP= DIFFERENCE\n"
@@ -1606,7 +1545,7 @@ def _write_run_scripts(case_dir: Path) -> None:
     """Write portable POSIX shell and Windows batch run scripts for the CFD case."""
     sh_path = case_dir / "run_cfd.sh"
     sh_path.write_text(
-        """#!/bin/sh
+        f"""#!/bin/sh
 set -eu
 CASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$CASE_DIR"
@@ -1629,7 +1568,7 @@ elif command -v simpleFoam >/dev/null 2>&1; then
     simpleFoam >> solver.log 2>&1
 elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     echo "[CFD] Lancement OpenFOAM via Docker..." | tee solver.log
-    docker run --rm -v "$CASE_DIR:/case" -w /case opencfd/openfoam-default bash -lc "blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
+    docker run --rm -v "$CASE_DIR:/case" -w /case {FOAM_IMAGE} bash -lc "blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
 else
     echo "[CFD] Aucun solveur local (SU2_CFD / simpleFoam / Docker) detecte. Dossier pret pour export." | tee solver.log
     exit 0
@@ -1642,7 +1581,7 @@ fi
 
     bat_path = case_dir / "run_cfd.bat"
     bat_path.write_text(
-        """@echo off
+        f"""@echo off
 cd /d "%~dp0"
 where SU2_CFD >nul 2>nul
 if %ERRORLEVEL%==0 (
@@ -1676,7 +1615,7 @@ if %ERRORLEVEL%==0 (
     docker info >nul 2>nul
     if %ERRORLEVEL%==0 (
         echo [CFD] Lancement OpenFOAM via Docker... > solver.log
-        docker run --rm -v "%CD%:/case" -w /case opencfd/openfoam-default bash -lc "blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
+        docker run --rm -v "%CD%:/case" -w /case {FOAM_IMAGE} bash -lc "blockMesh && snappyHexMesh -overwrite && simpleFoam" >> solver.log 2>&1
         exit /b %ERRORLEVEL%
     )
 )
@@ -1912,6 +1851,7 @@ RAS
             "sweeps": [float(v) for v in wing_design.sweeps],
             "eta": None if wing_design.eta is None else wing_design.eta.tolist(),
             "twists": [float(v) for v in wing_design.twists],
+            "edf_spacing_m": wing_design.edf_spacing_m,
             "camber": float(wing_design.camber),
             "reflex": float(wing_design.reflex),
             "dihedral_deg": float(resolved_dihedral),
@@ -2103,7 +2043,9 @@ def launch_cfd_case(
         if sys.platform.startswith("win"):
             if solver_search_path:
                 existing_path = env.get("PATH", "")
-                env["PATH"] = f"{solver_search_path}{os.pathsep}{existing_path}" if existing_path else solver_search_path
+                env["PATH"] = (
+                    f"{solver_search_path}{os.pathsep}{existing_path}" if existing_path else solver_search_path
+                )
         else:
             env["PATH"] = solver_search_path
 
@@ -2177,6 +2119,8 @@ def _compute_calibrated_fallback_data(meta: Mapping[str, Any]) -> tuple[dict[str
         chords=np.asarray(design_dict["chords"], dtype=float),
         sweeps=np.asarray(design_dict["sweeps"], dtype=float),
         twists=np.asarray(design_dict["twists"], dtype=float),
+        eta=design_dict.get("eta"),
+        edf_spacing_m=design_dict.get("edf_spacing_m", 0.0),
         camber=float(design_dict["camber"]),
         reflex=float(design_dict["reflex"]),
     )
@@ -2317,9 +2261,7 @@ def extract_su2_error_summary(
     if log_path is not None and log_path.is_file():
         try:
             file_lines = [
-                ln.strip()
-                for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if ln.strip()
+                ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
             ]
             # Merge any lines present in solver.log that were missing from stdout/stderr capture.
             existing_set = set(raw_lines)
@@ -2393,9 +2335,7 @@ def _is_mpi_launcher_startup_crash(log_text: str, last_iter: int) -> bool:
     if last_iter > 0:
         return False
     low = str(log_text or "").lower()
-    has_launcher = any(
-        tok in low for tok in ("libpmix", "prterun", "pmix", "orte", "mpirun", "hydra", "orted")
-    )
+    has_launcher = any(tok in low for tok in ("libpmix", "prterun", "pmix", "orte", "mpirun", "hydra", "orted"))
     has_crash = any(
         tok in low
         for tok in (
@@ -2452,6 +2392,8 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                 chords=np.asarray(design_dict["chords"], dtype=float),
                 sweeps=np.asarray(design_dict["sweeps"], dtype=float),
                 twists=np.asarray(design_dict["twists"], dtype=float),
+                eta=design_dict.get("eta"),
+                edf_spacing_m=design_dict.get("edf_spacing_m", 0.0),
                 camber=float(design_dict["camber"]),
                 reflex=float(design_dict["reflex"]),
             )
@@ -2508,7 +2450,9 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                 ref_info = meta["reference"]
                 bc_dict = meta["boundary_conditions"]
                 cfd_obj = CFDConfig(**{k: v for k, v in cfg.items() if k in CFDConfig.__dataclass_fields__})
-                bc_obj = BoundaryConditions(**{k: v for k, v in bc_dict.items() if k in BoundaryConditions.__dataclass_fields__})
+                bc_obj = BoundaryConditions(
+                    **{k: v for k, v in bc_dict.items() if k in BoundaryConditions.__dataclass_fields__}
+                )
                 cfg_path.write_text(
                     _render_su2_config(
                         cfd_obj,
@@ -2616,7 +2560,7 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
         case_dir,
         solver_executable=solver_exe,
         n_procs=effective_procs,
-        docker_image=str(meta.get("docker_image", "opencfd/openfoam-default")),
+        docker_image=str(meta.get("docker_image", FOAM_IMAGE)),
         mpirun_executable=meta.get("mpirun_executable"),
     )
     rc, state, history_rows, collected_lines = _run_worker_cmd(cmd)
@@ -2716,7 +2660,7 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
                         cd_val = float(last["CD"])
                     if not np.isfinite(cm_val) and "CMy" in su2_hist.columns:
                         cm_val = float(last["CMy"])
-            except Exception:  # noqa: BLE001
+            except (OSError, ValueError, KeyError, TypeError):
                 pass
     finesse = float(cl_val / cd_val) if (np.isfinite(cl_val) and np.isfinite(cd_val) and cd_val > 0.0) else float("nan")
 
@@ -2887,6 +2831,8 @@ def _run_fallback_worker(case_dir: Path, meta: Mapping[str, Any], status_path: P
                 chords=np.asarray(design_dict["chords"], dtype=float),
                 sweeps=np.asarray(design_dict["sweeps"], dtype=float),
                 twists=np.asarray(design_dict["twists"], dtype=float),
+                eta=design_dict.get("eta"),
+                edf_spacing_m=design_dict.get("edf_spacing_m", 0.0),
                 camber=float(design_dict["camber"]),
                 reflex=float(design_dict["reflex"]),
             ),
@@ -2904,7 +2850,7 @@ def _run_fallback_worker(case_dir: Path, meta: Mapping[str, Any], status_path: P
             x_cg_m=float(meta["reference"]["x_cg_m"]),
             override_summary=summary,
         )
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ArithmeticError, ImportError) as exc:
         print(f"[CFD] Avertissement génération VTU fallback : {exc}", flush=True)
     _atomic_write_json(case_dir / "results" / "cfd_summary.json", summary)
     _atomic_write_json(
@@ -2934,7 +2880,7 @@ def _run_case_worker(case_dir: Path) -> None:
     status_path = case_dir / "cfd_status.json"
     mode = meta.get("mode", "fallback")
 
-    def _handle_sigterm(_signum, _frame):
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
         (case_dir / "STOP").write_text("stop", encoding="utf-8")
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -2944,7 +2890,7 @@ def _run_case_worker(case_dir: Path) -> None:
             _run_native_solver_worker(case_dir, meta, status_path)
         else:
             _run_fallback_worker(case_dir, meta, status_path)
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ArithmeticError, ImportError) as exc:
         print(f"[CFD] Erreur worker : {type(exc).__name__}: {exc}", flush=True)
         _atomic_write_json(
             status_path,
@@ -3018,13 +2964,13 @@ def read_cfd_status(case_dir: str | Path) -> dict[str, Any]:
         try:
             latest = json.loads(status_path.read_text(encoding="utf-8"))
             if latest.get("status") != "running":
-                return latest
+                return cast(dict[str, Any], latest)
         except (json.JSONDecodeError, OSError):
             pass
         data["status"] = "stopped" if (cdir / "STOP").exists() else "error"
         if data["status"] == "error" and not data.get("error"):
             data["error"] = "Le processus CFD s'est arrêté de manière inattendue."
-    return data
+    return cast(dict[str, Any], data)
 
 
 def read_solver_log_tail(case_dir: str | Path, max_chars: int = 4000) -> str:
@@ -3342,7 +3288,9 @@ def build_su2_mesh(
     out_su2 = Path(output_su2_path)
     out_su2.parent.mkdir(parents=True, exist_ok=True)
 
-    fin_ctx = getattr(airplane_or_stl, "_droneopt_fins_ctx", None) if not isinstance(airplane_or_stl, (str, Path)) else None
+    fin_ctx = (
+        getattr(airplane_or_stl, "_droneopt_fins_ctx", None) if not isinstance(airplane_or_stl, (str, Path)) else None
+    )
     ctx_map = fin_ctx if isinstance(fin_ctx, Mapping) else {}
     resolved_tail = _resolve_tail_config(tail if tail is not None else ctx_map.get("tail"))
     _prop_mode, eff_propeller, eff_jet = _resolve_propulsion_mode(
@@ -3476,6 +3424,8 @@ def _populate_fallback_vtu(
         chords=np.asarray(design_dict["chords"], dtype=float),
         sweeps=np.asarray(design_dict["sweeps"], dtype=float),
         twists=np.asarray(design_dict["twists"], dtype=float),
+        eta=design_dict.get("eta"),
+        edf_spacing_m=design_dict.get("edf_spacing_m", 0.0),
         camber=float(design_dict["camber"]),
         reflex=float(design_dict["reflex"]),
     )
@@ -3538,9 +3488,7 @@ def run_su2_simulation(
         raise FileNotFoundError(f"Maillage volumique SU2 manquant ou vide : {su2_mesh_path}")
     su2_info = inspect_su2_mesh(su2_mesh_path, check_orientation=True)
     if su2_info["nelem"] <= 0 or "WALL" not in su2_info["markers"] or "FARFIELD" not in su2_info["markers"]:
-        raise RuntimeError(
-            f"Maillage SU2 invalide : {su2_info['markers']} (nelem={su2_info['nelem']})."
-        )
+        raise RuntimeError(f"Maillage SU2 invalide : {su2_info['markers']} (nelem={su2_info['nelem']}).")
     if (
         su2_info.get("n_negative_volume_tets", 0) > 0
         or su2_info.get("n_zero_volume_tets", 0) > 0
@@ -3604,7 +3552,7 @@ def run_su2_simulation(
                 "execution_time_sec": 0.0,
                 "command": ["fallback"],
             }
-        raise FileNotFoundError("Solveur SU2_CFD introuvable dans le PATH.")
+        raise SolverNotFoundError("Solveur SU2_CFD introuvable dans le PATH.")
 
     eff_procs = 1
     if Path(exe).suffix.lower() == ".py":
@@ -3649,7 +3597,9 @@ def run_su2_simulation(
 
     def _run_once(run_cmd: list[str]) -> tuple[int, str, int]:
         """Execute one SU2_CFD attempt, write solver.log, and return (rc, combined_log, last_iter)."""
-        if log_callback is None and status_callback is None:
+        checkpoint()
+        flag = stop_flag()
+        if log_callback is None and status_callback is None and flag is None:
             try:
                 proc = subprocess.run(
                     run_cmd,
@@ -3662,8 +3612,16 @@ def run_su2_simulation(
                     env=env,
                 )
             except subprocess.TimeoutExpired as exc:
-                partial_out = (exc.stdout or "") if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-                partial_err = (exc.stderr or "") if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+                partial_out = (
+                    (exc.stdout or "")
+                    if isinstance(exc.stdout, str)
+                    else (exc.stdout or b"").decode("utf-8", "replace")
+                )
+                partial_err = (
+                    (exc.stderr or "")
+                    if isinstance(exc.stderr, str)
+                    else (exc.stderr or b"").decode("utf-8", "replace")
+                )
                 log_path.write_text(partial_out + ("\n" + partial_err if partial_err else ""), encoding="utf-8")
                 raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
 
@@ -3689,9 +3647,22 @@ def run_su2_simulation(
                 bufsize=1,
                 env=env,
             )
+            finished = threading.Event()
+
+            def _monitor() -> None:
+                # A solver can stay silent for minutes while stdout.readline blocks.
+                while not finished.wait(0.1):
+                    if (flag is not None and flag.is_set()) or time.time() - t0 > effective_timeout:
+                        if popen.poll() is None:
+                            popen.kill()
+                        return
+
+            monitor = threading.Thread(target=_monitor, daemon=True)
+            monitor.start()
             try:
                 assert popen.stdout is not None
                 for raw_line in popen.stdout:
+                    checkpoint()
                     if time.time() - t0 > effective_timeout:
                         popen.kill()
                         raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.")
@@ -3709,9 +3680,20 @@ def run_su2_simulation(
                             status_callback(f"SU2 Iter {cur_iter}/{opts.max_iterations}")
                 remaining = max(0.1, effective_timeout - (time.time() - t0))
                 run_rc = int(popen.wait(timeout=remaining))
+                checkpoint()
+                if time.time() - t0 > effective_timeout:
+                    raise TimeoutError("Délai du solveur SU2 dépassé")
             except subprocess.TimeoutExpired as exc:
                 popen.kill()
                 raise TimeoutError(f"SU2_CFD a dépassé le délai maximal de {effective_timeout:.1f}s.") from exc
+            finally:
+                finished.set()
+                monitor.join()
+                if popen.poll() is None:
+                    popen.kill()
+                popen.wait()
+                if popen.stdout is not None:
+                    popen.stdout.close()
         return run_rc, "\n".join(collected_lines), int(state.get("iteration", 0))
 
     rc, combined_log, last_iter = _run_once(cmd)
@@ -3805,9 +3787,7 @@ def extract_su2_results(
         or abs(cl_val) > 50.0
         or abs(cd_val) > 50.0
     ):
-        raise RuntimeError(
-            f"Divergence numérique SU2 détectée (CL={cl_val!r}, CD={cd_val!r}) dans {cdir}."
-        )
+        raise RuntimeError(f"Divergence numérique SU2 détectée (CL={cl_val!r}, CD={cd_val!r}) dans {cdir}.")
 
     ld_val = float(cl_val / cd_val) if abs(cd_val) > 1e-12 else 0.0
     if not np.isfinite(ld_val):
@@ -4064,13 +4044,16 @@ def _execute_single_cfd_case(
                 "sweeps": [float(v) for v in wing_design.sweeps],
                 "eta": None if wing_design.eta is None else wing_design.eta.tolist(),
                 "twists": [float(v) for v in wing_design.twists],
+                "edf_spacing_m": wing_design.edf_spacing_m,
                 "camber": float(wing_design.camber),
                 "reflex": float(wing_design.reflex),
                 "dihedral_deg": float(resolved_dihedral),
                 "thickness_ratio": float(thickness_ratio),
             },
             "winglets": asdict(resolved_winglets) if resolved_winglets is not None else None,
-            "fins": asdict(cand_fins) if isinstance(cand_fins, FinConfig) else (dict(cand_fins) if isinstance(cand_fins, Mapping) else None),
+            "fins": asdict(cand_fins)
+            if isinstance(cand_fins, FinConfig)
+            else (dict(cand_fins) if isinstance(cand_fins, Mapping) else None),
             "tail": asdict(resolved_tail) if resolved_tail is not None else None,
             "propeller": asdict(resolved_prop) if resolved_prop is not None else None,
             "jet": asdict(resolved_jet) if resolved_jet is not None else None,
@@ -4112,7 +4095,7 @@ def _execute_single_cfd_case(
                 parsed_markers = list_nonempty_su2_markers(su2_mesh_candidate)
                 if parsed_markers:
                     available_markers = parsed_markers
-            except Exception:  # noqa: BLE001
+            except (OSError, ValueError):
                 available_markers = None
 
         cfg_kw: dict[str, Any] = {
@@ -4193,7 +4176,8 @@ def _execute_single_cfd_case(
         summary_payload = {
             "design_id": design_id,
             "status": "SUCCESS",
-            "converged": True,
+            "converged": res.cauchy_converged,
+            "external_edf": bool(resolved_jet and resolved_jet.integrated_edf),
             "cauchy_converged": res.cauchy_converged,
             "iterations_completed": res.iterations_completed,
             "execution_time_sec": res.execution_time_sec,
@@ -4214,11 +4198,9 @@ def _execute_single_cfd_case(
         _atomic_write_json(case_dir / "cfd_summary.json", summary_payload)
         _atomic_write_json(results_dir / "cfd_summary.json", summary_payload)
         _emit_status("Convergé")
-        _emit_log(
-            f"[CFD:{design_id}] Terminé: CL={res.cl_cfd:.4f}, CD={res.cd_cfd:.5f}, L/D={res.ld_cfd:.2f}"
-        )
+        _emit_log(f"[CFD:{design_id}] Terminé: CL={res.cl_cfd:.4f}, CD={res.cd_cfd:.5f}, L/D={res.ld_cfd:.2f}")
         return res
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ArithmeticError, ImportError) as exc:
         elapsed = float(time.time() - t0)
         err_msg = f"{type(exc).__name__}: {exc}"
         logger.warning("Échec CFD pour %s (%s) : %s", design_id, case_dir.name, err_msg)
@@ -4301,6 +4283,7 @@ def run_cfd_batch(
     supports_callbacks = "status_callback" in single_sig.parameters and "log_callback" in single_sig.parameters
 
     for idx, cand in enumerate(selected_candidates):
+        checkpoint()
         design_name = f"design_cfd_{idx + 1:02d}"
         case_dir = out_root / design_name
         case_dir.mkdir(parents=True, exist_ok=True)
@@ -4318,10 +4301,7 @@ def run_cfd_batch(
                 should_skip = (
                     isinstance(cached_data, dict)
                     and cached_data.get("converged") is not False
-                    and (
-                        cached_data.get("status") == "SUCCESS"
-                        or cached_data.get("converged") is True
-                    )
+                    and (cached_data.get("status") == "SUCCESS" or cached_data.get("converged") is True)
                 )
                 if should_skip:
                     raw_cl = cached_data.get("cl", cached_data.get("CL"))
@@ -4351,15 +4331,13 @@ def run_cfd_batch(
                         cd_cfd=cd_cfd,
                         ld_cfd=ld_cfd,
                         cmy_cfd=cmy_cfd,
-                        cauchy_converged=bool(
-                            cached_data.get("cauchy_converged", cached_data.get("converged", False))
-                        ),
+                        cauchy_converged=bool(cached_data.get("cauchy_converged", cached_data.get("converged", False))),
                         iterations_completed=int(cached_data.get("iterations_completed", 0)),
                         execution_time_sec=float(cached_data.get("execution_time_sec", 0.0)),
                     )
                     res.compute_deltas()
                     cached_result = res
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Impossible de lire le cache pour %s: %s", design_name, exc)
 
         if cached_result is not None:
@@ -4388,7 +4366,7 @@ def run_cfd_batch(
                 )
             else:
                 batch_res = _execute_single_cfd_case(idx, cand, mission_config, cfd_options, case_dir)
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, ArithmeticError, ImportError) as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             logger.warning("Erreur non gérée lors du calcul CFD de %s: %s", design_name, err_msg)
             if status_callback is not None:

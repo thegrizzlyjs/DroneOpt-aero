@@ -1,4 +1,5 @@
 """Unit and VLM integration tests for Bloc 6 Step 4: vertical fins aerodynamics."""
+
 from __future__ import annotations
 
 import sys
@@ -123,9 +124,7 @@ def test_fin_height_monotonicity_on_cnb_and_cd0():
     # Twin fins scale junction interference by 2 junctions
     twin_fins = FinConfig(enabled=True, layout="twin", span_fraction=0.5, height_m=0.16, root_chord_m=0.13)
     central_fins = FinConfig(enabled=True, layout="central", height_m=0.16, root_chord_m=0.13)
-    assert fin_interference_cd0(pf, twin_fins) == pytest.approx(
-        2.0 * fin_interference_cd0(pf, central_fins), rel=1e-12
-    )
+    assert fin_interference_cd0(pf, twin_fins) == pytest.approx(2.0 * fin_interference_cd0(pf, central_fins), rel=1e-12)
 
 
 @pytest.mark.parametrize(

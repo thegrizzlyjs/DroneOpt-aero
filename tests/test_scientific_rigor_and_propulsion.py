@@ -434,7 +434,9 @@ def test_mass_cg_steiner_inertia_with_tail_prop_and_jet() -> None:
     with_jet = compute_mass_and_cg(wing, mission=mission, fin_config=fins, tail=tail, jet=jet)
     assert with_jet.jet_mass == pytest.approx(jet.dry_mass_kg, rel=1e-9)
     assert with_jet.fuel_mass == pytest.approx(jet.fuel_mass_kg, rel=1e-9)
-    assert with_jet.total_mass == pytest.approx(with_tail_only.total_mass + jet.dry_mass_kg + jet.fuel_mass_kg, rel=1e-9)
+    assert with_jet.total_mass == pytest.approx(
+        with_tail_only.total_mass + jet.dry_mass_kg + jet.fuel_mass_kg, rel=1e-9
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -523,7 +525,9 @@ def test_jet_ram_drag_lapse_and_turbine_vs_edf_evaluation() -> None:
     # EDF electric battery endurance
     jet_edf = _sample_jet("edf")
     job_edf = JobConfig(
-        mission=Mission(v_cruise=32.0, altitude_m=300.0, battery_wh=140.0, battery_usable=0.85, endurance_speed_mode="fixed"),
+        mission=Mission(
+            v_cruise=32.0, altitude_m=300.0, battery_wh=140.0, battery_usable=0.85, endurance_speed_mode="fixed"
+        ),
         tail=tail,
         fins=FinConfig(enabled=True, layout="single"),
         jet=jet_edf,
@@ -637,12 +641,78 @@ def test_optimizer_in_process_and_selection_four_profiles(tmp_path: Path) -> Non
     objs = ["endurance", "finesse", "stability", "vmax", "vstall", "mass"]
     rows = pd.DataFrame(
         [
-            {"name": "endurance_champ", "endurance_min": 95.0, "finesse": 19.0, "static_margin_pct": 8.0, "vmax_ms": 28.0, "vstall_ms": 9.5, "mass_kg": 1.8, "valid": True, "feasible": True, "gmax": -0.1},
-            {"name": "speed_champ", "endurance_min": 38.0, "finesse": 12.0, "static_margin_pct": 7.5, "vmax_ms": 52.0, "vstall_ms": 11.0, "mass_kg": 2.2, "valid": True, "feasible": True, "gmax": -0.1},
-            {"name": "docile_champ", "endurance_min": 45.0, "finesse": 14.0, "static_margin_pct": 15.0, "vmax_ms": 27.0, "vstall_ms": 6.5, "mass_kg": 2.0, "valid": True, "feasible": True, "gmax": -0.1},
-            {"name": "balanced_mid", "endurance_min": 78.0, "finesse": 17.5, "static_margin_pct": 11.5, "vmax_ms": 42.0, "vstall_ms": 7.8, "mass_kg": 1.9, "valid": True, "feasible": True, "gmax": -0.1},
-            {"name": "infeasible_super", "endurance_min": 150.0, "finesse": 25.0, "static_margin_pct": 20.0, "vmax_ms": 80.0, "vstall_ms": 5.0, "mass_kg": 1.0, "valid": True, "feasible": False, "gmax": 0.4},
-            {"name": "nan_broken", "endurance_min": np.nan, "finesse": 18.0, "static_margin_pct": 10.0, "vmax_ms": 30.0, "vstall_ms": 9.0, "mass_kg": 2.0, "valid": True, "feasible": True, "gmax": -0.1},
+            {
+                "name": "endurance_champ",
+                "endurance_min": 95.0,
+                "finesse": 19.0,
+                "static_margin_pct": 8.0,
+                "vmax_ms": 28.0,
+                "vstall_ms": 9.5,
+                "mass_kg": 1.8,
+                "valid": True,
+                "feasible": True,
+                "gmax": -0.1,
+            },
+            {
+                "name": "speed_champ",
+                "endurance_min": 38.0,
+                "finesse": 12.0,
+                "static_margin_pct": 7.5,
+                "vmax_ms": 52.0,
+                "vstall_ms": 11.0,
+                "mass_kg": 2.2,
+                "valid": True,
+                "feasible": True,
+                "gmax": -0.1,
+            },
+            {
+                "name": "docile_champ",
+                "endurance_min": 45.0,
+                "finesse": 14.0,
+                "static_margin_pct": 15.0,
+                "vmax_ms": 27.0,
+                "vstall_ms": 6.5,
+                "mass_kg": 2.0,
+                "valid": True,
+                "feasible": True,
+                "gmax": -0.1,
+            },
+            {
+                "name": "balanced_mid",
+                "endurance_min": 78.0,
+                "finesse": 17.5,
+                "static_margin_pct": 11.5,
+                "vmax_ms": 42.0,
+                "vstall_ms": 7.8,
+                "mass_kg": 1.9,
+                "valid": True,
+                "feasible": True,
+                "gmax": -0.1,
+            },
+            {
+                "name": "infeasible_super",
+                "endurance_min": 150.0,
+                "finesse": 25.0,
+                "static_margin_pct": 20.0,
+                "vmax_ms": 80.0,
+                "vstall_ms": 5.0,
+                "mass_kg": 1.0,
+                "valid": True,
+                "feasible": False,
+                "gmax": 0.4,
+            },
+            {
+                "name": "nan_broken",
+                "endurance_min": np.nan,
+                "finesse": 18.0,
+                "static_margin_pct": 10.0,
+                "vmax_ms": 30.0,
+                "vstall_ms": 9.0,
+                "mass_kg": 2.0,
+                "valid": True,
+                "feasible": True,
+                "gmax": -0.1,
+            },
         ]
     )
 

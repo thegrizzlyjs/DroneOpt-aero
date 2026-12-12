@@ -1,4 +1,5 @@
 """Pipeline and AeroSandbox integration tests: python -m pytest tests -q."""
+
 import sys
 import tempfile
 from pathlib import Path
@@ -20,32 +21,39 @@ from droneopt.structure import converge_mass
 
 def test_planform_matches_trapezoid():
     """Verify planform area and mean aerodynamic chord calculations."""
-    d = decode(default_vector()); p = planform(d)
+    d = decode(default_vector())
+    p = planform(d)
     assert abs(p["S"] - 2 * np.trapezoid(p["c"], p["y"])) < 1e-9
     assert 0.2 < p["mac"] < 0.4
 
 
 def test_mass_converges_and_grows_with_span():
     """Verify fixed-point mass convergence and span sensitivity."""
-    job = JobConfig(); x = default_vector()
+    job = JobConfig()
+    x = default_vector()
     m1, _ = converge_mass(planform(decode(x)), job.mission)
-    x2 = x.copy(); x2[0] = 2.4
+    x2 = x.copy()
+    x2[0] = 2.4
     m2, _ = converge_mass(planform(decode(x2)), job.mission)
     assert job.mission.fixed_mass_kg < m1 < m2 < 3.0
 
 
 def test_profile_drag_reasonable():
     """Verify profile drag remains within the expected physical range."""
-    p = planform(decode(default_vector())); job = JobConfig()
+    p = planform(decode(default_vector()))
+    job = JobConfig()
     cd0 = profile_cd0(p, job.mission, 16.0)[0]
     assert 0.008 < cd0 < 0.04, cd0
 
 
 def test_stall_estimate_twist_helps_tips():
     """Verify washout improves the estimated wing stall margin."""
-    x = default_vector("legacy"); d = decode(x, "legacy"); p = planform(d)
+    x = default_vector("legacy")
+    d = decode(x, "legacy")
+    p = planform(d)
     washout = stall_estimate(d, p, JobConfig().mission)["CLmax"]
-    x2 = x.copy(); x2[11:15] = 0.0     # tw1..tw4 = 0
+    x2 = x.copy()
+    x2[11:15] = 0.0  # tw1..tw4 = 0
     d2 = decode(x2, "legacy")
     flat = stall_estimate(d2, planform(d2), JobConfig().mission)["CLmax"]
     assert washout > flat
@@ -53,7 +61,8 @@ def test_stall_estimate_twist_helps_tips():
 
 def test_evaluate_and_constraints_shapes():
     """Verify evaluation metrics, objective vector, and constraint vector shapes."""
-    job = JobConfig(); r = evaluate_design(default_vector(), job)
+    job = JobConfig()
+    r = evaluate_design(default_vector(), job)
     assert r["valid"], r["error"]
     assert len(r["g"]) == N_CONS and len(r["F"]) == len(job.objectives)
     assert r["endurance_min"] > 0 and r["vstall_ms"] > 0
@@ -184,9 +193,7 @@ def test_winglet_configuration_round_trips_and_legacy_default_is_unchanged():
     assert not old_job.winglets.enabled
 
     job = JobConfig(param_mode="smooth")
-    job.winglets = WingletConfig(
-        enabled=True, height_m=0.1, cant_angle_deg=82.0, toe_in_deg=6.0
-    )
+    job.winglets = WingletConfig(enabled=True, height_m=0.1, cant_angle_deg=82.0, toe_in_deg=6.0)
     restored = JobConfig.from_dict(job.to_dict())
     assert restored.winglets.enabled
     assert restored.winglets.height_m == 0.1
@@ -199,10 +206,8 @@ def test_winglet_configuration_round_trips_and_legacy_default_is_unchanged():
 def test_smooth_random_vectors_are_valid_and_monotone():
     """Verify 1000 smooth vectors yield finite, decreasing chord distributions."""
     rng = np.random.default_rng(24680)
-    lo = np.array([1.0, 0.20, 0.65, 0.65, 0.65, 0.65,
-                   0.0, 0.0, -8.0, 0.0, 0.0], dtype=float)
-    hi = np.array([2.4, 0.55, 1.0, 1.0, 1.0, 1.0,
-                   50.0, 50.0, 2.0, 4.0, 3.0], dtype=float)
+    lo = np.array([1.0, 0.20, 0.65, 0.65, 0.65, 0.65, 0.0, 0.0, -8.0, 0.0, 0.0], dtype=float)
+    hi = np.array([2.4, 0.55, 1.0, 1.0, 1.0, 1.0, 50.0, 50.0, 2.0, 4.0, 3.0], dtype=float)
     for _ in range(1000):
         x = rng.uniform(lo, hi)
         d = decode(x, "smooth")
@@ -218,9 +223,9 @@ def test_smooth_random_vectors_are_valid_and_monotone():
 
 def test_legacy_decode_is_backward_compatible():
     """Verify explicit legacy decoding reproduces the former 16-variable geometry."""
-    x = np.array([2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18,
-                  22.0, 22.0, 22.0, 22.0,
-                  -0.875, -1.75, -2.625, -3.5, 1.79, 1.0])
+    x = np.array(
+        [2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18, 22.0, 22.0, 22.0, 22.0, -0.875, -1.75, -2.625, -3.5, 1.79, 1.0]
+    )
     d = decode(x, "legacy")
     assert np.allclose(d["chords"], x[1:6])
     assert np.allclose(d["sweeps"], x[6:10])
@@ -294,10 +299,8 @@ def test_optimal_endurance_respects_stall_margin_and_improves_random_designs():
     rng = np.random.default_rng(12345)
     compared = 0
     for _ in range(100):
-        lo = np.array([1.0, 0.20, 0.65, 0.65, 0.65, 0.65,
-                       0.0, 0.0, -8.0, 0.0, 0.0], dtype=float)
-        hi = np.array([2.4, 0.55, 1.0, 1.0, 1.0, 1.0,
-                       50.0, 50.0, 2.0, 4.0, 3.0], dtype=float)
+        lo = np.array([1.0, 0.20, 0.65, 0.65, 0.65, 0.65, 0.0, 0.0, -8.0, 0.0, 0.0], dtype=float)
+        hi = np.array([2.4, 0.55, 1.0, 1.0, 1.0, 1.0, 50.0, 50.0, 2.0, 4.0, 3.0], dtype=float)
         x = rng.uniform(lo, hi)
 
         fixed = evaluate_design(x, job_fixed)
@@ -339,7 +342,9 @@ def test_min_power_speed_respects_required_stall_margin():
 
 def test_invalid_design_never_raises():
     """Verify invalid design vectors are reported rather than raising exceptions."""
-    job = JobConfig(); x = default_vector(); x[0] = np.nan
+    job = JobConfig()
+    x = default_vector()
+    x[0] = np.nan
     r = evaluate_design(x, job)
     assert not r["valid"] and not r["feasible"]
 
@@ -348,8 +353,15 @@ def test_pareto_and_ranking():
     """Verify Pareto masking and objective-preference ranking behavior."""
     F = np.array([[1, 5], [2, 4], [3, 3], [3, 5], [5, 1]], float)
     assert pareto_mask(F).tolist() == [True, True, True, False, True]
-    df = pd.DataFrame({"endurance_min": [60, 50, 40], "static_margin_pct": [6, 10, 14],
-                           "vmax_ms": [25, 25, 25], "vstall_ms": [8, 8, 8], "feasible": True})
+    df = pd.DataFrame(
+        {
+            "endurance_min": [60, 50, 40],
+            "static_margin_pct": [6, 10, 14],
+            "vmax_ms": [25, 25, 25],
+            "vstall_ms": [8, 8, 8],
+            "feasible": True,
+        }
+    )
     objs = ["endurance", "stability"]
     top = rank_designs(df, objs, {"endurance": 10, "stability": 0.1}).iloc[0]
     assert top["endurance_min"] == 60
@@ -359,7 +371,8 @@ def test_pareto_and_ranking():
 
 def test_stl_is_closed_manifold():
     """Verify generated STL triangles form a closed manifold and correct binary size."""
-    job = JobConfig(); tris = wing_triangles(default_vector(), job.mission)
+    job = JobConfig()
+    tris = wing_triangles(default_vector(), job.mission)
     edges = {}
     q = np.round(tris, 7)
     for t in q:
@@ -377,11 +390,13 @@ def test_airfoil_has_reflex():
     """Verify the airfoil camber line rises at the reflexed trailing edge."""
     c = airfoil_coordinates(0.0, 0.02, 0.12, n=121)
     n = (len(c) + 1) // 2
-    up, lo = c[:n][::-1], c[n - 1:]          # extrados LE->TE, intrados LE->TE
+    up, lo = c[:n][::-1], c[n - 1 :]  # extrados LE->TE, intrados LE->TE
+
     def yc(xq):
         return 0.5 * (np.interp(xq, up[:, 0], up[:, 1]) + np.interp(xq, lo[:, 0], lo[:, 1]))
-    assert yc(0.7) < -0.002                  # creux de la ligne de cambrure...
-    assert yc(0.99) > yc(0.9)                # ...qui remonte vers le bord de fuite : réflexe
+
+    assert yc(0.7) < -0.002  # creux de la ligne de cambrure...
+    assert yc(0.99) > yc(0.9)  # ...qui remonte vers le bord de fuite : réflexe
 
 
 def test_mh60_calibration():
@@ -389,9 +404,9 @@ def test_mh60_calibration():
     from droneopt.config import decode
 
     job = JobConfig()
-    x = np.array([2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18,
-                  22.0, 22.0, 22.0, 22.0,
-                  -0.875, -1.75, -2.625, -3.5, 1.79, 1.0])
+    x = np.array(
+        [2.0, 0.45, 0.3825, 0.315, 0.2475, 0.18, 22.0, 22.0, 22.0, 22.0, -0.875, -1.75, -2.625, -3.5, 1.79, 1.0]
+    )
     d = decode(x, "legacy")
     p = planform(d)
     assert abs(p["S"] - 0.63) < 1e-6
@@ -419,4 +434,5 @@ def test_mh60_stall_consistency_diagnosis():
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):
-            f(); print("OK ", k)
+            f()
+            print("OK ", k)

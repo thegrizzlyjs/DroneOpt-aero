@@ -1,4 +1,5 @@
 """Unit and integration tests for 3D CFD post-processing, VTU ingestion, and VLM vs CFD comparison."""
+
 from __future__ import annotations
 
 import sys
@@ -246,9 +247,7 @@ def test_ingest_su2_volume_and_companion_surface_extracts_mach_p_cp_velocity(tmp
     vol.point_data["Pressure"] = 100129.0 - 45.0 * np.exp(-(pts[:, 0] ** 2))
     vol.point_data["Pressure_Coefficient"] = -0.35 * np.exp(-(pts[:, 0] ** 2))
     vol.point_data["Mach"] = np.full(len(pts), 0.048, dtype=float)
-    vol.point_data["Velocity"] = np.column_stack(
-        [np.full(len(pts), 16.0), np.zeros(len(pts)), np.full(len(pts), 0.8)]
-    )
+    vol.point_data["Velocity"] = np.column_stack([np.full(len(pts), 16.0), np.zeros(len(pts)), np.full(len(pts), 0.8)])
     vol.save(str(res_dir / "flow.vtu"))
 
     surf = build_wing_mesh(default_vector("smooth"))

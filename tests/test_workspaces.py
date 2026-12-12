@@ -1,4 +1,5 @@
 """Tests unitaires Qt6 (pytest-qt) des Workspaces Studio et du Tiroir Analytique PyQtGraph."""
+
 from __future__ import annotations
 
 import os
@@ -458,3 +459,43 @@ def test_duck_typed_minimal_viewport_stub_and_legacy_fallback(qtbot) -> None:
         assert called_metrics is not None and called_metrics["id"] == "leg_1"
     finally:
         legacy_studio.close_resources()
+
+
+def test_profile_selection_in_studio(qtbot, tmp_path):
+    """Both selectors affect only the next worker, with or without a front."""
+    from droneopt.config import JobConfig
+
+    viewport = StubAerodynamicViewportStudio()
+    studio = StudioWorkspaceManager(viewport=viewport, auto_eval_vlm_on_start=False)
+    qtbot.addWidget(studio)
+    selector = studio.top_bar.preset_selector
+    selector.setCurrentIndex(1)
+    selector.textActivated.emit(selector.currentText())
+    assert selector.currentText() == "Drone à deux réacteurs intégrés"
+    assert studio._job.jet.enabled and not studio._job.propeller.enabled
+    original = studio._job.to_dict()
+    top = studio.top_bar.profiles
+    drawer = studio.analytics_drawer
+    loads = len(viewport.loaded_candidates)
+    top.buttons["Docile"].click()
+    assert drawer.profiles.buttons["Docile"].isChecked()
+    assert studio._job.to_dict() == original
+    vec = list(default_vector("smooth"))
+    front = [{"x": vec, "CD": 0.04, "CL_cruise": 0.4, "v_cruise": speed} for speed in (12, 24)]
+    studio._last_pareto_candidates = front
+    drawer.update_pareto_front(front)
+    index = drawer.active_candidate_index
+    for name in ("Autonomie", "Équilibré", "Vitesse"):
+        drawer.profiles.buttons[name].click()
+        assert top.buttons[name].isChecked()
+        assert drawer.active_candidate_index == index
+        assert studio._job.to_dict() == original
+        assert selector.currentIndex() == 1
+        assert len(viewport.loaded_candidates) == loads
+    studio.start_nsga2_optimization(output_dir=tmp_path, launch_worker=False)
+    top.buttons["Docile"].click()
+    snapshot = JobConfig.from_json(str(tmp_path / "job.json"))
+    assert snapshot.algo.profile == "Vitesse"
+    assert snapshot.jet.lateral_centers == (-0.09, 0.09)
+    assert studio._job.to_dict() == original
+    studio.close_resources()

@@ -1,4 +1,5 @@
 """Unit and integration tests for Bloc 6 Step 1: sequential RANS CFD batch orchestration."""
+
 from __future__ import annotations
 
 import json
@@ -59,8 +60,22 @@ def test_run_cfd_batch_mock_exec_orchestration_and_folders(tmp_path: Path, monke
         return {"returncode": 0, "log_path": cdir / "solver.log", "execution_time_sec": 1.25}
 
     su2_outputs = {
-        "design_cfd_01": {"cl": 0.36, "cd": 0.025, "ld": 14.4, "cmy": -0.012, "cauchy_converged": True, "iterations_completed": 220},
-        "design_cfd_02": {"cl": 0.42, "cd": 0.020, "ld": 21.0, "cmy": -0.008, "cauchy_converged": True, "iterations_completed": 180},
+        "design_cfd_01": {
+            "cl": 0.36,
+            "cd": 0.025,
+            "ld": 14.4,
+            "cmy": -0.012,
+            "cauchy_converged": True,
+            "iterations_completed": 220,
+        },
+        "design_cfd_02": {
+            "cl": 0.42,
+            "cd": 0.020,
+            "ld": 21.0,
+            "cmy": -0.008,
+            "cauchy_converged": True,
+            "iterations_completed": 180,
+        },
     }
 
     def fake_extract_su2_results(case_dir, **kwargs):
@@ -240,16 +255,14 @@ def test_run_cfd_batch_fault_tolerance_continues_on_failure(tmp_path: Path, monk
         res_dir.mkdir(parents=True, exist_ok=True)
         if cdir.name == "design_cfd_02":
             (res_dir / "history.csv").write_text(
-                '"Inner_Iter","CL","CD","CMy","Cauchy[CD]"\n'
-                '99,0.4000,0.0200,-0.0050,5.0e-5\n',
+                '"Inner_Iter","CL","CD","CMy","Cauchy[CD]"\n99,0.4000,0.0200,-0.0050,5.0e-5\n',
                 encoding="utf-8",
             )
             (cdir / "solver.log").write_text("All convergence criteria satisfied.\n", encoding="utf-8")
         else:
             # Candidate 3 diverges to NaN
             (res_dir / "history.csv").write_text(
-                '"Inner_Iter","CL","CD","CMy","Cauchy[CD]"\n'
-                '4,nan,nan,nan,nan\n',
+                '"Inner_Iter","CL","CD","CMy","Cauchy[CD]"\n4,nan,nan,nan,nan\n',
                 encoding="utf-8",
             )
             (cdir / "solver.log").write_text("Divergence encountered.\n", encoding="utf-8")

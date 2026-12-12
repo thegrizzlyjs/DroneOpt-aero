@@ -1,4 +1,5 @@
 """Unit and integration tests for the asynchronous RANS k-omega SST CFD pipeline."""
+
 from __future__ import annotations
 
 import math

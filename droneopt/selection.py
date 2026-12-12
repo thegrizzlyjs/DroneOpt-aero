@@ -1,4 +1,5 @@
 """Front de Pareto, filtres de mission et choix d'un compromis selon les préférences."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -9,7 +10,9 @@ import numpy as np
 import pandas as pd
 
 from .aero import isa
-from .config import OBJECTIVES, CfdSelectionCriteria, JetConfig, PropellerConfig
+from .config import OBJECTIVES, JetConfig, PropellerConfig
+from .config import PROFILE_WEIGHTS as PROFILE_WEIGHTS
+from .config import CfdSelectionCriteria as CfdSelectionCriteria
 
 
 def pareto_mask(F: np.ndarray, chunk: int = 256) -> np.ndarray:
@@ -27,10 +30,10 @@ def pareto_mask(F: np.ndarray, chunk: int = 256) -> np.ndarray:
     nv = len(Fv)
     keep_v = np.ones(nv, dtype=bool)
     for s in range(0, nv, chunk):
-        blk = Fv[s:s + chunk]
+        blk = Fv[s : s + chunk]
         le = (Fv[None, :, :] <= blk[:, None, :]).all(axis=2)
         lt = (Fv[None, :, :] < blk[:, None, :]).any(axis=2)
-        keep_v[s:s + chunk] = ~np.any(le & lt, axis=1)
+        keep_v[s : s + chunk] = ~np.any(le & lt, axis=1)
     keep[valid_idx] = keep_v
     return keep
 
@@ -257,7 +260,7 @@ def _read_cand_fields(cand: Any, idx: int) -> dict[str, Any]:
         metrics = raw_metrics if isinstance(raw_metrics, Mapping) else {}
 
     cl_val = _first_finite(cand, ("cl", "CL_cruise", "cl_vlm")) or 0.0
-    cd_val = _first_finite(cand, ("cd", "CD", "cd_vlm")) or 0.0
+    cd_val = _first_finite(cand, ("cd", "CD_cruise", "CD", "cd_vlm")) or 0.0
     cmy_val = _first_finite(cand, ("cmy_vlm", "cm_trim", "Cm")) or 0.0
 
     sm_vlm = _first_finite(cand, ("sm_vlm", "static_margin"))
@@ -319,14 +322,10 @@ def _evaluate_cfd_guardrails(
     cmy_cfd = cfd_info["cmy_cfd"]
 
     cl_vlm_ref = (
-        cfd_info["cl_vlm"]
-        if (cfd_info["cl_vlm"] is not None and cfd_info["cl_vlm"] != 0.0)
-        else cand_info["cl"]
+        cfd_info["cl_vlm"] if (cfd_info["cl_vlm"] is not None and cfd_info["cl_vlm"] != 0.0) else cand_info["cl"]
     )
     cd_vlm_ref = (
-        cfd_info["cd_vlm"]
-        if (cfd_info["cd_vlm"] is not None and cfd_info["cd_vlm"] != 0.0)
-        else cand_info["cd"]
+        cfd_info["cd_vlm"] if (cfd_info["cd_vlm"] is not None and cfd_info["cd_vlm"] != 0.0) else cand_info["cd"]
     )
 
     if (
@@ -380,10 +379,7 @@ def _evaluate_cfd_guardrails(
 
     if not is_rejected and sm_cfd is not None and not (criteria.sm_min <= sm_cfd <= criteria.sm_max):
         is_rejected = True
-        reason = (
-            f"CFD Static Margin Violation ({sm_cfd:.3f} outside "
-            f"[{criteria.sm_min:.3f}, {criteria.sm_max:.3f}])"
-        )
+        reason = f"CFD Static Margin Violation ({sm_cfd:.3f} outside [{criteria.sm_min:.3f}, {criteria.sm_max:.3f}])"
 
     return {
         "is_rejected": is_rejected,
@@ -426,11 +422,7 @@ def rank_pareto_with_cfd(
             },
         )
         verdict = _evaluate_cfd_guardrails(ref_cand, cfd_info, crit)
-        if (
-            not verdict["is_rejected"]
-            and verdict["cl_vlm_ref"] > 0.0
-            and verdict["cd_vlm_ref"] > 0.0
-        ):
+        if not verdict["is_rejected"] and verdict["cl_vlm_ref"] > 0.0 and verdict["cd_vlm_ref"] > 0.0:
             valid_deltas_cd.append(verdict["cd_cfd"] - verdict["cd_vlm_ref"])
             valid_ratios_cl.append(verdict["cl_cfd"] / verdict["cl_vlm_ref"])
 
@@ -450,8 +442,10 @@ def rank_pareto_with_cfd(
 
         if crit.apply_delta_calibration:
             cl_eval = float(cand_info["cl"] * avg_ratio_cl)
-            cd_eval = float(max(1e-6, cand_info["cd"] + avg_delta_cd)) if cand_info["cd"] > 0.0 else float(
-                cand_info["cd"] + avg_delta_cd
+            cd_eval = (
+                float(max(1e-6, cand_info["cd"] + avg_delta_cd))
+                if cand_info["cd"] > 0.0
+                else float(cand_info["cd"] + avg_delta_cd)
             )
         else:
             cl_eval = float(cand_info["cl"])
@@ -566,9 +560,7 @@ def recalibrate_pareto_dataframe(
             cm_vals.append(float(rc.cmy_final) if rc.cmy_final is not None else float(df.at[idx, "cm_trim"]))
         if has_sm:
             sm_pct_vals.append(
-                float(100.0 * rc.sm_cfd)
-                if rc.sm_cfd is not None
-                else float(df.at[idx, "static_margin_pct"])
+                float(100.0 * rc.sm_cfd) if rc.sm_cfd is not None else float(df.at[idx, "static_margin_pct"])
             )
 
     df["design_id"] = design_ids
@@ -602,8 +594,7 @@ def recalibrate_pareto_dataframe(
             else:
                 power_arr = drag_arr * v_arr / (float(jet.edf_efficiency) * tilt_cos) + float(mission.p_avionics_w)
                 endurance_arr = (
-                    60.0 * float(mission.battery_wh) * float(mission.battery_usable)
-                    / np.maximum(power_arr, 1e-9)
+                    60.0 * float(mission.battery_wh) * float(mission.battery_usable) / np.maximum(power_arr, 1e-9)
                 )
         elif propeller is not None and propeller.enabled:
             a_disk = float(propeller.disk_area_m2())
@@ -614,14 +605,12 @@ def recalibrate_pareto_dataframe(
             eta_eff = float(mission.eta_total) * eta_i * tilt_cos
             power_arr = drag_arr * v_arr / np.maximum(eta_eff, 1e-9) + float(mission.p_avionics_w)
             endurance_arr = (
-                60.0 * float(mission.battery_wh) * float(mission.battery_usable)
-                / np.maximum(power_arr, 1e-9)
+                60.0 * float(mission.battery_wh) * float(mission.battery_usable) / np.maximum(power_arr, 1e-9)
             )
         else:
             power_arr = drag_arr * v_arr / float(mission.eta_total) + float(mission.p_avionics_w)
             endurance_arr = (
-                60.0 * float(mission.battery_wh) * float(mission.battery_usable)
-                / np.maximum(power_arr, 1e-9)
+                60.0 * float(mission.battery_wh) * float(mission.battery_usable) / np.maximum(power_arr, 1e-9)
             )
         df["drag_N"] = drag_arr
         df["power_W"] = power_arr
@@ -634,3 +623,69 @@ def recalibrate_pareto_dataframe(
     df["original_rank"] = orig_ranks
     df["cfd_ld_rank"] = ld_ranks
     return df, ranked_candidates, calibration_stats
+
+
+def _profile_metrics(row: Mapping[str, Any]) -> list[float]:
+    def value(*keys: str, default: float = np.nan) -> float:
+        """Read the first available finite metric in its original units."""
+        number = _first_finite(row, keys)
+        return default if number is None else number
+
+    cl = value("cl_cfd_calibrated", "CL_cruise", "CL")
+    cd = value("cd_cfd_calibrated", "CD_cruise", "CD")
+    sm = value("sm_cfd", "SM", default=value("static_margin_pct") / 100)
+    limit = value("CLmax_wing", "CL_max")
+    speed = value("v_cruise", "V_cruise", default=value("stall_ratio") * value("vstall_ms"))
+    eta = value("eta_prop", default=1.0)
+    ratio = cl / cd if cl > 0 and cd > 0 else np.nan
+    ld = value("ld_cfd_calibrated", "L/D", default=ratio)
+    if "CD_cruise" not in row and "cd_cfd_calibrated" not in row:
+        ld = value("finesse", default=ld)
+    return [
+        ld,
+        ratio * np.sqrt(cl) * eta if cl > 0 and 0 < eta <= 1 else np.nan,
+        speed / cd if speed > 0 and cd > 0 else np.nan,
+        1 - abs(sm - 0.08) / 0.08,
+        value("cnb", "Cn_beta"),
+        1 - cl / limit if limit > 0 and cl > 0 else np.nan,
+    ]
+
+
+def _profile_penalty(row: Mapping[str, Any]) -> float:
+    if row.get("is_rejected") or not row.get("valid", True) or not row.get("feasible", True):
+        return np.inf
+    if (_first_finite(row, ("gmax",)) or 0) > 1e-9:
+        return np.inf
+    delta = _first_finite(row, ("delta_e", "delta_e_deg"))
+    limit = _first_finite(row, ("delta_e_max", "delta_e_max_deg"))
+    trim = delta is not None and limit is not None and abs(delta) > limit
+    return 1000.0 if trim or (_first_finite(row, ("g_cg",)) or 0) > 0 else 0.0
+
+
+def select_profile(rows: Sequence[Mapping[str, Any]], profile: str) -> int | None:
+    """Return original front index by utility, breaking ties by TOPSIS (Hwang & Yoon, 1981).
+
+    Speed in m/s, static margin in MAC fractions or explicit percent, Cnβ per radian.
+    Missing criteria are neutral across the whole front. No admissible point returns None.
+    """
+    weights = np.array(PROFILE_WEIGHTS[profile])
+    penalties = np.array([_profile_penalty(row) for row in rows])
+    indices = np.flatnonzero(np.isfinite(penalties))
+    if not len(indices):
+        return None
+    raw = np.array([_profile_metrics(rows[int(i)]) for i in indices])
+    common = np.isfinite(raw).all(axis=0)
+    if not common.any():
+        return None
+    raw[:, ~common] = 0
+    span = np.ptp(raw, axis=0)
+    norm = (raw - raw.min(axis=0)) / np.where(span > 0, span, 1)
+    criteria = np.column_stack((norm[:, :3], norm[:, 3:] @ [0.4, 0.3, 0.3]))
+    weighted = criteria * weights
+    scores = weighted.sum(axis=1) - penalties[indices]
+    best = np.linalg.norm(weighted.max(axis=0) - weighted, axis=1)
+    worst = np.linalg.norm(weighted - weighted.min(axis=0), axis=1)
+    closeness = worst / np.maximum(best + worst, 1e-15)
+    if scores.max() < 0:
+        return None
+    return int(indices[max(range(len(indices)), key=lambda i: (scores[i], closeness[i]))])

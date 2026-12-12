@@ -1,4 +1,5 @@
 """True AeroSandbox integration tests for independent post-optimization validation."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -77,13 +78,13 @@ def test_independent_validation_returns_real_vlm_polar_and_derivatives():
     assert np.isfinite(report["stability"]["cn_beta_per_rad"])
     assert abs(report["cruise"]["cm_about_required_cg"]) < 1e-8
     assert report["cg_mass_balance"]["status"] == "not_verifiable"
-    markdown = _markdown_report({
-        **report,
-        "source": {"run_dir": "test-run", "criterion": "endurance"},
-        "sensitivity": sensitivity_analysis(
-            default_vector("smooth"), job, 1.8, vstall_ms=8.0, baseline=report
-        ),
-    })
+    markdown = _markdown_report(
+        {
+            **report,
+            "source": {"run_dir": "test-run", "criterion": "endurance"},
+            "sensitivity": sensitivity_analysis(default_vector("smooth"), job, 1.8, vstall_ms=8.0, baseline=report),
+        }
+    )
     assert "Cn_beta" in markdown and "Indéterminé" in markdown
     assert "Inventaire massique configuré" in markdown
 

@@ -1,21 +1,26 @@
 """Aérodynamique : atmosphère, traînée de profil par bandes, estimation du décrochage,
 et polaire VLM (AeroSandbox) avec équilibrage par la position du CG."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
+from .cancellation import checkpoint
 from .config import (
     FinConfig,
     JetConfig,
+    JobConfig,
     Mission,
     PropellerConfig,
     Resolution,
     TailConfig,
+    edf_thickness_scale,
     trapz,
 )
+from .errors import DroneOptPhysicsError
 
 # Efficacité de la torsion sur la distribution de portance locale (théorie linéaire, amortie
 # par l'induit). 2*pi/rad * 0.5 -> par degré :
@@ -65,10 +70,12 @@ def _skin_friction_cf(re: np.ndarray, laminar_fraction: float) -> np.ndarray:
     cf_turb = 0.455 / np.log10(re_clipped) ** 2.58
     cf_lam = 1.328 / np.sqrt(re_clipped)
     f = float(laminar_fraction)
-    return f * cf_lam + (1.0 - f) * cf_turb
+    return cast(np.ndarray, f * cf_lam + (1.0 - f) * cf_turb)
 
 
-def _compressibility_beta_array(V: np.ndarray, alt_m: float, *, max_mach: float = 0.85) -> tuple[np.ndarray, np.ndarray]:
+def _compressibility_beta_array(
+    V: np.ndarray, alt_m: float, *, max_mach: float = 0.85
+) -> tuple[np.ndarray, np.ndarray]:
     """Return (mach_array, beta_pg_array) for an airspeed vector at altitude alt_m."""
     a_sound = isa_speed_of_sound(alt_m)
     mach = np.maximum(0.0, V / a_sound)
@@ -98,7 +105,9 @@ def fin_interference_cd0(plan: Mapping[str, Any], fins: FinConfig | None) -> flo
     return float(fins.num_fins * 1.2 * (tc_root**2) * (s_fin / float(plan["S"])))
 
 
-def fin_profile_cd0(plan: Mapping[str, Any], mission: Mission, V, fins: FinConfig | None) -> np.ndarray:
+def fin_profile_cd0(
+    plan: Mapping[str, Any], mission: Mission, V: float | np.ndarray, fins: FinConfig | None
+) -> np.ndarray:
     """Calculate strip-integrated profile and interference CD0 of vertical fins."""
     V = np.atleast_1d(np.asarray(V, dtype=float))
     if fins is None or not fins.enabled:
@@ -121,18 +130,20 @@ def fin_profile_cd0(plan: Mapping[str, Any], mission: Mission, V, fins: FinConfi
     if np.any(mach > 0.3):
         ff_eff = 1.0 + (ff_fin - 1.0) / beta
         cd0_visc = ff_eff * mission.excess_drag * wet_fins / float(plan["S"])
-        return cd0_visc + fin_interference_cd0(plan, fins) / beta
+        return cast(np.ndarray, cd0_visc + fin_interference_cd0(plan, fins) / beta)
     cd0_visc = ff_fin * mission.excess_drag * wet_fins / float(plan["S"])
-    return cd0_visc + fin_interference_cd0(plan, fins)
+    return cast(np.ndarray, cd0_visc + fin_interference_cd0(plan, fins))
 
 
-def tail_profile_cd0(plan: dict | Any, mission: Mission, V, tail: TailConfig | None) -> np.ndarray:
+def tail_profile_cd0(
+    plan: dict[str, Any] | Any, mission: Mission, V: float | np.ndarray, tail: TailConfig | None
+) -> np.ndarray:
     """Calculate zero-lift drag coefficient CD0 of the rear tail body using Raymer/Hoerner form factor."""
     V = np.atleast_1d(np.asarray(V, dtype=float))
     if tail is None or not tail.enabled:
         return np.zeros_like(V, dtype=float)
     rho, mu = isa(mission.altitude_m)
-    re = rho * np.maximum(V, 1e-3) * float(tail.length_m) / mu
+    re = rho * np.maximum(V, 1e-3) * float(tail.body_length_m) / mu
     cf = _skin_friction_cf(re, mission.laminar_fraction)
     ff = float(tail.hoerner_form_factor())
     q_interf = 1.0
@@ -142,14 +153,16 @@ def tail_profile_cd0(plan: dict | Any, mission: Mission, V, tail: TailConfig | N
     ff_eff = (1.0 + (ff - 1.0) / beta) if np.any(mach > 0.3) else ff
     skin = ff_eff * q_interf * cf * (s_wet / max(s_ref, 1e-12))
     if tail.afterbody is not None:
-        root, base = tail.afterbody.areas(np.array([0., 1.]))
+        root, base = tail.afterbody.areas(np.array([0.0, 1.0]))
         # Hoerner base coefficient on frontal area, converted to wing reference area.
-        base_drag = .029 * (base/root)**1.5 / np.sqrt(np.maximum(skin*s_ref/root, 1e-12))
-        return skin + base_drag*root/s_ref + tail.afterbody.upsweep_cd0(s_ref)
+        base_drag = 0.029 * (base / root) ** 1.5 / np.sqrt(np.maximum(skin * s_ref / root, 1e-12))
+        return cast(np.ndarray, skin + base_drag * root / s_ref + tail.afterbody.upsweep_cd0(s_ref))
     return skin
 
 
-def jet_nacelle_cd0(plan: dict | Any, mission: Mission, V, jet: JetConfig | None) -> np.ndarray:
+def jet_nacelle_cd0(
+    plan: dict[str, Any] | Any, mission: Mission, V: float | np.ndarray, jet: JetConfig | None
+) -> np.ndarray:
     """Calculate zero-lift drag coefficient CD0 of the jet/EDF nacelle using Raymer form & interference factors."""
     V = np.atleast_1d(np.asarray(V, dtype=float))
     if jet is None or not jet.enabled:
@@ -236,7 +249,7 @@ def propeller_momentum_performance(
 def profile_cd0(
     plan: Mapping[str, Any],
     mission: Mission,
-    V,
+    V: float | np.ndarray,
     fins: FinConfig | None = None,
     *,
     tail: TailConfig | None = None,
@@ -267,30 +280,35 @@ def profile_cd0(
     cf_lam = 1.328 / np.sqrt(re)
     f = mission.laminar_fraction
     cf = f * cf_lam + (1.0 - f) * cf_turb
-    wet = 4.0 * (1.0 + 0.25 * t) * trapz(cf * cc[None, :], yy, axis=1)   # 2 faces x 2 demi-ailes
+    wet = 4.0 * (1.0 + 0.25 * t) * trapz(cf * cc[None, :], yy, axis=1)  # 2 faces x 2 demi-ailes
     mach, beta = _compressibility_beta_array(V, mission.altitude_m)
     if np.any(mach > 0.3):
         ff_eff = 1.0 + (ff - 1.0) / beta
         cd_wave = np.where(mach > 0.75, 20.0 * (np.minimum(mach, 0.85) - 0.75) ** 4, 0.0)
-        base_cd0 = (
-            ff_eff * mission.excess_drag * wet / plan["S"]
-            + (mission.extra_cda_m2 / plan["S"]) / beta
-            + cd_wave
-        )
+        base_cd0 = ff_eff * mission.excess_drag * wet / plan["S"] + (mission.extra_cda_m2 / plan["S"]) / beta + cd_wave
     else:
         base_cd0 = ff * mission.excess_drag * wet / plan["S"] + mission.extra_cda_m2 / plan["S"]
 
+    if mission.edf_spacing_m:
+        # Apply the same profile model locally to the enlarged centre sections.
+        local_t = t * edf_thickness_scale(yy, mission.edf_spacing_m)
+        local_ff = 1.0 + 2.0 * local_t + 60.0 * local_t**4
+        if np.any(mach > 0.3):
+            local_ff = 1.0 + (local_ff - 1.0) / beta[:, None]
+        body_wet = 4.0 * trapz(cf * cc * (1.0 + 0.25 * local_t) * local_ff, yy, axis=1)
+        old_ff = ff_eff if np.any(mach > 0.3) else ff
+        base_cd0 += mission.excess_drag * (body_wet - wet * old_ff) / plan["S"]
     total_cd0 = base_cd0
     if fins is not None and fins.enabled:
         total_cd0 = total_cd0 + fin_profile_cd0(plan, mission, V, fins)
     if tail is not None and tail.enabled:
         total_cd0 = total_cd0 + tail_profile_cd0(plan, mission, V, tail)
-    if jet is not None and jet.enabled:
+    if jet is not None and jet.enabled and not mission.edf_spacing_m:
         total_cd0 = total_cd0 + jet_nacelle_cd0(plan, mission, V, jet)
-    return total_cd0
+    return cast(np.ndarray, total_cd0)
 
 
-def stall_estimate(design: Mapping[str, Any], plan: Mapping[str, Any], mission: Mission) -> dict:
+def stall_estimate(design: Mapping[str, Any], plan: Mapping[str, Any], mission: Mission) -> dict[str, Any]:
     """Estimate wing CLmax using Schrenk loading and washout corrections.
 
     Args:
@@ -309,7 +327,7 @@ def stall_estimate(design: Mapping[str, Any], plan: Mapping[str, Any], mission: 
     y = np.linspace(0.0, h, 61)
     c = np.interp(y, plan["y"], plan["c"])
     eta = design.get("eta")
-    station_y = plan["y"] if eta is None else np.asarray(eta)*h
+    station_y = np.linspace(0, h, len(design["twists"])) if eta is None else np.asarray(eta) * h
     tw = np.interp(y, station_y, design["twists"])
     c_ell = 4.0 * S / (np.pi * plan["span"]) * np.sqrt(np.clip(1.0 - (y / h) ** 2, 0.0, None))
     s = 0.5 * (c + c_ell) / c
@@ -326,11 +344,19 @@ def stall_estimate(design: Mapping[str, Any], plan: Mapping[str, Any], mission: 
     margin = (clmax_loc - cl_base) / s
     # on ignore l'extrême bout (s -> 0.5, bande peu fiable) mais on garde 98 % de la demi-envergure
     CLmax = float(np.min(margin[:-1]))
-    return {"CLmax": max(CLmax, 0.05), "y": y, "chord": c, "twist": tw, "s": s, "cl_base": cl_base,
-                "clmax_loc": clmax_loc, "Re_loc": re_loc}
+    return {
+        "CLmax": max(CLmax, 0.05),
+        "y": y,
+        "chord": c,
+        "twist": tw,
+        "s": s,
+        "cl_base": cl_base,
+        "clmax_loc": clmax_loc,
+        "Re_loc": re_loc,
+    }
 
 
-def spanwise_cl(stall: dict, CL: float) -> np.ndarray:
+def spanwise_cl(stall: dict[str, Any], CL: float) -> np.ndarray:
     """Calculate the spanwise section lift coefficient at a specified wing CL.
 
     Args:
@@ -341,10 +367,12 @@ def spanwise_cl(stall: dict, CL: float) -> np.ndarray:
         Local section lift coefficients along the span.
     """
     assert np.isfinite(CL)
-    return CL * stall["s"] + stall["cl_base"]
+    return cast(np.ndarray, CL * stall["s"] + stall["cl_base"])
 
 
-def spanwise_lift_distribution(x_vec, job, cl_cruise: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def spanwise_lift_distribution(
+    x_vec: np.ndarray, job: JobConfig, cl_cruise: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute spanwise stations, local cruise cl, and Reynolds-adjusted clmax."""
     from .config import decode, planform
 
@@ -358,7 +386,7 @@ def spanwise_lift_distribution(x_vec, job, cl_cruise: float) -> tuple[np.ndarray
 # --------------------------------------------------------------------------- #
 # VLM
 # --------------------------------------------------------------------------- #
-def _validate_airplane_for_vlm(airplane) -> None:
+def _validate_airplane_for_vlm(airplane: Any) -> None:
     """Validate that an AeroSandbox Airplane has non-degenerate lifting surfaces before VLM solve."""
     wings = getattr(airplane, "wings", None)
     if not wings:
@@ -387,14 +415,22 @@ def _validate_airplane_for_vlm(airplane) -> None:
             prev_xyz = xyz
 
 
-def _vlm(airplane, V, alpha, beta, atm, res: Resolution) -> dict:
+def dynamic_pressure(rho: float, speed: float) -> float:
+    """Return q in Pa from density in kg/m³ and true airspeed in m/s."""
+    q = 0.5 * rho * speed * speed
+    if speed <= 0 or not np.isfinite(q) or q <= 1e-9:
+        raise DroneOptPhysicsError("Pression dynamique nulle ou non physique")
+    return float(q)
+
+
+def _vlm(airplane: Any, V: float | np.ndarray, alpha: float, beta: float, atm: Any, res: Resolution) -> dict[str, Any]:
     """Run one AeroSandbox vortex-lattice case and flatten finite scalar results.
 
     Args:
         airplane: AeroSandbox airplane model.
         V: Flight speed in meters per second.
-        alpha: Angle of attack in degrees.
-        beta: Sideslip angle in degrees.
+        alpha: Angle of attack in radians.
+        beta: Sideslip angle in radians.
         atm: AeroSandbox atmosphere object.
         res: VLM panel resolution.
 
@@ -403,25 +439,30 @@ def _vlm(airplane, V, alpha, beta, atm, res: Resolution) -> dict:
     """
     import aerosandbox as asb
 
+    checkpoint()
     v_val, a_val, b_val = float(V), float(alpha), float(beta)
     if not (np.isfinite(v_val) and v_val > 0.0 and np.isfinite(a_val) and np.isfinite(b_val)):
         raise ValueError(f"Point de vol VLM invalide (V={V}, alpha={alpha}, beta={beta}).")
     _validate_airplane_for_vlm(airplane)
 
-    op = asb.OperatingPoint(atmosphere=atm, velocity=v_val, alpha=a_val, beta=b_val)
+    op = asb.OperatingPoint(
+        atmosphere=atm, velocity=v_val, alpha=float(np.degrees(a_val)), beta=float(np.degrees(b_val))
+    )
     vlm = asb.VortexLatticeMethod(
-        airplane=airplane, op_point=op,
-        spanwise_resolution=res.spanwise, chordwise_resolution=res.chordwise,
+        airplane=airplane,
+        op_point=op,
+        spanwise_resolution=res.spanwise,
+        chordwise_resolution=res.chordwise,
     )
     r = vlm.run()
     out = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in r.items() if np.size(v) == 1}
     derivatives = getattr(airplane, "afterbody_derivatives", None)
     if derivatives is not None:
         normal, pitch, yaw = derivatives
-        out["CL"] += normal*np.radians(a_val)
-        out["Cm"] += pitch*np.radians(a_val)
-        out["CY"] -= normal*np.radians(b_val)
-        out["Cn"] += yaw*np.radians(b_val)
+        out["CL"] += normal * a_val
+        out["Cm"] += pitch * a_val
+        out["CY"] -= normal * b_val
+        out["Cn"] += yaw * b_val
     for req_key in ("CL", "Cm", "CD", "Cn", "Cl", "CY"):
         if req_key not in out or not np.isfinite(out[req_key]):
             raise ValueError(f"Divergence VLM : coefficient {req_key!r} manquant ou non fini.")
@@ -429,7 +470,7 @@ def _vlm(airplane, V, alpha, beta, atm, res: Resolution) -> dict:
 
 
 def directional_stability_vlm(
-    airplane,
+    airplane: Any,
     mission: Mission,
     res: Resolution,
     alpha_deg: float = 0.0,
@@ -442,9 +483,9 @@ def directional_stability_vlm(
         raise ValueError("beta_deg doit être fini et non nul pour calculer les dérivées directionnelles.")
     atm = asb.Atmosphere(altitude=mission.altitude_m)
     V = mission.v_cruise
-    r0 = _vlm(airplane, V, alpha_deg, 0.0, atm, res)
-    rb = _vlm(airplane, V, alpha_deg, beta_deg, atm, res)
-    beta_rad = float(np.radians(beta_deg))
+    alpha_rad, beta_rad = float(np.radians(alpha_deg)), float(np.radians(beta_deg))
+    r0 = _vlm(airplane, V, alpha_rad, 0.0, atm, res)
+    rb = _vlm(airplane, V, alpha_rad, beta_rad, atm, res)
     return {
         "Cn_0": float(r0["Cn"]),
         "CY_0": float(r0["CY"]),
@@ -456,7 +497,7 @@ def directional_stability_vlm(
 
 
 def vlm_trim(
-    airplane,
+    airplane: Any,
     mission: Mission,
     res: Resolution,
     CL_req: float,
@@ -468,7 +509,7 @@ def vlm_trim(
     delta_alpha_deg: float = 1.0,
     mach: float | None = None,
     c_ref_override: float | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Solve longitudinal VLM trim CG, neutral point, static margin, induced drag, and optional Cn_beta.
 
     Trim CG places pitch moment at cruise to zero: x_cg = x_ref - (Cm_ref / CL_req) * c_ref.
@@ -488,35 +529,40 @@ def vlm_trim(
     beta_pg = prandtl_glauert_factor(eff_mach)
 
     s_ref, c_ref_ap, x_ref = float(airplane.s_ref), float(airplane.c_ref), float(airplane.xyz_ref[0])
+    dynamic_pressure(isa(mission.altitude_m)[0], V)
+    for reference in (s_ref, c_ref_ap, c_ref_override):
+        if reference is not None and (not np.isfinite(reference) or reference <= 1e-9):
+            raise DroneOptPhysicsError("Surface ou corde de référence nulle ou non physique")
     c_ref = (
         float(c_ref_override)
         if (c_ref_override is not None and np.isfinite(c_ref_override) and c_ref_override > 0.0)
         else c_ref_ap
     )
 
+    alpha_probe = float(np.radians(alpha_probe))
     r0 = _vlm(airplane, V, 0.0, 0.0, atm, res)
     r1 = _vlm(airplane, V, alpha_probe, 0.0, atm, res)
     if abs(r1["CL"] - r0["CL"]) <= 1e-9:
         raise ValueError("Pente de portance VLM quasi nulle : impossible de résoudre le trim.")
 
-    da = np.radians(alpha_probe)
+    da = alpha_probe
     cl_incomp_req = beta_pg * cl_target
     if centered_diff:
-        d_step = float(delta_alpha_deg)
+        d_step = float(np.radians(delta_alpha_deg))
         if not np.isfinite(d_step) or d_step <= 0.0:
             raise ValueError(f"delta_alpha_deg doit être > 0 (reçu {delta_alpha_deg!r}).")
         alpha_est = float(alpha_probe * (cl_incomp_req - r0["CL"]) / (r1["CL"] - r0["CL"]))
         rm = _vlm(airplane, V, alpha_est - d_step, 0.0, atm, res)
         rp = _vlm(airplane, V, alpha_est + d_step, 0.0, atm, res)
-        da2 = np.radians(2.0 * d_step)
+        da2 = 2.0 * d_step
         cla_incomp = (rp["CL"] - rm["CL"]) / da2
         cma_incomp = (rp["Cm"] - rm["Cm"]) / da2
         if not np.isfinite(cla_incomp) or cla_incomp <= 0.5:
             raise ValueError(f"pente de portance non physique ({cla_incomp:.2f}/rad)")
         cl_mid = 0.5 * (rp["CL"] + rm["CL"])
         cm_mid = 0.5 * (rp["Cm"] + rm["Cm"])
-        alpha_trim = float(alpha_est + np.degrees((cl_incomp_req - cl_mid) / cla_incomp))
-        cm_ref_incomp = float(cm_mid + cma_incomp * np.radians(alpha_trim - alpha_est))
+        alpha_trim = float(alpha_est + (cl_incomp_req - cl_mid) / cla_incomp)
+        cm_ref_incomp = float(cm_mid + cma_incomp * (alpha_trim - alpha_est))
     else:
         cla_incomp = (r1["CL"] - r0["CL"]) / da
         cma_incomp = (r1["Cm"] - r0["Cm"]) / da
@@ -536,6 +582,8 @@ def vlm_trim(
         Cm_ref = float(cm_ref_incomp)
         cm0_ref = float(r0["Cm"])
 
+    if not np.isfinite([CLa, Cma, Cm_ref, x_ref]).all() or CLa <= 1e-9:
+        raise DroneOptPhysicsError("Dérivées de trim invalides")
     x_np = float(x_ref - (Cma / CLa) * c_ref)
     x_cg = float(x_ref - (Cm_ref / cl_target) * c_ref)
     sm = float((x_np - x_cg) / c_ref)
@@ -552,8 +600,8 @@ def vlm_trim(
     if check_directional:
         if not np.isfinite(beta_probe) or beta_probe == 0.0:
             raise ValueError(f"beta_probe invalide : {beta_probe!r}")
-        rb = _vlm(airplane, V, alpha_trim, beta_probe, atm, res)
-        beta_rad = np.radians(beta_probe)
+        beta_rad = float(np.radians(beta_probe))
+        rb = _vlm(airplane, V, alpha_trim, beta_rad, atm, res)
         cnb = float((rb["Cn"] - rt["Cn"]) / beta_rad)
         clb = float((rb["Cl"] - rt["Cl"]) / beta_rad)
         if not (np.isfinite(cnb) and np.isfinite(clb)):
@@ -565,7 +613,8 @@ def vlm_trim(
         "x_ref": x_ref,
         "CLa": CLa,
         "Cma": Cma,
-        "alpha_trim": alpha_trim,
+        "alpha_trim_rad": alpha_trim,
+        "alpha_trim": float(np.degrees(alpha_trim)),
         "Cm_ref": Cm_ref,
         "cm_trim": cm_trim,
         "Cm0": cm0_ref,
@@ -596,11 +645,7 @@ def compute_vlm_polar(
 
     from .geometry import build_airplane
 
-    alpha_target = float(
-        alpha_ref_deg
-        if alpha_ref_deg is not None
-        else getattr(job.mission, "alpha_deg", 3.0)
-    )
+    alpha_target = float(alpha_ref_deg if alpha_ref_deg is not None else getattr(job.mission, "alpha_deg", 3.0))
     base_alphas = list(alphas_deg) if alphas_deg is not None else [-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
     alpha_list = sorted({round(float(a), 6) for a in [*base_alphas, alpha_target]})
 
@@ -621,7 +666,7 @@ def compute_vlm_polar(
     res = res_override or job.resolution
     cd0 = float(profile_cd0(plan, job.mission, v_inf, fins=job.fins, tail=tail_cfg, jet=jet_cfg)[0])
     rho, _ = isa(float(job.mission.altitude_m))
-    q_dyn = max(0.5 * rho * (v_inf**2), 1e-6)
+    q_dyn = dynamic_pressure(rho, v_inf)
     mach = float(v_inf / isa_speed_of_sound(float(job.mission.altitude_m)))
     beta_pg = prandtl_glauert_factor(mach)
 
@@ -636,6 +681,7 @@ def compute_vlm_polar(
 
     target_rounded = round(alpha_target, 6)
     for alpha in alpha_list:
+        checkpoint()
         op = asb.OperatingPoint(atmosphere=atm, velocity=v_inf, alpha=float(alpha), beta=0.0)
         vlm = asb.VortexLatticeMethod(
             airplane=airplane,
@@ -689,7 +735,9 @@ def compute_vlm_polar(
                 "delta_cp": np.asarray(delta_cp, dtype=float).reshape(-1),
             }
 
-    cl_for_span = float(cl_cruise if (cl_cruise is not None and np.isfinite(cl_cruise)) else flight_point.get("CL", 0.2))
+    cl_for_span = float(
+        cl_cruise if (cl_cruise is not None and np.isfinite(cl_cruise)) else flight_point.get("CL", 0.2)
+    )
     y_span, cl_span, clmax_loc = spanwise_lift_distribution(x_vec, job, cl_for_span)
     return {
         "alphas_deg": [float(a) for a in alpha_list],

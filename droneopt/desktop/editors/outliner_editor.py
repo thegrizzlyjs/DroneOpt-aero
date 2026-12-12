@@ -1,4 +1,5 @@
 """Éditeur Outliner hiérarchique pour DroneOpt Studio."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -187,14 +188,8 @@ class OutlinerEditor(QFrame):
         if job is not None:
             self._job = job
 
-        prev_vis = {
-            k: bool(item.data(0, ROLE_VISIBLE))
-            for k, item in self._items_by_key.items()
-        }
-        prev_wire = {
-            k: bool(item.data(0, ROLE_WIREFRAME))
-            for k, item in self._items_by_key.items()
-        }
+        prev_vis = {k: bool(item.data(0, ROLE_VISIBLE)) for k, item in self._items_by_key.items()}
+        prev_wire = {k: bool(item.data(0, ROLE_WIREFRAME)) for k, item in self._items_by_key.items()}
 
         self.tree.blockSignals(True)
         try:
@@ -250,6 +245,8 @@ class OutlinerEditor(QFrame):
             if item_key == "tail_empennage" and advanced.empennage_type != "none":
                 return f"Empennage · {advanced.empennage_type}"
             if item_key == "tail_cone":
+                if advanced.architecture == "twin_boom":
+                    return "Fuselage central"
                 return f"Carénage · {advanced.profile_law}"
         if item_key == "tail_cone":
             if not job.tail.enabled:

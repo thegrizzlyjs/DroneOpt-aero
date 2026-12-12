@@ -1,4 +1,5 @@
 """Onglet 5 : Export CAO STL/STEP, Package CFD SU2 autonome et Rapport d'Homologation."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -177,9 +178,7 @@ class ExportTab(QWidget):
                 "Générer et inclure le maillage tétraédrique Gmsh (mesh.su2) dans l'archive."
             )
             self.btn_export_step.setEnabled(True)
-            self.btn_export_step.setToolTip(
-                "Exporter l'assemblage solide B-Rep au format ISO-10303-21 STEP (.step)."
-            )
+            self.btn_export_step.setToolTip("Exporter l'assemblage solide B-Rep au format ISO-10303-21 STEP (.step).")
         else:
             self.chk_include_volume_mesh.setChecked(False)
             self.chk_include_volume_mesh.setEnabled(False)
@@ -258,7 +257,9 @@ class ExportTab(QWidget):
         source_case_dir: Path | str | None = None,
     ) -> Path:
         """Export standalone SU2 cluster simulation archive (.zip)."""
-        out_path = Path(filepath) if filepath is not None else self.output_dir() / f"{self._job.name or 'drone'}_su2.zip"
+        out_path = (
+            Path(filepath) if filepath is not None else self.output_dir() / f"{self._job.name or 'drone'}_su2.zip"
+        )
         res = export_standalone_cfd_package(
             self._job,
             out_path,
@@ -286,7 +287,7 @@ class ExportTab(QWidget):
             try:
                 self._viewport.capture_screenshot(shot_path, scale=1, transparent_background=True)
                 screenshot_name = shot_path.name
-            except Exception:
+            except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError):
                 screenshot_name = None
 
         md_text = build_certification_report_markdown(

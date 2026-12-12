@@ -1,4 +1,5 @@
 """Tests end-to-end de parité fonctionnelle complète entre le backend métier et le Studio 3D."""
+
 from __future__ import annotations
 
 import json

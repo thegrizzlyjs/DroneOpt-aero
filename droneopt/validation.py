@@ -1,4 +1,5 @@
 """Independent post-optimization validation using native AeroSandbox VLM objects."""
+
 from __future__ import annotations
 
 import argparse
@@ -10,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from .config import JobConfig, decode, keys_for, planform
+from .geometry import body_section
 from .structure import compute_base_wing_mass, converge_mass
 
 CN_BETA_WARNING_THRESHOLD = 0.001
@@ -19,9 +21,7 @@ def _airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int 
     """Build the design's cambered/reflexed section coordinates for AeroSandbox."""
     beta = np.linspace(0.0, np.pi, n)
     x = 0.5 * (1.0 - np.cos(beta))
-    yt = 5.0 * thickness * (
-        0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4
-    )
+    yt = 5.0 * thickness * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1036 * x**4)
     yc = 4.0 * camber * x * (1.0 - x) - 6.75 * reflex * x**2 * (1.0 - x)
     dyc = 4.0 * camber * (1.0 - 2.0 * x) - 6.75 * reflex * (2.0 * x - 3.0 * x**2)
     theta = np.arctan(dyc)
@@ -30,7 +30,7 @@ def _airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int 
     return np.column_stack((np.r_[xu[::-1], xl[1:]], np.r_[yu[::-1], yl[1:]]))
 
 
-def build_native_airplane(x: np.ndarray, job: JobConfig):
+def build_native_airplane(x: np.ndarray, job: JobConfig) -> Any:
     """Construct an AeroSandbox airplane directly from the decoded design."""
     import aerosandbox as asb
 
@@ -38,16 +38,18 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
     plan = planform(design)
     airfoil = asb.Airfoil(
         name="independent-validation-section",
-        coordinates=_airfoil_coordinates(
-            design["camber"], design["reflex"], job.mission.thickness_ratio
-        ),
+        coordinates=_airfoil_coordinates(design["camber"], design["reflex"], job.mission.thickness_ratio),
     )
     sections = [
         asb.WingXSec(
             xyz_le=[float(plan["x_le"][i]), float(plan["y"][i]), 0.0],
             chord=float(plan["c"][i]),
             twist=float(design.twist_at(plan["y"][i])),
-            airfoil=airfoil,
+            airfoil=asb.Airfoil(
+                name="edf", coordinates=body_section(np.asarray(airfoil.coordinates), plan.y[i], design.edf_spacing_m)
+            )
+            if design.edf_spacing_m
+            else airfoil,
         )
         for i in range(len(plan["y"]))
     ]
@@ -89,7 +91,7 @@ def build_native_airplane(x: np.ndarray, job: JobConfig):
     return airplane, design, plan, x_ref
 
 
-def _vlm(airplane, job: JobConfig, speed: float, alpha: float, beta: float) -> dict[str, float]:
+def _vlm(airplane: Any, job: JobConfig, speed: float, alpha: float, beta: float) -> dict[str, float]:
     """Run the real AeroSandbox VLM and extract scalar coefficients."""
     import aerosandbox as asb
 
@@ -105,13 +107,10 @@ def _vlm(airplane, job: JobConfig, speed: float, alpha: float, beta: float) -> d
         spanwise_resolution=max(12, job.resolution.spanwise),
         chordwise_resolution=max(8, job.resolution.chordwise),
     ).run()
-    return {
-        key: float(np.asarray(result[key]).reshape(-1)[0])
-        for key in ("CL", "CD", "Cm", "Cn")
-    }
+    return {key: float(np.asarray(result[key]).reshape(-1)[0]) for key in ("CL", "CD", "Cm", "Cn")}
 
 
-def _parasite_cd0(plan: dict, job: JobConfig, speed: float) -> float:
+def _parasite_cd0(plan: dict[str, Any], job: JobConfig, speed: float) -> float:
     """Estimate viscous and external parasite drag separately from the VLM."""
     import aerosandbox as asb
 
@@ -125,19 +124,16 @@ def _parasite_cd0(plan: dict, job: JobConfig, speed: float) -> float:
     reynolds = np.clip(rho * speed * chord / mu, 2e4, None)
     cf_laminar = 1.328 / np.sqrt(reynolds)
     cf_turbulent = 0.455 / np.log10(reynolds) ** 2.58
-    cf = (
-        job.mission.laminar_fraction * cf_laminar
-        + (1.0 - job.mission.laminar_fraction) * cf_turbulent
-    )
+    cf = job.mission.laminar_fraction * cf_laminar + (1.0 - job.mission.laminar_fraction) * cf_turbulent
     wet_area_integral = 4.0 * (1.0 + 0.25 * thickness) * np.trapezoid(cf * chord, y)
     return float(
-        form_factor * job.mission.excess_drag * wet_area_integral / plan["S"]
-        + job.mission.extra_cda_m2 / plan["S"]
+        form_factor * job.mission.excess_drag * wet_area_integral / plan["S"] + job.mission.extra_cda_m2 / plan["S"]
     )
 
 
-def directional_stability(airplane, job: JobConfig, speed: float, alpha: float,
-                          beta_step_deg: float = 1.0) -> dict:
+def directional_stability(
+    airplane: Any, job: JobConfig, speed: float, alpha: float, beta_step_deg: float = 1.0
+) -> dict[str, Any]:
     """Estimate Cn_beta by a central finite difference of real VLM solutions."""
     minus = _vlm(airplane, job, speed, alpha, -beta_step_deg)["Cn"]
     plus = _vlm(airplane, job, speed, alpha, beta_step_deg)["Cn"]
@@ -149,8 +145,9 @@ def directional_stability(airplane, job: JobConfig, speed: float, alpha: float,
     }
 
 
-def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: list[float],
-                  mass_breakdown: dict | None) -> dict:
+def _mass_balance(
+    design_mass_kg: float, target_cg_m: float, stable_range_m: list[float], mass_breakdown: dict[str, Any] | None
+) -> dict[str, Any]:
     if not mass_breakdown:
         return {
             "status": "not_verifiable",
@@ -182,8 +179,7 @@ def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: lis
         mobile = movable[0]
         mobile_mass = float(mobile["mass_kg"])
         fixed_moment = sum(
-            float(component["mass_kg"]) * float(component["x_m"])
-            for component in components if component is not mobile
+            float(component["mass_kg"]) * float(component["x_m"]) for component in components if component is not mobile
         )
         required_x = (target_cg_m * total - fixed_moment) / mobile_mass
         lower, upper = map(float, mobile["x_bounds_m"])
@@ -198,22 +194,18 @@ def _mass_balance(design_mass_kg: float, target_cg_m: float, stable_range_m: lis
     else:
         if any("x_m" not in component for component in components):
             raise ValueError("Chaque composant fixe doit définir sa position 'x_m'.")
-        x_cg = sum(
-            float(component["mass_kg"]) * float(component["x_m"])
-            for component in components
-        ) / total
+        x_cg = sum(float(component["mass_kg"]) * float(component["x_m"]) for component in components) / total
         result.update(
             achieved_cg_m=float(x_cg),
             battery_position_feasible=bool(stable_range_m[0] <= x_cg <= stable_range_m[1]),
         )
-    result["achieved_cg_in_stable_range"] = bool(
-        stable_range_m[0] <= result["achieved_cg_m"] <= stable_range_m[1]
-    )
+    result["achieved_cg_in_stable_range"] = bool(stable_range_m[0] <= result["achieved_cg_m"] <= stable_range_m[1])
     return result
 
 
-def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
-                               design_mass_kg: float) -> dict:
+def _configured_mass_inventory(
+    job: JobConfig, plan: dict[str, Any], cg_trim_x_m: float, design_mass_kg: float
+) -> dict[str, Any]:
     """Recompute and report the job's configured inventory without claiming measurements."""
     inventory = job.mass_breakdown
     result: dict[str, Any] = {
@@ -229,7 +221,9 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
                 "provisional": bool(getattr(component, "provisional", True)),
             }
             for component in inventory.components()
-        ] if inventory.enabled else [],
+        ]
+        if inventory.enabled
+        else [],
     }
     if not inventory.enabled:
         result["status"] = "not_enabled"
@@ -255,7 +249,9 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
             "cg_error_mac": cg_error_mac,
             "cg_aligned": cg_error_mac <= job.constraints.cg_tolerance_mac,
             "inertia_kg_m2": {
-                "Ixx_kg_m2": mass.i_xx, "Iyy_kg_m2": mass.i_yy, "Izz_kg_m2": mass.i_zz,
+                "Ixx_kg_m2": mass.i_xx,
+                "Iyy_kg_m2": mass.i_yy,
+                "Izz_kg_m2": mass.i_zz,
                 "Ixz_kg_m2": mass.i_xz,
             },
         }
@@ -272,28 +268,40 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
             float(plan["c"][-1]), float(plan["x_le"][-1]), half_span_m=half_span
         )
         for comp in winglet_components:
-            result["components"].append({
-                "name": comp.name,
-                "mass_kg": float(comp.mass_kg),
-                "x_m": float(comp.x_m),
-                "y_m": float(comp.y_m),
-                "z_m": float(comp.z_m),
-                "provisional": bool(comp.provisional),
-            })
+            result["components"].append(
+                {
+                    "name": comp.name,
+                    "mass_kg": float(comp.mass_kg),
+                    "x_m": float(comp.x_m),
+                    "y_m": float(comp.y_m),
+                    "z_m": float(comp.z_m),
+                    "provisional": bool(comp.provisional),
+                }
+            )
 
     inventory_mass = inventory.fixed_mass_kg()
-    fixed_mass = inventory_mass + winglet_mass
-    structure_override = (
-        inventory.manual_wing_structure_mass_kg
-        if inventory.structure_mode == "manual" else None
-    )
+    engines = job.jet.components(plan, tail=job.tail) if job.active_propulsion_mode == "jet" else []
+    for component in engines:
+        result["components"].append(
+            {
+                "name": component.name,
+                "mass_kg": component.mass_kg,
+                "x_m": component.x_m,
+                "y_m": component.y_m,
+                "z_m": component.z_m,
+                "provisional": component.provisional,
+            }
+        )
+    fixed_mass = inventory_mass + winglet_mass + sum(c.mass_kg for c in engines)
+    structure_override = inventory.manual_wing_structure_mass_kg if inventory.structure_mode == "manual" else None
     structure_cg = (
         (
             inventory.manual_wing_structure_cg_x_m,
             inventory.manual_wing_structure_cg_y_m,
             inventory.manual_wing_structure_cg_z_m,
         )
-        if inventory.structure_mode == "manual" else None
+        if inventory.structure_mode == "manual"
+        else None
     )
     estimated_mass, structure = converge_mass(
         plan,
@@ -313,6 +321,7 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
         ),
         winglet_mass_kg=float(winglet_mass),
         winglet_cg_m=(float(winglet_x), float(winglet_y), float(winglet_z)),
+        extra_components=engines,
         cg_tolerance_mac=float(job.constraints.cg_tolerance_mac),
     )
     if np.isfinite(cg_res.battery_x_opt_m) and result["components"]:
@@ -331,7 +340,7 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
                 float(structure.get("Iyy_cg_kg_m2", 0.0)),
                 float(structure.get("Izz_cg_kg_m2", 0.0)),
             ),
-            extra_components=winglet_components,
+            extra_components=[*winglet_components, *engines],
             battery_x_override_m=cg_res.battery_x_opt_m,
         ).to_dict()
         if cg_res.battery_fits_bay
@@ -341,13 +350,9 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
     result.update(
         status="provisional_estimate" if inventory.source_is_provisional else "measured_hardware",
         structure_mode=inventory.structure_mode,
-        battery_dimensions_m=[
-            float(battery.dim_x_m), float(battery.dim_y_m), float(battery.dim_z_m)
-        ],
+        battery_dimensions_m=[float(battery.dim_x_m), float(battery.dim_y_m), float(battery.dim_z_m)],
         battery_x_bounds_m=[float(battery.x_min_m), float(battery.x_max_m)],
-        battery_x_travel_m=[
-            float(cg_res.battery_x_travel_min_m), float(cg_res.battery_x_travel_max_m)
-        ],
+        battery_x_travel_m=[float(cg_res.battery_x_travel_min_m), float(cg_res.battery_x_travel_max_m)],
         battery_x_m=float(battery.x_m),
         battery_x_required_m=float(cg_res.battery_x_required_m),
         battery_x_opt_m=float(cg_res.battery_x_opt_m),
@@ -377,9 +382,14 @@ def _configured_mass_inventory(job: JobConfig, plan: dict, cg_trim_x_m: float,
     return result
 
 
-def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
-                    mass_breakdown: dict | None = None, alpha_range_deg: tuple[float, float] = (-8, 18),
-                    alpha_step_deg: float = 0.5) -> dict:
+def validate_design(
+    x: np.ndarray,
+    job: JobConfig,
+    mass_kg: float,
+    mass_breakdown: dict[str, Any] | None = None,
+    alpha_range_deg: tuple[float, float] = (-8, 18),
+    alpha_step_deg: float = 0.5,
+) -> dict[str, Any]:
     """Create an independent VLM polar, stability derivatives, and CG check."""
     if not np.isfinite(mass_kg) or mass_kg <= 0:
         raise ValueError("La masse du design doit être positive et finie.")
@@ -396,8 +406,7 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     cds = cds_vlm + cd0_model
     if cl_required < np.min(cls) or cl_required > np.max(cls):
         raise ValueError(
-            f"CL de croisière requis ({cl_required:.4g}) hors de la polaire "
-            f"[{np.min(cls):.4g}, {np.max(cls):.4g}]."
+            f"CL de croisière requis ({cl_required:.4g}) hors de la polaire [{np.min(cls):.4g}, {np.max(cls):.4g}]."
         )
     alpha_trim = float(np.interp(cl_required, cls, alphas))
     cruise_ref = _vlm(airplane, job, speed, alpha_trim, 0.0)
@@ -412,14 +421,11 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     x_cg_required = x_ref - cruise_ref["Cm"] / cl_required * float(plan["mac"])
     cma_about_required_cg = cma + cla * (x_cg_required - x_ref) / float(plan["mac"])
     static_margin = (x_np - x_cg_required) / float(plan["mac"])
-    mass_inventory = _configured_mass_inventory(
-        job, plan, float(x_cg_required), float(mass_kg)
-    )
+    mass_inventory = _configured_mass_inventory(job, plan, float(x_cg_required), float(mass_kg))
     cnb = directional_stability(airplane, job, speed, alpha_trim)
     beta_values = np.arange(-5.0, 5.01, 1.0)
     beta_curve = [
-        {"beta_deg": float(beta), "Cn": _vlm(airplane, job, speed, alpha_trim, beta)["Cn"]}
-        for beta in beta_values
+        {"beta_deg": float(beta), "Cn": _vlm(airplane, job, speed, alpha_trim, beta)["Cn"]} for beta in beta_values
     ]
     positive = (cls > 0) & (cds > 0)
     ld = np.divide(cls, cds, out=np.full_like(cls, np.nan), where=positive)
@@ -447,9 +453,9 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
             "taper_ratio": float(job.winglets.taper_ratio) if job.winglets.enabled else 0.0,
             "toe_in_deg": float(job.winglets.toe_in_deg) if job.winglets.enabled else 0.0,
             "estimated_mass_kg": (
-                float(job.winglets.mass_properties(
-                    float(plan["c"][-1]), float(plan["x_le"][-1])
-                )[0]) if job.winglets.enabled else 0.0
+                float(job.winglets.mass_properties(float(plan["c"][-1]), float(plan["x_le"][-1]))[0])
+                if job.winglets.enabled
+                else 0.0
             ),
             "mass_data_provisional": bool(job.winglets.source_is_provisional),
         },
@@ -458,9 +464,7 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
             "cl_required": float(cl_required),
             "alpha_deg": alpha_trim,
             "cm_about_aerodynamic_reference": float(cruise_ref["Cm"]),
-            "cm_about_required_cg": float(
-                cruise_ref["Cm"] + cl_required * (x_cg_required - x_ref) / plan["mac"]
-            ),
+            "cm_about_required_cg": float(cruise_ref["Cm"] + cl_required * (x_cg_required - x_ref) / plan["mac"]),
             "cd0_model": cd0_model,
             "cd_vlm": float(cruise_ref["CD"]),
             "cd_total_model": float(cruise_ref["CD"] + cd0_model),
@@ -476,9 +480,7 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
             "required_cg_x_m": float(x_cg_required),
             "static_margin_mac": float(static_margin),
         },
-        "cg_mass_balance": _mass_balance(
-            float(mass_kg), float(x_cg_required), stable_range, mass_breakdown
-        ),
+        "cg_mass_balance": _mass_balance(float(mass_kg), float(x_cg_required), stable_range, mass_breakdown),
         "mass_inventory": mass_inventory,
         "polar_summary": {
             "max_cl_cd": float(ld[max_ld_idx]),
@@ -496,9 +498,7 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
                 "CD": float(cds[i]),
                 "CD_VLM": float(cds_vlm[i]),
                 "CD0_model": cd0_model,
-                "Cm": float(
-                    point["Cm"] + point["CL"] * (x_cg_required - x_ref) / float(plan["mac"])
-                ),
+                "Cm": float(point["Cm"] + point["CL"] * (x_cg_required - x_ref) / float(plan["mac"])),
                 "Cm_ref": float(point["Cm"]),
                 "Cn": float(point["Cn"]),
                 "CL_CD": float(ld[i]) if np.isfinite(ld[i]) else None,
@@ -519,16 +519,15 @@ def validate_design(x: np.ndarray, job: JobConfig, mass_kg: float,
     }
 
 
-def _static_margin_at_mass(airplane, job: JobConfig, plan: dict, x_ref: float,
-                           mass_kg: float, baseline: dict) -> float:
+def _static_margin_at_mass(
+    airplane: Any, job: JobConfig, plan: dict[str, Any], x_ref: float, mass_kg: float, baseline: dict[str, Any]
+) -> float:
     """Re-trim locally around the baseline VLM cruise point for a mass change."""
     import aerosandbox as asb
 
     rho = float(asb.Atmosphere(altitude=job.mission.altitude_m).density())
     speed = float(job.mission.v_cruise)
-    cl_required = mass_kg * job.mission.g / (
-        0.5 * rho * speed**2 * float(plan["S"])
-    )
+    cl_required = mass_kg * job.mission.g / (0.5 * rho * speed**2 * float(plan["S"]))
     base_cl = float(baseline["cruise"]["cl_required"])
     base_alpha = float(baseline["cruise"]["alpha_deg"])
     cla = float(baseline["stability"]["cl_alpha_per_rad"])
@@ -544,8 +543,9 @@ def _static_margin_at_mass(airplane, job: JobConfig, plan: dict, x_ref: float,
     return float((x_np - x_cg) / float(plan["mac"]))
 
 
-def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_ms: float,
-                         baseline: dict) -> dict:
+def sensitivity_analysis(
+    x: np.ndarray, job: JobConfig, mass_kg: float, vstall_ms: float, baseline: dict[str, Any]
+) -> dict[str, Any]:
     """Evaluate endurance robustness to parasite drag, mass, and CG perturbations."""
     import aerosandbox as asb
     from scipy.optimize import minimize_scalar
@@ -558,8 +558,11 @@ def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_m
     mac = float(plan["mac"])
     static_margin_base = float(baseline["stability"]["static_margin_mac"])
 
-    def performance(mass: float, parasite_scale: float) -> dict:
+    def performance(mass: float, parasite_scale: float) -> dict[str, Any]:
+        """Estimate performance for mass in kg and a dimensionless drag multiplier."""
+
         def power(speed: float) -> float:
+            """Compute power in watts at true airspeed in m/s."""
             q = 0.5 * rho * speed**2
             cl = mass * job.mission.g / (q * float(plan["S"]))
             cd_i = cd_i_factor * cl**2
@@ -580,9 +583,7 @@ def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_m
         if speed_cruise >= lower and power(speed_cruise) <= p_endurance:
             v_endurance = speed_cruise
             p_endurance = power(speed_cruise)
-        endurance = (
-            60.0 * job.mission.battery_wh * job.mission.battery_usable / p_endurance
-        )
+        endurance = 60.0 * job.mission.battery_wh * job.mission.battery_usable / p_endurance
         return {
             "endurance_min": float(endurance),
             "v_endurance_m_s": v_endurance,
@@ -601,9 +602,7 @@ def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_m
     ):
         perf = performance(mass, parasite_scale)
         if parameter == "mass":
-            static_margin = _static_margin_at_mass(
-                airplane, job, plan, x_ref, mass, baseline
-            )
+            static_margin = _static_margin_at_mass(airplane, job, plan, x_ref, mass, baseline)
         else:
             static_margin = static_margin_base - cg_delta / mac
         scenarios.append(
@@ -612,13 +611,11 @@ def sensitivity_analysis(x: np.ndarray, job: JobConfig, mass_kg: float, vstall_m
                 "parameter": parameter,
                 "perturbation_fraction": amount,
                 **perf,
-                "endurance_change_percent": 100.0
-                * (perf["endurance_min"] / baseline_perf["endurance_min"] - 1.0),
+                "endurance_change_percent": 100.0 * (perf["endurance_min"] / baseline_perf["endurance_min"] - 1.0),
                 "v_endurance_change_percent": 100.0
                 * (perf["v_endurance_m_s"] / baseline_perf["v_endurance_m_s"] - 1.0),
                 "static_margin_mac": float(static_margin),
-                "static_margin_change_percentage_points": 100.0
-                * (static_margin - static_margin_base),
+                "static_margin_change_percentage_points": 100.0 * (static_margin - static_margin_base),
             }
         )
     return {
@@ -653,7 +650,7 @@ def _select_design(run_dir: Path, criterion: str) -> tuple[JobConfig, np.ndarray
     return job, x, float(row["mass_kg"]), float(row["vstall_ms"])
 
 
-def _markdown_report(report: dict) -> str:
+def _markdown_report(report: dict[str, Any]) -> str:
     stability = report["stability"]
     cruise = report["cruise"]
     summary = report["polar_summary"]
@@ -669,7 +666,8 @@ def _markdown_report(report: dict) -> str:
             abs(row["endurance_change_percent"])
             for row in sensitivity["scenarios"]
             if row["parameter"] in {"mass", "parasite_drag"}
-        ) > 5.0
+        )
+        > 5.0
     )
     if cg["status"] == "not_verifiable":
         cg_result = (
@@ -678,10 +676,7 @@ def _markdown_report(report: dict) -> str:
             "batterie et du CG réel ne peut pas être conclue."
         )
     elif cg["status"] == "mass_mismatch":
-        cg_result = (
-            "**Non validé :** la somme des masses renseignées ne correspond pas à la masse "
-            "du design à ±1 %."
-        )
+        cg_result = "**Non validé :** la somme des masses renseignées ne correspond pas à la masse du design à ±1 %."
     elif cg.get("battery_position_feasible"):
         cg_result = "**Compatible selon le bilan saisi :** le CG calculé est dans la plage déclarée."
     else:
@@ -713,8 +708,8 @@ def _markdown_report(report: dict) -> str:
             f"taper {winglets['taper_ratio']:.2f}); "
             f"leur masse estimée est {winglets['estimated_mass_kg']:.3f} kg "
             "[HYPOTHÈSE PROVISOIRE]. Le modèle ne comprend toujours ni fuselage ni empennage séparé."
-            if winglets.get("enabled") else
-            "- Le VLM d'une aile seule ne comprend ni dérive ni fuselage; la stabilité de lacet "
+            if winglets.get("enabled")
+            else "- Le VLM d'une aile seule ne comprend ni dérive ni fuselage; la stabilité de lacet "
             "reste à valider avec des surfaces et composants réellement représentés."
         ),
         f"- Finesse maximale de la polaire : {summary['max_cl_cd']:.2f} à "
@@ -735,28 +730,28 @@ def _markdown_report(report: dict) -> str:
         "## Inventaire massique configuré",
         "",
         (
-            f"- Masse installée d’après la nomenclature : "
-            f"{mass_inventory['estimated_total_mass_kg']:.3f} kg."
-            if detailed_inventory else
-            f"- Statut : **{mass_inventory['status']}**; masse des composants listés "
+            f"- Masse installée d’après la nomenclature : {mass_inventory['estimated_total_mass_kg']:.3f} kg."
+            if detailed_inventory
+            else f"- Statut : **{mass_inventory['status']}**; masse des composants listés "
             f"{sum(row['mass_kg'] for row in mass_inventory['components']):.3f} kg, "
             f"structure calculée {mass_inventory['structure_mass_kg']:.3f} kg, "
             f"masse totale estimée {mass_inventory['estimated_total_mass_kg']:.3f} kg "
             f"(masse d'optimisation {mass_inventory['optimization_mass_kg']:.3f} kg)."
-            if mass_inventory.get("enabled") else
-            "- Aucun inventaire configuré dans le job."
+            if mass_inventory.get("enabled")
+            else "- Aucun inventaire configuré dans le job."
         ),
         (
             f"- CG physique (X, Y, Z) : ({mass_inventory['physical_cg_x_m']:.5f}, "
             f"{mass_inventory['physical_cg_y_m']:.5f}, {mass_inventory['physical_cg_z_m']:.5f}) m. "
             f"Écart du CG de trim : {mass_inventory['cg_error_mac']:.1%} CMA."
-            if detailed_inventory else
-            f"- CG physique estimé : x={mass_inventory['physical_cg_x_m']:.5f} m; "
+            if detailed_inventory
+            else f"- CG physique estimé : x={mass_inventory['physical_cg_x_m']:.5f} m; "
             f"CG trim indépendant : x={mass_inventory['trim_cg_x_m']:.5f} m; "
             f"écart={mass_inventory['cg_error_mac']:.1%} CMA. "
             f"Position batterie dans l'intervalle déclaré : "
             f"{'oui' if mass_inventory['battery_position_feasible'] else 'non'}."
-            if mass_inventory.get("enabled") else ""
+            if mass_inventory.get("enabled")
+            else ""
         ),
         (
             f"- Tenseur d'inertie global estimé : "
@@ -764,7 +759,8 @@ def _markdown_report(report: dict) -> str:
             f"Iyy={mass_inventory['inertia_kg_m2']['Iyy_kg_m2']:.4f} kg·m², "
             f"Izz={mass_inventory['inertia_kg_m2']['Izz_kg_m2']:.4f} kg·m², "
             f"Ixz={mass_inventory['inertia_kg_m2']['Ixz_kg_m2']:.4f} kg·m²."
-            if mass_inventory.get("enabled") and mass_inventory.get("inertia_kg_m2") else ""
+            if mass_inventory.get("enabled") and mass_inventory.get("inertia_kg_m2")
+            else ""
         ),
         "| Composant | Masse (kg) | X (m) | Y (m) | Z (m) | Provenance provisoire |",
         "|---|---:|---:|---:|---:|---|",
@@ -792,28 +788,30 @@ def _markdown_report(report: dict) -> str:
             f"{row['v_endurance_m_s']:.2f} | {row['v_endurance_change_percent']:+.2f} % | "
             f"{100 * row['static_margin_mac']:.2f} |"
         )
-    lines.extend([
-        "",
-        "Les variations de CG ne modifient pas l'autonomie dans ce modèle sans gouvernes ni "
-        "traînée de compensation; elles ne font que déplacer la marge statique.",
-        "",
-        "## Bilan",
-        "",
-        f"**Design {'fragile' if is_fragile else 'robuste dans les perturbations testées'}** : "
-        + (
-            "Cn_beta est sous le seuil d'alerte et les perturbations de masse/traînée produisent "
-            "des variations d'autonomie significatives."
-            if is_fragile else
-            "les sensibilités testées restent contenues et Cn_beta dépasse le seuil d'alerte."
-        ),
-        "Cette conclusion est limitée au modèle VLM et aux estimations de traînée/masse décrites "
-        "ci-dessus; elle ne remplace ni une validation physique du centrage, ni un essai en vol.",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "Les variations de CG ne modifient pas l'autonomie dans ce modèle sans gouvernes ni "
+            "traînée de compensation; elles ne font que déplacer la marge statique.",
+            "",
+            "## Bilan",
+            "",
+            f"**Design {'fragile' if is_fragile else 'robuste dans les perturbations testées'}** : "
+            + (
+                "Cn_beta est sous le seuil d'alerte et les perturbations de masse/traînée produisent "
+                "des variations d'autonomie significatives."
+                if is_fragile
+                else "les sensibilités testées restent contenues et Cn_beta dépasse le seuil d'alerte."
+            ),
+            "Cette conclusion est limitée au modèle VLM et aux estimations de traînée/masse décrites "
+            "ci-dessus; elle ne remplace ni une validation physique du centrage, ni un essai en vol.",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
-def _write_outputs(report: dict, output_dir: Path) -> None:
+def _write_outputs(report: dict[str, Any], output_dir: Path) -> None:
     import matplotlib.pyplot as plt
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -892,6 +890,7 @@ def _write_outputs(report: dict, output_dir: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run the independent VLM validation and write the SI report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--criterion", choices=("endurance", "vmax"), default="endurance")
@@ -899,10 +898,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mass-breakdown", type=Path)
     args = parser.parse_args(argv)
     job, x, mass_kg, vstall_ms = _select_design(args.run_dir, args.criterion)
-    breakdown = (
-        json.loads(args.mass_breakdown.read_text(encoding="utf-8"))
-        if args.mass_breakdown else None
-    )
+    breakdown = json.loads(args.mass_breakdown.read_text(encoding="utf-8")) if args.mass_breakdown else None
     report = validate_design(x, job, mass_kg, breakdown)
     report["sensitivity"] = sensitivity_analysis(x, job, mass_kg, vstall_ms, report)
     report["source"] = {

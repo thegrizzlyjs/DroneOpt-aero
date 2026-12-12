@@ -1,4 +1,5 @@
 """Sous-package des 5 onglets spécialisés de DroneOpt Desktop."""
+
 from __future__ import annotations
 
 from .export_tab import ExportTab

@@ -1,4 +1,5 @@
 """Unit tests for multi-OS CFD/GPU portability, CPU core allocation, and Path normalization."""
+
 from __future__ import annotations
 
 import ast

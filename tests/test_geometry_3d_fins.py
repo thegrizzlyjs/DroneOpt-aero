@@ -1,4 +1,5 @@
 """Unit and 3D CSG/Gmsh integration tests for Bloc 6 Step 5: fins STL & SU2 volume meshing."""
+
 from __future__ import annotations
 
 import sys

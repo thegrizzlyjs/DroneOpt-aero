@@ -1,4 +1,5 @@
 """Dedicated SU2 Gmsh volume meshing, bidirectional marker reconciliation, and propulsion BC helpers."""
+
 from __future__ import annotations
 
 import inspect
@@ -19,6 +20,7 @@ from .config import (
     WingletConfig,
     planform,
 )
+from .errors import MeshGenerationError
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
     _check_and_orient_su2_mesh,
@@ -140,7 +142,7 @@ def validate_su2_cfg_markers(cfg_path: Path | str, su2_info: Mapping[str, Any]) 
 
     missing = sorted(m for m in declared if m not in mesh_markers or mesh_markers.get(m, 0) <= 0)
     if missing:
-        raise RuntimeError(
+        raise MeshGenerationError(
             "Incohérence marqueurs SU2 (.cfg vs .su2) — marqueur(s) manquant(s) ou vide(s) : "
             f"{', '.join(missing)} (marqueurs présents dans le maillage : {mesh_markers})."
         )
@@ -148,7 +150,7 @@ def validate_su2_cfg_markers(cfg_path: Path | str, su2_info: Mapping[str, Any]) 
     nonempty_mesh_markers = {m for m, count in mesh_markers.items() if count > 0}
     unassigned = sorted(m for m in nonempty_mesh_markers if m not in bc_markers)
     if unassigned:
-        raise RuntimeError(
+        raise MeshGenerationError(
             "Incohérence marqueurs SU2 (.su2 vs .cfg) — marqueur(s) du maillage non assigné(s) "
             f"à une condition aux limites dans .cfg : {', '.join(unassigned)} "
             f"(assignés : {sorted(bc_markers)})."
@@ -427,6 +429,12 @@ def generate_flush_jet_su2_mesh(
                 math.radians(-float(jet.thrust_tilt_deg)),
             )
 
+        if jet.pair_spacing_m:
+            left, right = jet.lateral_centers
+            other = gmsh.model.occ.copy(nac_dt)
+            gmsh.model.occ.translate(nac_dt, 0, left, 0)
+            gmsh.model.occ.translate(other, 0, right, 0)
+            nac_dt.extend(other)
         fused, _ = gmsh.model.occ.fuse(solids, nac_dt)
         far_box = gmsh.model.occ.addBox(
             -0.5 * domain_radius,
@@ -459,6 +467,8 @@ def generate_flush_jet_su2_mesh(
             cy_f = 0.5 * (by0 + by1)
             cz_f = 0.5 * (bz0 + bz1)
             rel = np.array([cx_f, cy_f, cz_f], dtype=float) - center_mid
+            if jet.pair_spacing_m:
+                rel[1] = abs(rel[1]) - jet.pair_spacing_m / 2
             s_ax = float(np.dot(rel, axis))
             rad = float(np.linalg.norm(rel - s_ax * axis))
             stype = str(gmsh.model.getType(2, tag))
@@ -473,7 +483,7 @@ def generate_flush_jet_su2_mesh(
             wall_surfs.append(tag)
 
         if not wall_surfs or not far_surfs or not jin_surfs or not jout_surfs:
-            raise RuntimeError(
+            raise MeshGenerationError(
                 "Impossible d'identifier proprement les frontières jet flush "
                 f"(wall={len(wall_surfs)}, far={len(far_surfs)}, jin={len(jin_surfs)}, jout={len(jout_surfs)})."
             )
@@ -557,6 +567,9 @@ def build_cfd_su2_volume_mesh(
     fins_active = fins is not None and fins.enabled
     tail_active = tail is not None and tail.enabled
 
+    if jet is not None and jet.integrated_edf:
+        # A closed blended shell has no intake boundary. Use the complete external wall.
+        jet_inlet_marker = jet_outlet_marker = None
     if jet_active and wing_design is not None and jet is not None and jet_inlet_marker and jet_outlet_marker:
         return generate_flush_jet_su2_mesh(
             out_su2,

@@ -1,4 +1,5 @@
 """Tests d'homologation finale : persistance JSON workspace_state, portabilité OS et repli d'usine."""
+
 from __future__ import annotations
 
 import json
@@ -440,4 +441,3 @@ def test_studio_solver_launch_buttons_and_vlm_nsga2_cfd_wiring(qtbot, tmp_path: 
         assert states[0] == "RUNNING"
     finally:
         studio.close_resources()
-

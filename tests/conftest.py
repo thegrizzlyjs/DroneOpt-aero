@@ -1,4 +1,5 @@
 """Pytest session/test teardown helpers keeping Qt/VTK cyclic GC on MainThread."""
+
 from __future__ import annotations
 
 import gc
@@ -29,3 +30,15 @@ def _flush_qt_and_gc_on_main_thread():
     except Exception:
         pass
     gc.collect()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _prevent_worker_cycle_collection():
+    """Let the per-test main-thread fixture collect cycles, including stale Qt menus."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()

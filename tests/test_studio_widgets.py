@@ -1,4 +1,5 @@
 """Tests unitaires Qt6 (pytest-qt) du thème Studio et des widgets atomiques (Sous-Étape 1)."""
+
 from __future__ import annotations
 
 import os

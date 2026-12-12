@@ -1,4 +1,5 @@
 """Tests unitaires Qt6 (pytest-qt) des fondations de l'application desktop native DroneOpt."""
+
 from __future__ import annotations
 
 import ast

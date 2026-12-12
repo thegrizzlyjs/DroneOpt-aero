@@ -1,4 +1,5 @@
 """Unit and physical tests for Bloc 6 Step 3: parametric FinConfig and mass/inertia balance."""
+
 from __future__ import annotations
 
 import sys
@@ -62,9 +63,7 @@ def test_fin_disabled_strict_non_regression_with_bloc4():
     job_hw = JobConfig()
     job_hw.load_hardware_json(hw_path)
     base_hw = compute_base_wing_mass(pf, job_hw.mission, mass_breakdown=job_hw.mass_breakdown)
-    dis_hw = compute_mass_breakdown(
-        pf, FinConfig(enabled=False), job_hw.mission, mass_breakdown=job_hw.mass_breakdown
-    )
+    dis_hw = compute_mass_breakdown(pf, FinConfig(enabled=False), job_hw.mission, mass_breakdown=job_hw.mass_breakdown)
     assert dis_hw.total_mass == pytest.approx(base_hw.total_mass, abs=1e-12)
     assert dis_hw.x_cg == pytest.approx(base_hw.x_cg, abs=1e-12)
     assert dis_hw.i_zz == pytest.approx(base_hw.i_zz, abs=1e-12)
@@ -128,9 +127,7 @@ def test_central_trailing_edge_fin_shifts_cg_aft_and_increases_izz():
 
     expected_x_cg = (base.total_mass * base.x_cg + m_fin_exp * x_cg_fin_exp) / (base.total_mass + m_fin_exp)
     expected_i_zz = (
-        base.i_zz
-        + base.total_mass * (base.x_cg - expected_x_cg) ** 2
-        + m_fin_exp * (x_cg_fin_exp - expected_x_cg) ** 2
+        base.i_zz + base.total_mass * (base.x_cg - expected_x_cg) ** 2 + m_fin_exp * (x_cg_fin_exp - expected_x_cg) ** 2
     )
     assert res.x_cg == pytest.approx(expected_x_cg, rel=1e-12)
     assert res.i_zz == pytest.approx(expected_i_zz, rel=1e-12)

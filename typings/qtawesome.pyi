@@ -1,0 +1,3 @@
+from PySide6.QtGui import QIcon
+
+def icon(name: str, *, color: str) -> QIcon: ...

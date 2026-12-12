@@ -1,4 +1,5 @@
 """Onglet 1 : Paramètres du Drone, Mission, Bilan de Centrage et Aperçu 3D Temps Réel."""
+
 from __future__ import annotations
 
 import copy
@@ -349,30 +350,16 @@ class ProjectTab(QWidget):
     def _wire_signals(self) -> None:
         """Connect slider/spin pairs and parameter widgets to immediate reactive rebuilds."""
         # Slider <-> spinbox bi-directional binding for span, sweep, taper, prop diameter
-        self.slider_span.valueChanged.connect(
-            lambda v: self.spin_span.setValue(float(v) / 1000.0)
-        )
-        self.spin_span.valueChanged.connect(
-            lambda v: self._sync_slider(self.slider_span, round(v * 1000))
-        )
+        self.slider_span.valueChanged.connect(lambda v: self.spin_span.setValue(float(v) / 1000.0))
+        self.spin_span.valueChanged.connect(lambda v: self._sync_slider(self.slider_span, round(v * 1000)))
 
-        self.slider_sweep.valueChanged.connect(
-            lambda v: self.spin_sweep.setValue(float(v) / 10.0)
-        )
-        self.spin_sweep.valueChanged.connect(
-            lambda v: self._sync_slider(self.slider_sweep, round(v * 10))
-        )
+        self.slider_sweep.valueChanged.connect(lambda v: self.spin_sweep.setValue(float(v) / 10.0))
+        self.spin_sweep.valueChanged.connect(lambda v: self._sync_slider(self.slider_sweep, round(v * 10)))
 
-        self.slider_taper.valueChanged.connect(
-            lambda v: self.spin_taper.setValue(float(v) / 1000.0)
-        )
-        self.spin_taper.valueChanged.connect(
-            lambda v: self._sync_slider(self.slider_taper, round(v * 1000))
-        )
+        self.slider_taper.valueChanged.connect(lambda v: self.spin_taper.setValue(float(v) / 1000.0))
+        self.spin_taper.valueChanged.connect(lambda v: self._sync_slider(self.slider_taper, round(v * 1000)))
 
-        self.slider_prop_diam.valueChanged.connect(
-            lambda v: self.spin_prop_diameter.setValue(float(v) / 1000.0)
-        )
+        self.slider_prop_diam.valueChanged.connect(lambda v: self.spin_prop_diameter.setValue(float(v) / 1000.0))
         self.spin_prop_diameter.valueChanged.connect(
             lambda v: self._sync_slider(self.slider_prop_diam, round(v * 1000))
         )
@@ -498,9 +485,7 @@ class ProjectTab(QWidget):
         """Keep self.lbl_propeller synchronized with active PropellerConfig."""
         prop = getattr(self._job, "propeller", None)
         if prop is not None and prop.enabled:
-            self.lbl_propeller.setText(
-                f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm)"
-            )
+            self.lbl_propeller.setText(f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm)")
         else:
             self.lbl_propeller.setText("Désactivée (mode planeur pur)")
 
@@ -583,7 +568,7 @@ class ProjectTab(QWidget):
                 sm_item = self.mass_table.item(6, 1)
                 if sm_item is not None:
                     sm_item.setText(f"{float(res['static_margin_pct']):.2f} %")
-        except Exception:
+        except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError):
             pass
 
     @property

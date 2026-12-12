@@ -1,10 +1,11 @@
 """Widget numérique interactif compact Studio pour droneopt."""
+
 from __future__ import annotations
 
 import math
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QEnterEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QEnterEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QResizeEvent
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
 
@@ -35,9 +36,7 @@ class _LineEditEventFilter(QObject):
         elif etype == QEvent.Type.FocusIn:
             self._slider._edit_had_focus = True
         elif etype == QEvent.Type.FocusOut and (
-            self._slider._edit_had_focus
-            and not self._slider._editing_cancelled
-            and self._slider._line_edit.isVisible()
+            self._slider._edit_had_focus and not self._slider._editing_cancelled and self._slider._line_edit.isVisible()
         ):
             self._slider._finish_text_editing()
         return super().eventFilter(watched, event)
@@ -117,6 +116,7 @@ class StudioDragSlider(QWidget):
 
     @value.setter
     def value(self, val: float) -> None:
+        """Clamp the assigned value and notify listeners."""
         self.set_value(val, emit=True)
 
     def set_value(self, val: float, *, emit: bool = True) -> None:
@@ -183,9 +183,7 @@ class StudioDragSlider(QWidget):
                     sensitivity *= 0.1
 
                 new_val = self._value_at_press + delta_x * sensitivity
-                if modifiers & (
-                    Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier
-                ):
+                if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
                     new_val = round(new_val / self.step) * self.step
 
                 self.value = new_val
@@ -222,7 +220,7 @@ class StudioDragSlider(QWidget):
         self.update()
         super().leaveEvent(event)
 
-    def resizeEvent(self, event) -> None:  # type: ignore[override]
+    def resizeEvent(self, event: QResizeEvent) -> None:
         """Keep inline editor aligned to widget bounds when resizing."""
         if self._line_edit.isVisible():
             self._line_edit.setGeometry(self.rect())
@@ -291,8 +289,8 @@ class StudioDragSlider(QWidget):
             painter.restore()
 
         # Bordure fine 4 px
-        border_col = QColor("#4772B3") if self.hasFocus() else (
-            QColor("#454545") if self._hovered else QColor("#222222")
+        border_col = (
+            QColor("#4772B3") if self.hasFocus() else (QColor("#454545") if self._hovered else QColor("#222222"))
         )
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(border_col)

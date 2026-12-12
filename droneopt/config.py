@@ -1,12 +1,13 @@
 """Variables de conception, paramètres de mission, contraintes et configuration d'un calcul."""
+
 from __future__ import annotations
 
 import itertools
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -188,6 +189,7 @@ class WingDesign(_MappingDataclassMixin):
     camber: float
     reflex: float
     eta: np.ndarray | None = None
+    edf_spacing_m: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "span", _require_positive(self.span, "span"))
@@ -202,10 +204,18 @@ class WingDesign(_MappingDataclassMixin):
         if chords.shape != (count,) or not np.all(np.isfinite(chords)) or not np.all(chords > 0.0):
             raise ValueError("Les 5 cordes doivent être strictement positives et finies.")
         sweeps = np.asarray(self.sweeps, dtype=float)
-        if sweeps.shape != (count - 1,) or not np.all(np.isfinite(sweeps)) or not np.all((sweeps > -89.0) & (sweeps < 89.0)):
+        if (
+            sweeps.shape != (count - 1,)
+            or not np.all(np.isfinite(sweeps))
+            or not np.all((sweeps > -89.0) & (sweeps < 89.0))
+        ):
             raise ValueError("Les 4 angles de flèche doivent être finis et compris entre -89° et 89°.")
         twists = np.asarray(self.twists, dtype=float)
-        if twists.shape != (count,) or not np.all(np.isfinite(twists)) or not np.all((twists >= -45.0) & (twists <= 45.0)):
+        if (
+            twists.shape != (count,)
+            or not np.all(np.isfinite(twists))
+            or not np.all((twists >= -45.0) & (twists <= 45.0))
+        ):
             raise ValueError("Les 5 angles de vrillage doivent être finis et compris entre -45° et 45°.")
         object.__setattr__(self, "chords", chords)
         object.__setattr__(self, "sweeps", sweeps)
@@ -213,10 +223,16 @@ class WingDesign(_MappingDataclassMixin):
         object.__setattr__(self, "camber", _require_range(self.camber, 0.0, 1.0, "camber"))
         object.__setattr__(self, "reflex", _require_range(self.reflex, 0.0, 1.0, "reflex"))
 
-    def twist_at(self, y):
+    @overload
+    def twist_at(self, y: np.ndarray) -> np.ndarray: ...
+
+    @overload
+    def twist_at(self, y: float) -> float: ...
+
+    def twist_at(self, y: float | np.ndarray) -> float | np.ndarray:
         """Interpolate washout in degrees at physical spanwise positions."""
         stations = ETA if self.eta is None else self.eta
-        return np.interp(np.abs(y), stations*self.span/2, self.twists)
+        return cast(float | np.ndarray, np.interp(np.abs(y), stations * self.span / 2, self.twists))
 
 
 @dataclass(frozen=True)
@@ -365,12 +381,11 @@ def keys_for(param_mode: str) -> list[str]:
     return [v.key for v in variables_for(param_mode)]
 
 
-def infer_param_mode(columns, fallback: str = "smooth") -> str:
+def infer_param_mode(columns: Iterable[str], fallback: str = "smooth") -> str:
     """Infer the geometry parameterization from history or configuration columns."""
     assert fallback in {"smooth", "legacy"}
     column_names = set(columns)
-    legacy_markers = {"c1", "c2", "c3", "c4", "sw1", "sw2", "sw3", "sw4",
-                      "tw1", "tw2", "tw3", "tw4"}
+    legacy_markers = {"c1", "c2", "c3", "c4", "sw1", "sw2", "sw3", "sw4", "tw1", "tw2", "tw3", "tw4"}
     smooth_markers = {"r1", "r2", "r3", "r4", "sweep_inner", "sweep_outer", "tw_tip"}
     if column_names & legacy_markers:
         return "legacy"
@@ -389,7 +404,7 @@ def default_vector(param_mode: str = "smooth") -> np.ndarray:
     return np.array([v.default for v in variables_for(param_mode)], dtype=float)
 
 
-def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> WingDesign:
+def decode(x: Sequence[float] | np.ndarray, param_mode: str = "smooth", mission: Mission | None = None) -> WingDesign:
     """Decode an optimization vector into a validated WingDesign instance.
 
     Args:
@@ -408,11 +423,12 @@ def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> Win
     if len(x) != len(keys):
         raise ValueError(f"Expected {len(keys)} design variables, got {len(x)}")
     d = dict(zip(keys, (float(a) for a in x)))
+    spacing = mission.edf_spacing_m if mission else 0.0
     if mission is not None and mission.planform_stations:
         stations = np.asarray(mission.planform_stations, dtype=float)
         eta, leading, chord, twist = stations.T
-        sweeps = np.degrees(np.arctan(np.diff(leading) / (np.diff(eta)*d["span"]/2)))
-        return WingDesign(d["span"], chord, sweeps, twist, d["camber"]/100, d["reflex"]/100, eta)
+        sweeps = np.degrees(np.arctan(np.diff(leading) / (np.diff(eta) * d["span"] / 2)))
+        return WingDesign(d["span"], chord, sweeps, twist, d["camber"] / 100, d["reflex"] / 100, eta, spacing)
     if param_mode == "smooth":
         c0 = d["c0"]
         ratios = np.array([d["r1"], d["r2"], d["r3"], d["r4"]], dtype=float)
@@ -429,6 +445,7 @@ def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> Win
         twists = d["tw_tip"] * eta**1.5
         return WingDesign(
             span=d["span"],
+            edf_spacing_m=spacing,
             chords=chords,
             sweeps=sweeps,
             twists=twists,
@@ -437,6 +454,7 @@ def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> Win
         )
     return WingDesign(
         span=d["span"],
+        edf_spacing_m=spacing,
         chords=np.array([d[f"c{i}"] for i in range(5)]),
         sweeps=np.array([d[f"sw{i}"] for i in range(1, 5)]),
         twists=np.array([0.0] + [d[f"tw{i}"] for i in range(1, 5)]),
@@ -445,7 +463,15 @@ def decode(x, param_mode: str = "smooth", mission: Mission | None = None) -> Win
     )
 
 
-def planform(design: WingDesign | dict) -> Planform:
+def edf_thickness_scale(y: np.ndarray, spacing: float) -> np.ndarray:
+    """Relative thickness of the common electric installation, symmetric about the centreline."""
+    if not spacing:
+        return np.ones_like(y, dtype=float)
+    u = np.abs(y) / spacing
+    return np.asarray(1 + 1.15 * np.exp(-((u / 0.96) ** 2)) + 0.65 * np.exp(-(((u - 0.5) / 0.32) ** 2)))
+
+
+def planform(design: WingDesign | dict[str, Any]) -> Planform:
     """Calculate planform area and aerodynamic reference quantities.
 
     Args:
@@ -461,6 +487,7 @@ def planform(design: WingDesign | dict) -> Planform:
             sweeps=design["sweeps"],
             twists=design.get("twists", np.zeros_like(design["chords"])),
             eta=design.get("eta"),
+            edf_spacing_m=design.get("edf_spacing_m", 0.0),
             camber=design.get("camber", 0.0),
             reflex=design.get("reflex", 0.0),
         )
@@ -474,15 +501,35 @@ def planform(design: WingDesign | dict) -> Planform:
         leading = PchipInterpolator(y, x_le)(sampled)
         c = PchipInterpolator(y, x_le + c)(sampled) - leading
         x_le, y = leading, sampled
+    if design.edf_spacing_m:
+        # Keep the native stations for twist. Sample both shoulders on the common planform.
+        root = float(c[0])
+        extra = np.array([design.edf_spacing_m / 2, 0.42 * root, 0.61 * root])
+        stations = np.unique(np.r_[y, extra[extra < h]])
+        stations = stations[np.r_[np.diff(stations) > h * 1e-4, True]]
+        c = np.interp(stations, y, c)
+        x_le = np.interp(stations, y, x_le)
+        y = stations
+        lateral = y / root
+        body = np.exp(-((lateral / 0.53) ** 2)) * (1 - (y / h) ** 2)
+        inset = np.maximum(0, 1 - np.abs(lateral - 0.42) / 0.19)
+        x_le = x_le - 0.24 * root * body
+        c = c + root * (0.55 * body - 0.14 * inset)
     yy = np.linspace(0.0, h, 201)
     cc = np.interp(yy, y, c)
     xx = np.interp(yy, y, x_le)
     S = float(2.0 * trapz(cc, yy))
-    mac = float(2.0 / S * trapz(cc**2, yy))          # CMA = (1/S) * int_{-b/2}^{b/2} c^2 dy
+    mac = float(2.0 / S * trapz(cc**2, yy))  # CMA = (1/S) * int_{-b/2}^{b/2} c^2 dy
     x_mac_le = float(2.0 / S * trapz(xx * cc, yy))
     return Planform(
-        y=y, c=c, x_le=x_le, S=S, mac=mac, x_mac_le=x_mac_le,
-        span=design.span, AR=float(design.span ** 2 / S),
+        y=y,
+        c=c,
+        x_le=x_le,
+        S=S,
+        mac=mac,
+        x_mac_le=x_mac_le,
+        span=design.span,
+        AR=float(design.span**2 / S),
         taper=float(c[-1] / c[0]),
     )
 
@@ -494,53 +541,82 @@ def planform(design: WingDesign | dict) -> Planform:
 class Mission:
     """Store atmospheric, energy, aerodynamic, and structural mission parameters."""
 
-    fixed_mass_kg: float = 1.35        # référence MH 60 : masse hors structure d'aile
+    fixed_mass_kg: float = 1.35  # référence MH 60 : masse hors structure d'aile
     battery_wh: float = 60.0
     battery_usable: float = 0.85
-    v_cruise: float = 16.0             # m/s
-    alpha_deg: float = 3.0             # angle d'attaque de référence (°)
+    v_cruise: float = 16.0  # m/s
+    alpha_deg: float = 3.0  # angle d'attaque de référence (°)
     endurance_speed_mode: str = "fixed"
     altitude_m: float = 100.0
     g: float = 9.81
-    eta_total: float = 0.55            # rendement hélice x moteur x variateur
+    eta_total: float = 0.55  # rendement hélice x moteur x variateur
     p_avionics_w: float = 5.0
-    p_max_elec_w: float = 250.0        # puissance électrique max disponible
-    thickness_ratio: float = 0.1008     # profil MH 60
-    laminar_fraction: float = 0.20     # part de couche limite laminaire (surface imprimée => faible)
-    excess_drag: float = 1.10          # interstices, rugosité, charnières
-    extra_cda_m2: float = 0.0005       # traînée parasite hors aile (antenne, caméra, carénage)
-    cl_max_section: float = 1.12       # CLmax de référence MH 60, avec élevons relevés
-    oswald_efficiency: float = 0.81     # facteur d'Oswald mesuré sur l'aile MH 60
+    p_max_elec_w: float = 250.0  # puissance électrique max disponible
+    thickness_ratio: float = 0.1008  # profil MH 60
+    laminar_fraction: float = 0.20  # part de couche limite laminaire (surface imprimée => faible)
+    excess_drag: float = 1.10  # interstices, rugosité, charnières
+    extra_cda_m2: float = 0.0005  # traînée parasite hors aile (antenne, caméra, carénage)
+    cl_max_section: float = 1.12  # CLmax de référence MH 60, avec élevons relevés
+    oswald_efficiency: float = 0.81  # facteur d'Oswald mesuré sur l'aile MH 60
     ultimate_load_factor: float = 5.0
-    relief_factor: float = 0.10        # soulagement de flexion dû à la masse répartie
-    skin_density_kg_m2: float = 0.6542 # peau + nervures imprimées, étalonné sur l'aile MH 60
+    relief_factor: float = 0.10  # soulagement de flexion dû à la masse répartie
+    skin_density_kg_m2: float = 0.6542  # peau + nervures imprimées, étalonné sur l'aile MH 60
     cap_density: float = 1600.0
     cap_sigma_pa: float = 600e6
     cap_E_pa: float = 120e9
     cap_min_area_m2: float = 4e-6
-    max_tip_deflection: float = 0.10   # flèche en bout / demi-envergure
-    spar_knockdown: float = 4.7182      # longerons réels vs idéaux, étalonné sur l'aile MH 60
+    max_tip_deflection: float = 0.10  # flèche en bout / demi-envergure
+    spar_knockdown: float = 4.7182  # longerons réels vs idéaux, étalonné sur l'aile MH 60
     web_fraction: float = 0.25
     misc_fraction: float = 0.15
     planform_stations: list[list[float]] = field(default_factory=list)
+    # Derived by JobConfig for the mission-based geometry API.
+    edf_spacing_m: float = 0.0
 
     def __post_init__(self) -> None:
         """Validate mission scalars and optional [eta, leading edge, chord, twist] stations."""
         if self.planform_stations:
             stations = np.asarray(self.planform_stations, dtype=float)
-            if (stations.ndim != 2 or stations.shape[1] != 4 or not 3 <= len(stations) <= 7
-                    or not np.isfinite(stations).all() or stations[0, 0] != 0 or stations[-1, 0] != 1
-                    or stations[0, 1] != 0 or not np.all(np.diff(stations[:, 0]) > 0)
-                    or min(stations[:, 2]) <= 0):
+            if (
+                stations.ndim != 2
+                or stations.shape[1] != 4
+                or not 3 <= len(stations) <= 7
+                or not np.isfinite(stations).all()
+                or stations[0, 0] != 0
+                or stations[-1, 0] != 1
+                or stations[0, 1] != 0
+                or not np.all(np.diff(stations[:, 0]) > 0)
+                or min(stations[:, 2]) <= 0
+            ):
                 raise ValueError("Invalid multi-station planform")
         numeric_fields = (
-            self.fixed_mass_kg, self.battery_wh, self.battery_usable, self.v_cruise,
-            self.alpha_deg, self.altitude_m, self.g, self.eta_total, self.p_avionics_w,
-            self.p_max_elec_w, self.thickness_ratio, self.laminar_fraction, self.excess_drag,
-            self.extra_cda_m2, self.cl_max_section, self.oswald_efficiency,
-            self.ultimate_load_factor, self.relief_factor, self.skin_density_kg_m2,
-            self.cap_density, self.cap_sigma_pa, self.cap_E_pa, self.cap_min_area_m2,
-            self.max_tip_deflection, self.spar_knockdown, self.web_fraction, self.misc_fraction,
+            self.fixed_mass_kg,
+            self.battery_wh,
+            self.battery_usable,
+            self.v_cruise,
+            self.alpha_deg,
+            self.altitude_m,
+            self.g,
+            self.eta_total,
+            self.p_avionics_w,
+            self.p_max_elec_w,
+            self.thickness_ratio,
+            self.laminar_fraction,
+            self.excess_drag,
+            self.extra_cda_m2,
+            self.cl_max_section,
+            self.oswald_efficiency,
+            self.ultimate_load_factor,
+            self.relief_factor,
+            self.skin_density_kg_m2,
+            self.cap_density,
+            self.cap_sigma_pa,
+            self.cap_E_pa,
+            self.cap_min_area_m2,
+            self.max_tip_deflection,
+            self.spar_knockdown,
+            self.web_fraction,
+            self.misc_fraction,
         )
         if not all(np.isfinite(v) for v in numeric_fields):
             raise ValueError("Tous les paramètres numériques de Mission doivent être finis.")
@@ -587,6 +663,7 @@ class Mission:
 
     @payload_mass_kg.setter
     def payload_mass_kg(self, value: float) -> None:
+        """Set the fixed payload mass in kilograms."""
         self.fixed_mass_kg = _require_positive(value, "payload_mass_kg")
 
     def to_profile(self, camber: float = 0.0, reflex: float = 0.0) -> AirfoilProfile:
@@ -804,22 +881,26 @@ class MassBreakdown:
     battery_bay: BatteryBay | None = None
     hardware_config_path: str | None = None
     battery: BatteryComponent = field(default_factory=BatteryComponent)
-    motor: MassComponent = field(default_factory=lambda: MassComponent(
-        name="Moteur / hélice [HYPOTHÈSE PROVISOIRE]", mass_kg=0.18, x_m=0.20
-    ))
-    esc: MassComponent = field(default_factory=lambda: MassComponent(
-        name="ESC [HYPOTHÈSE PROVISOIRE]", mass_kg=0.05, x_m=0.12
-    ))
-    receiver: MassComponent = field(default_factory=lambda: MassComponent(
-        name="Récepteur [HYPOTHÈSE PROVISOIRE]", mass_kg=0.02, x_m=0.12
-    ))
-    servos: list[MassComponent] = field(default_factory=lambda: [
-        MassComponent(name="Servo gauche [HYPOTHÈSE PROVISOIRE]", mass_kg=0.04, x_m=0.12, y_m=-0.20),
-        MassComponent(name="Servo droit [HYPOTHÈSE PROVISOIRE]", mass_kg=0.04, x_m=0.12, y_m=0.20),
-    ])
-    other: MassComponent = field(default_factory=lambda: MassComponent(
-        name="Câblage et charge utile [HYPOTHÈSE PROVISOIRE]", mass_kg=0.32, x_m=0.12
-    ))
+    motor: MassComponent = field(
+        default_factory=lambda: MassComponent(name="Moteur / hélice [HYPOTHÈSE PROVISOIRE]", mass_kg=0.18, x_m=0.20)
+    )
+    esc: MassComponent = field(
+        default_factory=lambda: MassComponent(name="ESC [HYPOTHÈSE PROVISOIRE]", mass_kg=0.05, x_m=0.12)
+    )
+    receiver: MassComponent = field(
+        default_factory=lambda: MassComponent(name="Récepteur [HYPOTHÈSE PROVISOIRE]", mass_kg=0.02, x_m=0.12)
+    )
+    servos: list[MassComponent] = field(
+        default_factory=lambda: [
+            MassComponent(name="Servo gauche [HYPOTHÈSE PROVISOIRE]", mass_kg=0.04, x_m=0.12, y_m=-0.20),
+            MassComponent(name="Servo droit [HYPOTHÈSE PROVISOIRE]", mass_kg=0.04, x_m=0.12, y_m=0.20),
+        ]
+    )
+    other: MassComponent = field(
+        default_factory=lambda: MassComponent(
+            name="Câblage et charge utile [HYPOTHÈSE PROVISOIRE]", mass_kg=0.32, x_m=0.12
+        )
+    )
     structure_mode: str = "estimated"
     manual_wing_structure_mass_kg: float = 0.0
     manual_wing_structure_cg_x_m: float = 0.0
@@ -862,11 +943,14 @@ class MassBreakdown:
             raise ValueError("La masse structurelle manuelle ne peut pas être négative ou non finie.")
         if self.structure_mode == "manual" and self.manual_wing_structure_mass_kg <= 0:
             raise ValueError("La masse structurelle manuelle doit être strictement positive en mode manuel.")
-        if not all(np.isfinite(value) for value in (
-            self.manual_wing_structure_cg_x_m,
-            self.manual_wing_structure_cg_y_m,
-            self.manual_wing_structure_cg_z_m,
-        )):
+        if not all(
+            np.isfinite(value)
+            for value in (
+                self.manual_wing_structure_cg_x_m,
+                self.manual_wing_structure_cg_y_m,
+                self.manual_wing_structure_cg_z_m,
+            )
+        ):
             raise ValueError("Le CG structurel manuel doit être fini.")
         self.propeller_mass = _require_non_negative(self.propeller_mass, "MassBreakdown.propeller_mass")
         self.motor_mass = _require_non_negative(self.motor_mass, "MassBreakdown.motor_mass")
@@ -960,11 +1044,7 @@ class MassBreakdown:
 
         x_bat_req = float((total_mass * trim_x - mx_non_bat) / m_bat)
         travel_lo, travel_hi = self.battery_travel_bounds_m()
-        fits_bay = (
-            self.battery_bay.fits_battery(self.battery)
-            if self.battery_bay is not None
-            else True
-        )
+        fits_bay = self.battery_bay.fits_battery(self.battery) if self.battery_bay is not None else True
         if not fits_bay or travel_lo > travel_hi:
             return CGAlignmentResult(
                 total_mass_kg=float(total_mass),
@@ -1014,9 +1094,7 @@ class MassBreakdown:
         for component in self.components():
             x_val = (
                 float(battery_x_override_m)
-                if component is self.battery
-                and battery_x_override_m is not None
-                and np.isfinite(battery_x_override_m)
+                if component is self.battery and battery_x_override_m is not None and np.isfinite(battery_x_override_m)
                 else component.x_m
             )
             rows.append(
@@ -1037,14 +1115,13 @@ class MassBreakdown:
         return rows
 
     @staticmethod
-    def from_hardware_dict(
-        data: dict[str, Any], *, source_path: str | None = None
-    ) -> MassBreakdown:
+    def from_hardware_dict(data: dict[str, Any], *, source_path: str | None = None) -> MassBreakdown:
         """Build a validated MassBreakdown from an external hardware configuration dictionary."""
         if not isinstance(data, dict):
             raise ValueError("La configuration matériel doit être un objet JSON.")
 
         def pick(fr_key: str, en_key: str) -> Any:
+            """Prefer the French hardware field and accept its English alias."""
             return data[fr_key] if fr_key in data else data.get(en_key)
 
         provisional = bool(data.get("source_is_provisional", False))
@@ -1052,11 +1129,11 @@ class MassBreakdown:
         items = [MassInventoryItem(**item) for item in data.get("items", [])]
         bay_raw = pick("baie_batterie", "battery_bay")
         if detailed and bay_raw is None:
-            return MassBreakdown(
-                enabled=True, detailed=detailed, items=items, hardware_config_path=source_path
-            )
+            return MassBreakdown(enabled=True, detailed=detailed, items=items, hardware_config_path=source_path)
         if not isinstance(bay_raw, dict):
-            raise ValueError("La configuration matériel doit définir 'baie_batterie' (x_min_m, x_max_m, width_m, height_m).")
+            raise ValueError(
+                "La configuration matériel doit définir 'baie_batterie' (x_min_m, x_max_m, width_m, height_m)."
+            )
         bay = BatteryBay(
             x_min_m=float(bay_raw["x_min_m"]),
             x_max_m=float(bay_raw["x_max_m"]),
@@ -1090,6 +1167,7 @@ class MassBreakdown:
         )
 
         def build_component(fr_key: str, en_key: str, default_name: str) -> MassComponent:
+            """Parse mass in kg and body-frame coordinates in metres."""
             raw = pick(fr_key, en_key)
             if not isinstance(raw, dict):
                 raise ValueError(f"Composant matériel obligatoire manquant : '{fr_key}'.")
@@ -1185,6 +1263,7 @@ class MassBreakdown:
         )
 
         def comp_dict(c: MassComponent) -> dict[str, Any]:
+            """Serialize a component in kilograms and body-frame metres."""
             return {
                 "name": c.name,
                 "mass_kg": float(c.mass_kg),
@@ -1300,9 +1379,7 @@ class MassBreakdown:
         for component in all_components:
             x_pos = (
                 float(battery_x_override_m)
-                if component is self.battery
-                and battery_x_override_m is not None
-                and np.isfinite(battery_x_override_m)
+                if component is self.battery and battery_x_override_m is not None and np.isfinite(battery_x_override_m)
                 else float(component.x_m)
             )
             dx = x_pos - cg_x
@@ -1338,8 +1415,13 @@ class WingletConfig:
 
     def __post_init__(self) -> None:
         numeric = (
-            self.height_m, self.cant_angle_deg, self.taper_ratio, self.toe_in_deg,
-            self.surface_density_kg_m2, self.root_reinforcement_mass_kg, self.cnb_min,
+            self.height_m,
+            self.cant_angle_deg,
+            self.taper_ratio,
+            self.toe_in_deg,
+            self.surface_density_kg_m2,
+            self.root_reinforcement_mass_kg,
+            self.cnb_min,
         )
         if not all(np.isfinite(v) for v in numeric):
             raise ValueError("Tous les paramètres numériques des winglets doivent être finis.")
@@ -1351,11 +1433,7 @@ class WingletConfig:
             raise ValueError("Le taper du winglet doit être compris entre 0,5 et 1.")
         if not 0.0 <= self.toe_in_deg <= 10.0:
             raise ValueError("Le toe-in doit être compris entre 0° et 10°.")
-        if (
-            self.surface_density_kg_m2 <= 0
-            or self.root_reinforcement_mass_kg < 0
-            or self.cnb_min <= 0
-        ):
+        if self.surface_density_kg_m2 <= 0 or self.root_reinforcement_mass_kg < 0 or self.cnb_min <= 0:
             raise ValueError("Les paramètres de masse et le seuil Cn_beta doivent être valides.")
 
     def single_winglet_properties(
@@ -1392,18 +1470,12 @@ class WingletConfig:
         self, tip_chord_m: float, x_le_m: float, half_span_m: float = 0.0
     ) -> tuple[float, float, float, float]:
         """Return total mass and centroid for the symmetric pair of winglets."""
-        m_one, x_cg, _, z_cg = self.single_winglet_properties(
-            tip_chord_m, x_le_m, half_span_m
-        )
+        m_one, x_cg, _, z_cg = self.single_winglet_properties(tip_chord_m, x_le_m, half_span_m)
         return float(2.0 * m_one), float(x_cg), 0.0, float(z_cg)
 
-    def components(
-        self, tip_chord_m: float, x_le_m: float, half_span_m: float
-    ) -> list[MassComponent]:
+    def components(self, tip_chord_m: float, x_le_m: float, half_span_m: float) -> list[MassComponent]:
         """Return individual left and right winglet MassComponents with real Y and Z."""
-        m_one, x_cg, y_cg_abs, z_cg = self.single_winglet_properties(
-            tip_chord_m, x_le_m, half_span_m
-        )
+        m_one, x_cg, y_cg_abs, z_cg = self.single_winglet_properties(tip_chord_m, x_le_m, half_span_m)
         tag = " (estimation provisoire)" if self.source_is_provisional else ""
         return [
             MassComponent(
@@ -1429,34 +1501,45 @@ class WingletConfig:
 class Constraints:
     """Store design constraints and optional directional-stability criteria."""
 
-    sm_min: float = 0.05               # marge statique, fraction de la CMA
+    sm_min: float = 0.05  # marge statique, fraction de la CMA
     sm_max: float = 0.15
-    cg_min_frac: float = 0.10          # plage de CG autorisée, fraction de la corde d'emplanture
+    cg_min_frac: float = 0.10  # plage de CG autorisée, fraction de la corde d'emplanture
     cg_max_frac: float = 0.60
     alpha_min_deg: float = -2.0
     alpha_max_deg: float = 10.0
-    stall_ratio_min: float = 1.30      # V_croisière / V_décrochage
-    stall_margin: float = 1.25         # marge minimale pour la vitesse d'endurance optimale
+    stall_ratio_min: float = 1.30  # V_croisière / V_décrochage
+    stall_margin: float = 1.25  # marge minimale pour la vitesse d'endurance optimale
     cl_ratio_cruise_max: float = 0.70  # charge locale maximale / clmax local en croisière
-    vmax_ratio_min: float = 1.15       # V_max / V_croisière
-    wing_loading_max: float = 90.0     # N/m²
-    mass_max_kg: float = 0.0           # 0 = désactivé
-    cm_trim_tol: float = 0.005         # tolérance sur Cm au trim (désactivée sans contrainte dédiée)
-    check_trim: bool = True            # conserve la métrologie du trim; le trim est résolu par construction
-    check_directional: bool = True     # vérifie Cn_beta > cnb_min en mode smooth
-    cnb_min: float = 0.0              # garde directionnelle stricte selon le modèle VLM disponible
-    ar_min: float = 4.0               # allongement minimal en mode smooth
+    vmax_ratio_min: float = 1.15  # V_max / V_croisière
+    wing_loading_max: float = 90.0  # N/m²
+    mass_max_kg: float = 0.0  # 0 = désactivé
+    cm_trim_tol: float = 0.005  # tolérance sur Cm au trim (désactivée sans contrainte dédiée)
+    check_trim: bool = True  # conserve la métrologie du trim; le trim est résolu par construction
+    check_directional: bool = True  # vérifie Cn_beta > cnb_min en mode smooth
+    cnb_min: float = 0.0  # garde directionnelle stricte selon le modèle VLM disponible
+    ar_min: float = 4.0  # allongement minimal en mode smooth
     check_ar: bool = True
-    cg_tolerance_mac: float = 0.01    # écart CG physique / trim toléré, fraction CMA (±1 % CMA)
-    check_physical_cg: bool = False   # activé automatiquement dès que l'inventaire est actif
+    cg_tolerance_mac: float = 0.01  # écart CG physique / trim toléré, fraction CMA (±1 % CMA)
+    check_physical_cg: bool = False  # activé automatiquement dès que l'inventaire est actif
 
     def __post_init__(self) -> None:
         numeric = (
-            self.sm_min, self.sm_max, self.cg_min_frac, self.cg_max_frac,
-            self.alpha_min_deg, self.alpha_max_deg, self.stall_ratio_min,
-            self.stall_margin, self.cl_ratio_cruise_max, self.vmax_ratio_min,
-            self.wing_loading_max, self.mass_max_kg, self.cm_trim_tol,
-            self.cnb_min, self.ar_min, self.cg_tolerance_mac,
+            self.sm_min,
+            self.sm_max,
+            self.cg_min_frac,
+            self.cg_max_frac,
+            self.alpha_min_deg,
+            self.alpha_max_deg,
+            self.stall_ratio_min,
+            self.stall_margin,
+            self.cl_ratio_cruise_max,
+            self.vmax_ratio_min,
+            self.wing_loading_max,
+            self.mass_max_kg,
+            self.cm_trim_tol,
+            self.cnb_min,
+            self.ar_min,
+            self.cg_tolerance_mac,
         )
         if not all(np.isfinite(v) for v in numeric):
             raise ValueError("Toutes les bornes de contraintes doivent être finies.")
@@ -1484,12 +1567,20 @@ class Constraints:
 class Resolution:
     """Store the spanwise and chordwise panel resolution used by the VLM."""
 
-    spanwise: int = 8                  # panneaux par tronçon et par demi-aile
+    spanwise: int = 8  # panneaux par tronçon et par demi-aile
     chordwise: int = 6
 
     def __post_init__(self) -> None:
         if self.spanwise < 1 or self.chordwise < 1:
             raise ValueError("La résolution VLM doit être >= 1 en envergure et en corde.")
+
+
+PROFILE_WEIGHTS = {
+    "Équilibré": (0.30, 0.25, 0.25, 0.20),
+    "Docile": (0.10, 0.15, 0.10, 0.65),
+    "Autonomie": (0.25, 0.60, 0.05, 0.10),
+    "Vitesse": (0.15, 0.05, 0.70, 0.10),
+}
 
 
 @dataclass
@@ -1499,10 +1590,13 @@ class Algo:
     pop_size: int = 120
     n_gen: int = 150
     seed: int = 1
-    n_workers: int = 0                 # 0 = automatique
-    time_limit_min: float = 0.0        # 0 = illimité
+    n_workers: int = 0  # 0 = automatique
+    time_limit_min: float = 0.0  # 0 = illimité
+    profile: str | None = None
 
     def __post_init__(self) -> None:
+        if self.profile is not None and self.profile not in PROFILE_WEIGHTS:
+            raise ValueError("Profil d’optimisation inconnu.")
         if self.pop_size < 2 or self.n_gen < 1 or self.seed < 0 or self.n_workers < 0:
             raise ValueError("Les paramètres entiers de l'algorithme sont invalides.")
         if not np.isfinite(self.time_limit_min) or self.time_limit_min < 0.0:
@@ -1532,19 +1626,11 @@ class FinConfig:
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
         if self.layout not in {"central", "single", "twin"}:
-            raise ValueError(
-                f"layout de dérive invalide : {self.layout!r} ('central', 'single' ou 'twin' attendu)."
-            )
+            raise ValueError(f"layout de dérive invalide : {self.layout!r} ('central', 'single' ou 'twin' attendu).")
         self.span_fraction = _require_range(self.span_fraction, 0.0, 1.0, "FinConfig.span_fraction")
-        self.x_offset_fraction = _require_range(
-            self.x_offset_fraction, -0.5, 2.0, "FinConfig.x_offset_fraction"
-        )
-        self.height_m = _require_range(
-            self.height_m, 0.0, 2.0, "FinConfig.height_m", inclusive_lo=False
-        )
-        self.root_chord_m = _require_range(
-            self.root_chord_m, 0.0, 2.0, "FinConfig.root_chord_m", inclusive_lo=False
-        )
+        self.x_offset_fraction = _require_range(self.x_offset_fraction, -0.5, 2.0, "FinConfig.x_offset_fraction")
+        self.height_m = _require_range(self.height_m, 0.0, 2.0, "FinConfig.height_m", inclusive_lo=False)
+        self.root_chord_m = _require_range(self.root_chord_m, 0.0, 2.0, "FinConfig.root_chord_m", inclusive_lo=False)
         if self.tip_chord_m is not None:
             tip_c = _require_range(
                 self.tip_chord_m,
@@ -1556,9 +1642,7 @@ class FinConfig:
             self.tip_chord_m = tip_c
             self.taper_ratio = float(tip_c / self.root_chord_m)
         else:
-            self.taper_ratio = _require_range(
-                self.taper_ratio, 0.0, 1.5, "FinConfig.taper_ratio", inclusive_lo=False
-            )
+            self.taper_ratio = _require_range(self.taper_ratio, 0.0, 1.5, "FinConfig.taper_ratio", inclusive_lo=False)
         if self.y_offset_m is not None:
             self.y_offset_m = _require_range(self.y_offset_m, 0.0, 5.0, "FinConfig.y_offset_m")
         self.sweep_deg = _require_range(
@@ -1579,9 +1663,7 @@ class FinConfig:
                 )
             thickness_pct = int(af_lower[6:8])
             if not (4 <= thickness_pct <= 30):
-                raise ValueError(
-                    f"Épaisseur relative NACA00xx hors bornes [4%, 30%] : {self.airfoil_name!r}."
-                )
+                raise ValueError(f"Épaisseur relative NACA00xx hors bornes [4%, 30%] : {self.airfoil_name!r}.")
         self.optimize_fins = bool(self.optimize_fins)
         self.cnb_min = _require_positive(self.cnb_min, "FinConfig.cnb_min")
 
@@ -1831,24 +1913,12 @@ class TailConfig:
             self.tip_diameter_m = max(self.afterbody.base_height_m, self.afterbody.base_width_m)
         self.enabled = bool(self.enabled)
         if self.style not in {"cone", "boom_pod"}:
-            raise ValueError(
-                f"TailConfig.style invalide : {self.style!r} ('cone' ou 'boom_pod' attendu)."
-            )
-        self.length_m = _require_range(
-            self.length_m, 0.03, 3.0, "TailConfig.length_m"
-        )
-        self.root_diameter_m = _require_range(
-            self.root_diameter_m, 0.006, 0.80, "TailConfig.root_diameter_m"
-        )
-        self.tip_diameter_m = _require_range(
-            self.tip_diameter_m, 0.004, 0.80, "TailConfig.tip_diameter_m"
-        )
-        self.z_offset_m = _require_range(
-            self.z_offset_m, -0.50, 0.50, "TailConfig.z_offset_m"
-        )
-        self.wall_thickness_m = _require_range(
-            self.wall_thickness_m, 0.0002, 0.05, "TailConfig.wall_thickness_m"
-        )
+            raise ValueError(f"TailConfig.style invalide : {self.style!r} ('cone' ou 'boom_pod' attendu).")
+        self.length_m = _require_range(self.length_m, 0.03, 3.0, "TailConfig.length_m")
+        self.root_diameter_m = _require_range(self.root_diameter_m, 0.006, 0.80, "TailConfig.root_diameter_m")
+        self.tip_diameter_m = _require_range(self.tip_diameter_m, 0.004, 0.80, "TailConfig.tip_diameter_m")
+        self.z_offset_m = _require_range(self.z_offset_m, -0.50, 0.50, "TailConfig.z_offset_m")
+        self.wall_thickness_m = _require_range(self.wall_thickness_m, 0.0002, 0.05, "TailConfig.wall_thickness_m")
         if self.material not in TAIL_MATERIAL_DENSITIES_KG_M3:
             raise ValueError(
                 f"TailConfig.material invalide : {self.material!r} "
@@ -1858,15 +1928,11 @@ class TailConfig:
             self.material_density_kg_m3 = _require_range(
                 self.material_density_kg_m3, 100.0, 10000.0, "TailConfig.material_density_kg_m3"
             )
-        self.boom_diameter_m = _require_range(
-            self.boom_diameter_m, 0.004, 0.40, "TailConfig.boom_diameter_m"
-        )
+        self.boom_diameter_m = _require_range(self.boom_diameter_m, 0.004, 0.40, "TailConfig.boom_diameter_m")
         self.pod_length_fraction = _require_range(
             self.pod_length_fraction, 0.15, 0.70, "TailConfig.pod_length_fraction"
         )
-        self.root_overlap_m = _require_range(
-            self.root_overlap_m, 0.0, 0.25, "TailConfig.root_overlap_m"
-        )
+        self.root_overlap_m = _require_range(self.root_overlap_m, 0.0, 0.25, "TailConfig.root_overlap_m")
         self.mount_fins_on_tail = bool(self.mount_fins_on_tail)
 
     @property
@@ -1884,7 +1950,7 @@ class TailConfig:
         r_root = 0.5 * float(self.root_diameter_m)
         r_tip = 0.5 * float(self.tip_diameter_m)
         if self.style == "cone":
-            return r_root + (r_tip - r_root) * u_arr
+            return cast(np.ndarray, r_root + (r_tip - r_root) * u_arr)
 
         # "boom_pod": smooth root fairing -> slender cylindrical boom -> rear propulsion pod
         r_boom = min(0.5 * float(self.boom_diameter_m), r_root)
@@ -1927,13 +1993,20 @@ class TailConfig:
     def max_diameter_m(self) -> float:
         """Return maximum outer diameter (m) along the tail body."""
         if self.afterbody is not None:
-            return 2*max(float(axis.max()) for axis in self.afterbody.axes(np.linspace(0, 1, 101)))
+            return 2 * max(float(axis.max()) for axis in self.afterbody.axes(np.linspace(0, 1, 101)))
         u = np.linspace(0.0, 1.0, 51)
         return float(2.0 * np.max(self.radius_profile(u)))
 
+    @property
+    def body_length_m(self) -> float:
+        """Length of the centre pod including the nose upstream of the root trailing edge."""
+        if self.afterbody and self.afterbody.architecture == "twin_boom":
+            return self.length_m + self.afterbody.forebody_length_m
+        return self.length_m
+
     def fineness_ratio(self) -> float:
         """Return body fineness ratio f = L / D_max."""
-        return float(self.length_m / max(self.max_diameter_m(), 1e-6))
+        return float(self.body_length_m / max(self.max_diameter_m(), 1e-6))
 
     def hoerner_form_factor(self) -> float:
         """Compute Raymer/Hoerner body-of-revolution form factor FF = 1 + 60/f^3 + f/400."""
@@ -1972,7 +2045,7 @@ class TailConfig:
             props = self.afterbody.shell_properties(self.effective_density_kg_m3, self.wall_thickness_m)
             props["x_cg_m"] += x_te_root
             props["z_cg_m"] += self.z_offset_m
-            props.update(x_tail_start_m=x_te_root, x_tail_end_m=x_te_root+self.length_m)
+            props.update(x_tail_start_m=x_te_root, x_tail_end_m=x_te_root + self.length_m)
             return props
         rho = self.effective_density_kg_m3
         u = np.linspace(0.0, 1.0, 101)
@@ -2061,24 +2134,26 @@ class PropellerConfig:
         self.hub_diameter_m = _require_positive(self.hub_diameter_m, "PropellerConfig.hub_diameter_m")
         if self.hub_diameter_m >= self.diameter_m:
             raise ValueError("PropellerConfig.hub_diameter_m doit être strictement inférieur à diameter_m.")
-        self.spinner_length_m = _require_non_negative(
-            self.spinner_length_m, "PropellerConfig.spinner_length_m"
-        )
+        self.spinner_length_m = _require_non_negative(self.spinner_length_m, "PropellerConfig.spinner_length_m")
         self.x_clearance_m = _require_finite(self.x_clearance_m, "PropellerConfig.x_clearance_m")
         if self.x_clearance_m < 0.015:
-            raise ValueError(
-                "PropellerConfig.x_clearance_m doit être >= 0.015 m (garde minimale anti-collision)."
-            )
+            raise ValueError("PropellerConfig.x_clearance_m doit être >= 0.015 m (garde minimale anti-collision).")
         self.z_offset_m = _require_finite(self.z_offset_m, "PropellerConfig.z_offset_m")
-        self.thrust_tilt_deg = _require_range(
-            self.thrust_tilt_deg, -45.0, 45.0, "PropellerConfig.thrust_tilt_deg"
-        )
+        self.thrust_tilt_deg = _require_range(self.thrust_tilt_deg, -45.0, 45.0, "PropellerConfig.thrust_tilt_deg")
         self.motor_mass_kg = _require_non_negative(self.motor_mass_kg, "PropellerConfig.motor_mass_kg")
         self.prop_mass_kg = _require_non_negative(self.prop_mass_kg, "PropellerConfig.prop_mass_kg")
         self.esc_mass_kg = _require_non_negative(self.esc_mass_kg, "PropellerConfig.esc_mass_kg")
         self.ground_clearance_min_m = _require_non_negative(
             self.ground_clearance_min_m, "PropellerConfig.ground_clearance_min_m"
         )
+
+    def hub_extent(self, x_prop: float, tail: TailConfig | None) -> tuple[float, float]:
+        """Include the short central motor mount on a twin-boom pusher."""
+        length = max(0.018, 0.65 * self.hub_diameter_m)
+        start = x_prop - 0.55 * length
+        if tail and tail.enabled and tail.afterbody and tail.afterbody.architecture == "twin_boom":
+            start = min(start, x_prop - self.x_clearance_m)
+        return start, x_prop + 0.45 * length
 
     def disk_area_m2(self) -> float:
         """Return swept actuator-disk annular area A_disk = pi * (R^2 - R_hub^2) in m^2."""
@@ -2184,61 +2259,49 @@ class JetConfig:
     thrust_tilt_deg: float = 0.0
     altitude_lapse_exp: float = 0.70
     edf_constant_jet_power: bool = False
+    # Diameters describe one nacelle. Mass, power and thrust describe the whole installation.
+    pair_spacing_m: float = 0.0
+
+    @property
+    def integrated_edf(self) -> bool:
+        return self.enabled and self.subtype == "edf" and self.pair_spacing_m > 0
+
+    @property
+    def lateral_centers(self) -> tuple[float, ...]:
+        half = self.pair_spacing_m / 2
+        return (-half, half) if half else (0.0,)
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
         if self.subtype not in {"micro_turbine", "edf"}:
-            raise ValueError(
-                f"JetConfig.subtype invalide : {self.subtype!r} ('micro_turbine' ou 'edf' attendu)."
-            )
-        self.thrust_static_n = _require_range(
-            self.thrust_static_n, 0.5, 5000.0, "JetConfig.thrust_static_n"
-        )
-        self.exhaust_diameter_m = _require_range(
-            self.exhaust_diameter_m, 0.01, 0.50, "JetConfig.exhaust_diameter_m"
-        )
-        self.inlet_diameter_m = _require_range(
-            self.inlet_diameter_m, 0.01, 0.60, "JetConfig.inlet_diameter_m"
-        )
-        self.nacelle_length_m = _require_range(
-            self.nacelle_length_m, 0.04, 2.0, "JetConfig.nacelle_length_m"
-        )
+            raise ValueError(f"JetConfig.subtype invalide : {self.subtype!r} ('micro_turbine' ou 'edf' attendu).")
+        self.thrust_static_n = _require_range(self.thrust_static_n, 0.5, 5000.0, "JetConfig.thrust_static_n")
+        self.exhaust_diameter_m = _require_range(self.exhaust_diameter_m, 0.01, 0.50, "JetConfig.exhaust_diameter_m")
+        self.inlet_diameter_m = _require_range(self.inlet_diameter_m, 0.01, 0.60, "JetConfig.inlet_diameter_m")
+        self.nacelle_length_m = _require_range(self.nacelle_length_m, 0.04, 2.0, "JetConfig.nacelle_length_m")
         if self.exhaust_velocity_ms is not None:
             self.exhaust_velocity_ms = _require_range(
                 self.exhaust_velocity_ms, 15.0, 1200.0, "JetConfig.exhaust_velocity_ms"
             )
-        self.tsfc_kg_per_ns = _require_range(
-            self.tsfc_kg_per_ns, 0.0, 5e-3, "JetConfig.tsfc_kg_per_ns"
-        )
-        self.fuel_mass_kg = _require_range(
-            self.fuel_mass_kg, 0.0, 50.0, "JetConfig.fuel_mass_kg"
-        )
-        self.edf_efficiency = _require_range(
-            self.edf_efficiency, 0.10, 0.95, "JetConfig.edf_efficiency"
-        )
-        self.dry_mass_kg = _require_range(
-            self.dry_mass_kg, 0.01, 50.0, "JetConfig.dry_mass_kg"
-        )
-        self.x_offset_m = _require_range(
-            self.x_offset_m, -1.0, 2.0, "JetConfig.x_offset_m"
-        )
-        self.z_offset_m = _require_range(
-            self.z_offset_m, -0.50, 0.50, "JetConfig.z_offset_m"
-        )
-        self.thrust_tilt_deg = _require_range(
-            self.thrust_tilt_deg, -30.0, 30.0, "JetConfig.thrust_tilt_deg"
-        )
-        self.altitude_lapse_exp = _require_range(
-            self.altitude_lapse_exp, 0.30, 1.20, "JetConfig.altitude_lapse_exp"
-        )
+        self.pair_spacing_m = _require_range(self.pair_spacing_m, 0, 5, "JetConfig.pair_spacing_m")
+        if self.pair_spacing_m and self.pair_spacing_m + 1e-12 < 1.03 * self.outer_diameter_m():
+            raise ValueError("Les deux nacelles se chevauchent.")
+        self.tsfc_kg_per_ns = _require_range(self.tsfc_kg_per_ns, 0.0, 5e-3, "JetConfig.tsfc_kg_per_ns")
+        self.fuel_mass_kg = _require_range(self.fuel_mass_kg, 0.0, 50.0, "JetConfig.fuel_mass_kg")
+        self.edf_efficiency = _require_range(self.edf_efficiency, 0.10, 0.95, "JetConfig.edf_efficiency")
+        self.dry_mass_kg = _require_range(self.dry_mass_kg, 0.01, 50.0, "JetConfig.dry_mass_kg")
+        self.x_offset_m = _require_range(self.x_offset_m, -1.0, 2.0, "JetConfig.x_offset_m")
+        self.z_offset_m = _require_range(self.z_offset_m, -0.50, 0.50, "JetConfig.z_offset_m")
+        self.thrust_tilt_deg = _require_range(self.thrust_tilt_deg, -30.0, 30.0, "JetConfig.thrust_tilt_deg")
+        self.altitude_lapse_exp = _require_range(self.altitude_lapse_exp, 0.30, 1.20, "JetConfig.altitude_lapse_exp")
 
     def exhaust_area_m2(self) -> float:
         """Return nozzle exit cross-sectional area A_e = pi * D_e^2 / 4 in m^2."""
-        return float(0.25 * np.pi * (self.exhaust_diameter_m**2))
+        return float(len(self.lateral_centers) * 0.25 * np.pi * (self.exhaust_diameter_m**2))
 
     def inlet_area_m2(self) -> float:
         """Return intake capture cross-sectional area A_i = pi * D_i^2 / 4 in m^2."""
-        return float(0.25 * np.pi * (self.inlet_diameter_m**2))
+        return float(len(self.lateral_centers) * 0.25 * np.pi * (self.inlet_diameter_m**2))
 
     def outer_diameter_m(self) -> float:
         """Return outer aerodynamic fairing diameter of the jet nacelle (m)."""
@@ -2310,7 +2373,7 @@ class JetConfig:
         r_in = 0.5 * float(self.inlet_diameter_m) * 1.12
         r_ex = 0.5 * float(self.exhaust_diameter_m) * 1.12
         slant = float(np.hypot(self.nacelle_length_m, r_in - r_ex))
-        return float(np.pi * (r_in + r_ex) * slant)
+        return float(len(self.lateral_centers) * np.pi * (r_in + r_ex) * slant)
 
     def nacelle_form_factor(self) -> float:
         """Compute Raymer nacelle form factor FF = 1 + 0.35 / (L / D_max)."""
@@ -2374,16 +2437,17 @@ class JetConfig:
         comps: list[MassComponent] = []
         if props["dry_mass_kg"] > 0.0:
             label = "Micro-réacteur / nacelle" if self.subtype == "micro_turbine" else "Turbine EDF / nacelle"
-            comps.append(
-                MassComponent(
-                    name=label,
-                    mass_kg=props["dry_mass_kg"],
-                    x_m=props["x_jet_m"],
-                    y_m=0.0,
-                    z_m=props["z_jet_m"],
-                    provisional=False,
+            for y in self.lateral_centers:
+                comps.append(
+                    MassComponent(
+                        name=label + (" gauche" if y < 0 else " droite" if y > 0 else ""),
+                        mass_kg=props["dry_mass_kg"] / len(self.lateral_centers),
+                        x_m=props["x_jet_m"],
+                        y_m=y,
+                        z_m=props["z_jet_m"],
+                        provisional=False,
+                    )
                 )
-            )
         if props["fuel_mass_kg"] > 0.0:
             # Fuel tank placed forward of the jet nacelle (near mid-root / CG region)
             if isinstance(plan, Planform):
@@ -2413,9 +2477,7 @@ class PropulsionConfig:
 
     def __post_init__(self) -> None:
         if self.mode not in {"propeller", "jet", "none"}:
-            raise ValueError(
-                f"PropulsionConfig.mode invalide : {self.mode!r} ('propeller', 'jet' ou 'none' attendu)."
-            )
+            raise ValueError(f"PropulsionConfig.mode invalide : {self.mode!r} ('propeller', 'jet' ou 'none' attendu).")
         if not isinstance(self.propeller, PropellerConfig):
             raise ValueError("PropulsionConfig.propeller doit être une instance de PropellerConfig.")
         if not isinstance(self.jet, JetConfig):
@@ -2440,7 +2502,7 @@ class PropulsionConfig:
 class CfdSelectionCriteria:
     """Hard guardrails and hybrid VLM/CFD recalibration settings for compromise selection."""
 
-    max_cl_drop_pct: float = 25.0       # Seuil d'élimination décollement (%)
+    max_cl_drop_pct: float = 25.0  # Seuil d'élimination décollement (%)
     require_cauchy_convergence: bool = True
     sm_min: float = 0.03
     sm_max: float = 0.15
@@ -2478,7 +2540,7 @@ class JobConfig:
     algo: Algo = field(default_factory=Algo)
     objectives: list[str] = field(default_factory=lambda: ["endurance", "stability", "vmax", "vstall"])
     # clé -> [min, max, valeur de départ, figé]
-    bounds: dict[str, list] = field(default_factory=dict)
+    bounds: dict[str, list[Any]] = field(default_factory=dict)
     name: str = "projet"
     param_mode: str = "smooth"
     root_profile: str = "MH 60 (Réf. Reflex)"
@@ -2492,6 +2554,7 @@ class JobConfig:
             raise ValueError("La liste des objectifs contient au moins un identifiant invalide.")
 
         self._sync_propulsion_contract()
+        self._sync_edf_geometry()
 
         if self.param_mode == "legacy":
             self.constraints.check_directional = False
@@ -2552,6 +2615,10 @@ class JobConfig:
             return self.propulsion.mode
         return "none"
 
+    def _sync_edf_geometry(self) -> None:
+        jet = self.jet
+        self.mission.edf_spacing_m = jet.pair_spacing_m if jet.integrated_edf else 0.0
+
     def set_propulsion_mode(self, mode: PropulsionMode) -> None:
         """Switch propulsion mode atomically across propulsion, propeller, and jet sub-configs."""
         if mode not in {"propeller", "jet", "none"}:
@@ -2559,18 +2626,15 @@ class JobConfig:
         self.propulsion.mode = mode
         self.propeller.enabled = mode == "propeller"
         self.jet.enabled = mode == "jet"
+        self._sync_edf_geometry()
         self.propulsion.propeller = self.propeller
         self.propulsion.jet = self.jet
 
-    def apply_hardware_dict(
-        self, data: dict[str, Any], *, source_path: str | None = None
-    ) -> None:
+    def apply_hardware_dict(self, data: dict[str, Any], *, source_path: str | None = None) -> None:
         """Apply a validated external hardware inventory to this job configuration."""
         breakdown = MassBreakdown.from_hardware_dict(data, source_path=source_path)
         if "cg_tolerance_mac" in data:
-            self.constraints.cg_tolerance_mac = _require_positive(
-                data["cg_tolerance_mac"], "cg_tolerance_mac"
-            )
+            self.constraints.cg_tolerance_mac = _require_positive(data["cg_tolerance_mac"], "cg_tolerance_mac")
         self.mass_breakdown = breakdown
         if not breakdown.uses_detailed_inventory:
             self.mission.fixed_mass_kg = breakdown.fixed_mass_kg()
@@ -2669,9 +2733,10 @@ class JobConfig:
         return np.array([self.bounds_for(k)[3] for k in keys_for(self.param_mode)])
 
     # -- (dé)sérialisation ------------------------------------------------ #
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Serialize this configuration to a plain dictionary."""
         self._sync_propulsion_contract()
+        self._sync_edf_geometry()
         return asdict(self)
 
     def to_json(self, path: str) -> None:
@@ -2684,7 +2749,7 @@ class JobConfig:
             json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
 
     @staticmethod
-    def from_dict(d: dict) -> JobConfig:
+    def from_dict(d: dict[str, Any]) -> JobConfig:
         """Create a job configuration from a dictionary.
 
         Args:
@@ -2694,12 +2759,13 @@ class JobConfig:
             A JobConfig instance.
         """
         assert isinstance(d, dict), "Job configuration must be a dictionary"
-        def build(cls, data):
+
+        def build(cls: Any, data: dict[str, Any] | None) -> Any:
             """Build a nested dataclass while ignoring unknown dictionary keys."""
             names = {f.name for f in fields(cls)}
             return cls(**{k: v for k, v in (data or {}).items() if k in names})
 
-        def build_mass_breakdown(data):
+        def build_mass_breakdown(data: dict[str, Any] | None) -> MassBreakdown:
             """Deserialize a component inventory while retaining old-job defaults."""
             data = dict(data or {})
             bay_data = data.get("battery_bay")
@@ -2739,9 +2805,7 @@ class JobConfig:
                 jet_obj = build(JetConfig, propulsion_raw.get("jet"))
             propulsion_obj = PropulsionConfig(mode=p_mode, propeller=prop_obj, jet=jet_obj)
         else:
-            inferred_mode: PropulsionMode = (
-                "propeller" if prop_obj.enabled else ("jet" if jet_obj.enabled else "none")
-            )
+            inferred_mode: PropulsionMode = "propeller" if prop_obj.enabled else ("jet" if jet_obj.enabled else "none")
             propulsion_obj = PropulsionConfig(mode=inferred_mode, propeller=prop_obj, jet=jet_obj)
 
         return JobConfig(

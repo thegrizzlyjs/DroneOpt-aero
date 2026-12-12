@@ -1,4 +1,5 @@
 """Tests unitaires Sous-Étape 6 : portabilité multi-OS, dégradation CFD, droneopt.spec et pathlib."""
+
 from __future__ import annotations
 
 import ast
@@ -139,9 +140,7 @@ def test_graceful_ui_degradation_when_cfd_binaries_missing(qtbot, tmp_path: Path
     assert window.optimizer_tab.btn_start.isEnabled() is True
 
     window.pareto_cfd_tab.populate_pareto_results(
-        [
-            {"id": "#001", "CL_cruise": 0.44, "CD": 0.018, "mass_kg": 1.9, "static_margin_pct": 5.0}
-        ]
+        [{"id": "#001", "CL_cruise": 0.44, "CD": 0.018, "mass_kg": 1.9, "static_margin_pct": 5.0}]
     )
     assert window.pareto_cfd_tab.candidates_table.rowCount() == 1
 
@@ -237,15 +236,11 @@ def test_repository_wide_pathlib_compliance() -> None:
                     f"Import os.path interdit dans {py_path.relative_to(root)}"
                 )
             elif isinstance(node, ast.ImportFrom):
-                assert node.module != "os.path", (
-                    f"Import os.path interdit dans {py_path.relative_to(root)}"
-                )
+                assert node.module != "os.path", f"Import os.path interdit dans {py_path.relative_to(root)}"
             elif (
                 isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
                 and node.value.id == "os"
                 and node.attr == "path"
             ):
-                raise AssertionError(
-                    f"Appel os.path interdit dans {py_path.relative_to(root)}"
-                )
+                raise AssertionError(f"Appel os.path interdit dans {py_path.relative_to(root)}")

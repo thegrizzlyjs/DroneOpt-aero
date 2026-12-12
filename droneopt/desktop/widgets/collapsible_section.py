@@ -1,4 +1,5 @@
 """Panneau accordéon compact Studio avec case d'activation optionnelle."""
+
 from __future__ import annotations
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Signal

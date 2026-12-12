@@ -1,16 +1,18 @@
 """Persistance JSON atomique et repli d'usine de l'espace de travail DroneOpt Studio."""
+
 from __future__ import annotations
 
 import json
 import os
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION: int = 1
+SCHEMA_VERSION: int = 2
 MAX_RECENT_PROJECTS: int = 12
 
 VALID_WORKSPACES: tuple[str, ...] = (
@@ -78,7 +80,7 @@ def _sanitize_int(value: Any, default: int, *, min_val: int, max_val: int) -> in
         return default
     try:
         parsed = round(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(min_val, min(max_val, parsed))
 
@@ -98,7 +100,7 @@ def _sanitize_splitters(raw: Any, defaults: dict[str, list[int]]) -> dict[str, l
                 break
             try:
                 num = round(float(entry))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 valid = False
                 break
             if num < 1:
@@ -176,6 +178,11 @@ class WorkspaceState:
             return (cls.factory_defaults(), True)
 
         sv = raw.get("schema_version")
+        if type(sv) is int and sv == 1:
+            raw = dict(raw)
+            raw.setdefault("active_workspace", raw.get("workspace", "Modeling"))
+            raw.setdefault("splitters", raw.get("splitter_sizes", {}))
+            raw["schema_version"] = sv = SCHEMA_VERSION
         if isinstance(sv, bool) or not isinstance(sv, int) or sv != SCHEMA_VERSION:
             return (cls.factory_defaults(), True)
 
@@ -188,11 +195,7 @@ class WorkspaceState:
         dark_mode = bool(dark_raw) if isinstance(dark_raw, bool) else defaults.dark_mode
 
         win_raw = raw.get("window_size")
-        if (
-            isinstance(win_raw, Sequence)
-            and not isinstance(win_raw, (str, bytes))
-            and len(win_raw) == 2
-        ):
+        if isinstance(win_raw, Sequence) and not isinstance(win_raw, (str, bytes)) and len(win_raw) == 2:
             w = _sanitize_int(win_raw[0], defaults.window_size[0], min_val=900, max_val=7680)
             h = _sanitize_int(win_raw[1], defaults.window_size[1], min_val=560, max_val=4320)
             window_size = (w, h)
@@ -225,9 +228,7 @@ class WorkspaceState:
 
         cfd_raw = raw.get("cfd_scalar_field", defaults.cfd_scalar_field)
         cfd_scalar_field = (
-            str(cfd_raw).strip()
-            if isinstance(cfd_raw, str) and str(cfd_raw).strip()
-            else defaults.cfd_scalar_field
+            str(cfd_raw).strip() if isinstance(cfd_raw, str) and str(cfd_raw).strip() else defaults.cfd_scalar_field
         )
 
         custom_shortcuts = _sanitize_shortcuts(raw.get("custom_shortcuts"))
@@ -287,9 +288,9 @@ def save_workspace_state(
     """Atomically write ``WorkspaceState`` to UTF-8 JSON with Windows-safe replace retries."""
     target = Path(path) if path is not None else default_workspace_state_path()
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    payload = json.dumps(state.to_dict(), indent=2, ensure_ascii=False)
-    try:
+    payload = json.dumps(state.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        tmp_path = Path(folder) / target.name
         tmp_path.write_text(payload + "\n", encoding="utf-8")
         last_exc: PermissionError | None = None
         for attempt in range(5):
@@ -302,12 +303,6 @@ def save_workspace_state(
         if last_exc is not None:
             raise last_exc
         tmp_path.replace(target)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
     return target
 
 
@@ -320,8 +315,10 @@ def load_workspace_state(path: Path | str | None = None) -> tuple[WorkspaceState
         return (WorkspaceState.factory_defaults(), True)
 
     try:
+        if target.stat().st_size > 1024**2:
+            return (WorkspaceState.factory_defaults(), True)
         raw_text = target.read_text(encoding="utf-8")
         parsed = json.loads(raw_text)
         return WorkspaceState.from_dict(parsed)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, RecursionError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return (WorkspaceState.factory_defaults(), True)

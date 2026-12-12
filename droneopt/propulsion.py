@@ -47,7 +47,7 @@ def constant_power_edf(
 
     def residual(increment: float) -> float:
         """Return the residual normalized by the static exhaust velocity cubed."""
-        return (speed_ratio + increment) * increment * (2 * speed_ratio + increment) - 1
+        return float((speed_ratio + increment) * increment * (2 * speed_ratio + increment) - 1)
 
     # A positive speed increment lies between zero and the static exhaust velocity.
     increment = static_speed * (1.0 if speed_ms == 0 else brentq(residual, 0.0, 1.0))

@@ -1,4 +1,5 @@
 """Orchestrateur spatial de Workspaces Studio et fenêtres détachables."""
+
 from __future__ import annotations
 
 import ctypes
@@ -48,6 +49,7 @@ from droneopt.cfd_runner import (
     extract_su2_error_summary,
 )
 from droneopt.config import JobConfig, decode, keys_for, planform
+from droneopt.desktop.dialogs.solver_setup_dialog import SolverSetupDialog
 from droneopt.desktop.editors.analytics_drawer import AnalyticsDrawer
 from droneopt.desktop.editors.import_advanced_editor import FILE_FILTER, accept_sheet_drag
 from droneopt.desktop.editors.outliner_editor import OutlinerEditor
@@ -59,6 +61,7 @@ from droneopt.desktop.editors.timeline_editor import (
 )
 from droneopt.desktop.theme_studio import apply_studio_theme, studio_icon
 from droneopt.desktop.viewport_3d import is_headless_qt
+from droneopt.desktop.widgets.profile_selector_bar import ProfileSelectorBar
 from droneopt.desktop.workers import WorkerRunnable
 from droneopt.desktop.workspace_state import (
     DEFAULT_SHORTCUTS,
@@ -92,6 +95,7 @@ from droneopt.service import (
     select_cfd_result_file,
     validate_mesh,
 )
+from droneopt.solvers_manager import Probe
 
 SHADING_MODES: tuple[str, ...] = ("Wireframe", "Solid Clay", "X-Ray", "CFD Physics")
 WORKSPACES: tuple[str, ...] = ("Modeling", "Optimization", "CFD Tunnel", "Export & Fab")
@@ -319,11 +323,11 @@ class SystemTelemetrySampler:
         if not self._psutil_checked:
             self._psutil_checked = True
             try:
-                import psutil  # type: ignore[import-not-found]
+                import psutil
 
                 psutil.cpu_percent(interval=None)
                 self._psutil = psutil
-            except Exception:
+            except ImportError:
                 self._psutil = None
         return self._psutil
 
@@ -377,7 +381,7 @@ class SystemTelemetrySampler:
                     if libc.mach_timebase_info(ctypes.byref(tb)) == 0 and tb.denom > 0:
                         self._darwin_timebase_ns = float(tb.numer) / float(tb.denom)
                     self._darwin_libc = libc
-                except Exception:
+                except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                     self._darwin_libc = None
         return self._darwin_libc
 
@@ -412,7 +416,7 @@ class SystemTelemetrySampler:
             root_pid = os.getpid()
             root = psutil_mod.Process(root_pid)
             procs = [root, *root.children(recursive=True)]
-        except Exception:
+        except (psutil_mod.Error, OSError, AttributeError, ValueError):
             return None
 
         now_wall = time.monotonic()
@@ -442,7 +446,7 @@ class SystemTelemetrySampler:
                 ctimes = cached.cpu_times()
                 cpu_s = float(getattr(ctimes, "user", 0.0) + getattr(ctimes, "system", 0.0))
                 cpu_samples.append((pid, cpu_s, ctime))
-            except Exception:
+            except (psutil_mod.Error, OSError, AttributeError, ValueError):
                 continue
 
         for dead_key in [k for k in self._psutil_proc_cache if k not in active_keys]:
@@ -674,7 +678,7 @@ class SystemTelemetrySampler:
                 "child_count": len(child_names),
                 "child_names": child_names,
             }
-        except Exception:
+        except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
             return None
 
     def _sample_process_tree(self) -> dict[str, Any]:
@@ -720,7 +724,7 @@ class SystemTelemetrySampler:
                         busy = int(arr[0]) + int(arr[1]) + int(arr[3])
                         total = busy + int(arr[2])
                         return (busy, total)
-                except Exception:
+                except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                     return None
         elif sys.platform.startswith("linux"):
             try:
@@ -730,22 +734,20 @@ class SystemTelemetrySampler:
                     idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
                     total = sum(parts)
                     return (max(0, total - idle), total)
-            except Exception:
+            except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                 return None
         elif sys.platform.startswith("win"):
             try:
                 kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
                 idle_ft, kernel_ft, user_ft = _WinFileTime(), _WinFileTime(), _WinFileTime()
-                if kernel32.GetSystemTimes(
-                    ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)
-                ):
+                if kernel32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)):
                     idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
                     kernel = (kernel_ft.dwHighDateTime << 32) | kernel_ft.dwLowDateTime
                     user = (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime
                     total = kernel + user
                     busy = max(0, total - idle)
                     return (busy, total)
-            except Exception:
+            except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                 return None
         return None
 
@@ -771,7 +773,7 @@ class SystemTelemetrySampler:
                         used_gb = (used_pages * page_size) / (1024.0**3)
                         total_gb = float(total.value) / (1024.0**3)
                         return (used_gb, total_gb)
-                except Exception:
+                except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                     return (None, None)
         elif sys.platform.startswith("linux"):
             try:
@@ -788,7 +790,7 @@ class SystemTelemetrySampler:
                     used_gb = max(0.0, float(total_kb - avail_kb)) / (1024.0**2)
                     total_gb = float(total_kb) / (1024.0**2)
                     return (used_gb, total_gb)
-            except Exception:
+            except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                 return (None, None)
         elif sys.platform.startswith("win"):
             try:
@@ -799,7 +801,7 @@ class SystemTelemetrySampler:
                     used_gb = float(mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0**3)
                     total_gb = float(mem.ullTotalPhys) / (1024.0**3)
                     return (used_gb, total_gb)
-            except Exception:
+            except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                 return (None, None)
         return (None, None)
 
@@ -814,7 +816,7 @@ class SystemTelemetrySampler:
                     kr = int(libc.task_info(libc.mach_task_self(), 20, ctypes.byref(info), ctypes.byref(cnt)))
                     if kr == 0 and info.resident_size > 0:
                         return float(info.resident_size) / (1024.0**3)
-                except Exception:
+                except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                     pass
         elif sys.platform.startswith("linux"):
             try:
@@ -822,7 +824,7 @@ class SystemTelemetrySampler:
                 if len(parts) >= 2:
                     rss_pages = int(parts[1])
                     return (rss_pages * int(os.sysconf("SC_PAGE_SIZE"))) / (1024.0**3)
-            except Exception:
+            except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                 pass
         try:
             import resource
@@ -830,7 +832,7 @@ class SystemTelemetrySampler:
             rss_raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
             rss_bytes = rss_raw if sys.platform == "darwin" else rss_raw * 1024.0
             return rss_bytes / (1024.0**3)
-        except Exception:
+        except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
             return None
 
     def sample(self) -> dict[str, Any]:
@@ -846,7 +848,7 @@ class SystemTelemetrySampler:
                 vm = psutil_mod.virtual_memory()
                 ram_used_gb = float(vm.used) / (1024.0**3)
                 ram_total_gb = float(vm.total) / (1024.0**3)
-            except Exception:
+            except (psutil_mod.Error, OSError, AttributeError, ValueError):
                 pass
 
         tree = self._sample_process_tree()
@@ -928,10 +930,7 @@ class SystemTelemetrySampler:
             counts: dict[str, int] = {}
             for cname in child_names:
                 counts[cname] = counts.get(cname, 0) + 1
-            summary = ", ".join(
-                f"{cname} (x{cnt})" if cnt > 1 else cname
-                for cname, cnt in sorted(counts.items())
-            )
+            summary = ", ".join(f"{cname} (x{cnt})" if cnt > 1 else cname for cname, cnt in sorted(counts.items()))
             tooltip_parts.append(f"Enfants actifs : {summary}")
         tooltip = " | ".join(tooltip_parts) if tooltip_parts else "Télémétrie système temps réel"
 
@@ -965,14 +964,12 @@ class _HostHeaderClickFilter(QObject):
         self._host = host
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        """Detach the panel on a modified left click in its header."""
         if (
             event.type() == QEvent.Type.MouseButtonPress
             and isinstance(event, QMouseEvent)
             and event.button() == Qt.MouseButton.LeftButton
-            and (
-                event.modifiers()
-                & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
-            )
+            and (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier))
         ):
             QTimer.singleShot(0, self._host.toggle_detach)
             return True
@@ -996,12 +993,7 @@ class WorkspaceTopBar(QFrame):
         self.setObjectName("StudioTopBar")
         self.setProperty("studioHeader", True)
         self.setFixedHeight(32)
-        self.setStyleSheet(
-            "QFrame#StudioTopBar {"
-            " background-color: #242424;"
-            " border-bottom: 1px solid #181818;"
-            "}"
-        )
+        self.setStyleSheet("QFrame#StudioTopBar { background-color: #242424; border-bottom: 1px solid #181818;}")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 2, 10, 2)
@@ -1074,6 +1066,8 @@ class WorkspaceTopBar(QFrame):
             layout.addWidget(btn)
             self.workspace_buttons[ws_name] = btn
         self.workspace_buttons["Modeling"].setChecked(True)
+        self.profiles = ProfileSelectorBar(self, compact=True)
+        layout.addWidget(self.profiles)
 
         layout.addSpacing(8)
         self.btn_run_solver = QPushButton("▶ Lancer Solveur", self)
@@ -1184,9 +1178,7 @@ class DetachablePanelHost(QFrame):
 
         self.header_frame = QFrame(self)
         self.header_frame.setFixedHeight(22)
-        self.header_frame.setStyleSheet(
-            "background-color: #242424; border-bottom: 1px solid #222222;"
-        )
+        self.header_frame.setStyleSheet("background-color: #242424; border-bottom: 1px solid #222222;")
         hdr_layout = QHBoxLayout(self.header_frame)
         hdr_layout.setContentsMargins(8, 0, 4, 0)
         hdr_layout.setSpacing(4)
@@ -1338,9 +1330,10 @@ class ExportFabPanel(QFrame):
         self.btn_export_md = QPushButton("Exporter Rapport Technique (.md)", btns_box)
         self.btn_export_pdf = QPushButton("Générer Dossier Technique PDF (.pdf)", btns_box)
         self.btn_export_json.clicked.connect(lambda: self._run_export(self.export_project_json))
-        self.btn_export_stl.clicked.connect(lambda: self._run_export(self.export_stl))
-        self.btn_export_step.clicked.connect(lambda: self._run_export(self.export_step))
-        self.btn_export_su2_pkg.clicked.connect(lambda: self._run_export(self.export_su2_package))
+        self._exports: set[WorkerRunnable] = set()
+        self.btn_export_stl.clicked.connect(lambda: self._queue_geometry("stl"))
+        self.btn_export_step.clicked.connect(lambda: self._queue_geometry("step"))
+        self.btn_export_su2_pkg.clicked.connect(lambda: self._queue_geometry("su2_pkg.zip"))
         self.btn_export_md.clicked.connect(lambda: self._run_export(self.export_markdown_report))
         self.btn_export_pdf.clicked.connect(lambda: self._run_export(self.export_pdf_report))
         btns_layout.addWidget(self.btn_export_json)
@@ -1359,10 +1352,53 @@ class ExportFabPanel(QFrame):
 
         self.refresh_audit(self._job)
 
+    def cancel_exports(self) -> None:
+        """Cancel pending geometry work without blocking the GUI thread."""
+        for worker in self._exports:
+            worker.cancel()
+
+    def _queue_geometry(self, kind: str) -> None:
+        job = JobConfig.from_dict(self._job.to_dict())
+        folder = Path(self.edit_output_dir.text().strip() or "runs/exports")
+        target = folder / ((job.name or "drone") + ("_" if kind.endswith("zip") else ".") + kind)
+        prop = self.chk_include_propeller.isChecked()
+        mesh = self.chk_include_volume_mesh.isChecked()
+        case = self._last_cfd_case_dir
+
+        def _export() -> Path:
+            if kind == "step":
+                return export_assembly_step(job, target, include_propeller_blades=prop)
+            if kind == "stl":
+                return export_assembly_stl(job, target, include_propeller=prop)
+            return export_standalone_cfd_package(
+                job, target, source_case_dir=case, include_volume_mesh=mesh, alpha_deg=job.mission.alpha_deg
+            )
+
+        worker = WorkerRunnable(_export)
+        self._exports.add(worker)
+        worker.signals.sig_result.connect(self._export_done)
+        worker.signals.sig_error.connect(self._export_failed)
+        worker.signals.sig_finished.connect(self._export_finished)
+        self.setEnabled(False)
+        QThreadPool.globalInstance().start(worker)
+
+    def _export_finished(self) -> None:
+        self._exports = {w for w in self._exports if w.signals is not self.sender()}
+        self.setEnabled(not self._exports)
+
+    def _export_done(self, result: Path) -> None:
+        self.last_exported_path = result
+        self.lbl_status.setText(f"Export terminé — {result}")
+        self.exportCompleted.emit(str(result))
+
+    def _export_failed(self, message: str, trace: str) -> None:
+        self.lbl_status.setText(message)
+        self.exportError.emit(message)
+
     def _run_export(self, fn: Any) -> None:
         try:
             fn()
-        except Exception as exc:
+        except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError) as exc:
             msg = f"Échec export : {exc}"
             self.lbl_status.setText(msg)
             self.lbl_status.setStyleSheet("color: #E05252; font-weight: 600;")
@@ -1417,7 +1453,9 @@ class ExportFabPanel(QFrame):
             n_open = int(report.get("n_open_edges", 0))
             is_watertight = bool(report.get("is_manifold", False)) and n_open == 0
 
-            self.lbl_te_thickness.setText(f"Épaisseur bord de fuite : {te_mm:.2f} mm (min {DEFAULT_MIN_TE_THICKNESS * 100:.2f}% corde)")
+            self.lbl_te_thickness.setText(
+                f"Épaisseur bord de fuite : {te_mm:.2f} mm (min {DEFAULT_MIN_TE_THICKNESS * 100:.2f}% corde)"
+            )
             self.lbl_net_volume.setText(
                 f"Volume net fermé : {vol_cm3:.1f} cm³" if math.isfinite(vol_cm3) else "Volume net fermé : N/A"
             )
@@ -1433,7 +1471,7 @@ class ExportFabPanel(QFrame):
                 "watertight": is_watertight,
                 "n_cells": int(report["n_cells"]),
             }
-        except Exception as exc:
+        except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError) as exc:
             self.lbl_status.setText(f"Audit géométrique indisponible : {exc}")
             self.last_audit = {}
         return dict(self.last_audit)
@@ -1549,9 +1587,7 @@ class CfdBatchDrawer(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("CfdBatchDrawer")
-        self.setStyleSheet(
-            "QFrame#CfdBatchDrawer { background-color: #2A2A2A; border-top: 1px solid #222222; }"
-        )
+        self.setStyleSheet("QFrame#CfdBatchDrawer { background-color: #2A2A2A; border-top: 1px solid #222222; }")
         self._rows_data: list[dict[str, Any]] = []
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 4, 8, 6)
@@ -1567,6 +1603,12 @@ class CfdBatchDrawer(QFrame):
         self.btn_load_latest_pareto.setObjectName("CfdLoadLatestParetoBtn")
         self.btn_load_latest_pareto.clicked.connect(self.loadLatestParetoRequested.emit)
         bar.addWidget(self.btn_load_latest_pareto)
+        self.setup_dialog = SolverSetupDialog(self)
+        self.setup_button = QPushButton("Installer CFD", self)
+        self.setup_button.clicked.connect(self.setup_dialog.open)
+        self.solver_indicator = QLabel("CFD à vérifier", self)
+        bar.addWidget(self.solver_indicator)
+        bar.addWidget(self.setup_button)
 
         self.btn_audit_current = QPushButton("Auditer Géométrie Courante", self)
         self.btn_audit_current.setObjectName("CfdAuditCurrentBtn")
@@ -1669,7 +1711,11 @@ class CfdBatchDrawer(QFrame):
                 self._fmt_num(cd_vlm, ".4f"),
                 self._fmt_num(cl_cfd, ".3f"),
                 self._fmt_num(cd_cfd, ".4f"),
-                (f"{float(delta_ld_pct):+.1f} %" if delta_ld_pct is not None and math.isfinite(float(delta_ld_pct)) else "—"),
+                (
+                    f"{float(delta_ld_pct):+.1f} %"
+                    if delta_ld_pct is not None and math.isfinite(float(delta_ld_pct))
+                    else "—"
+                ),
             )
             for c_idx, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
@@ -1710,7 +1756,7 @@ class StudioWorkspaceManager(QWidget):
         super().__init__(parent)
         self.setObjectName("StudioWorkspaceManager")
         self.setAcceptDrops(True)
-        self._import_snapshot: tuple[dict, list[float] | None] | None = None
+        self._import_snapshot: tuple[dict[str, Any], list[float] | None] | None = None
         self.resize(1400, 860)
         self.setMinimumSize(900, 560)
         self._dark_mode = bool(dark_mode)
@@ -1719,9 +1765,7 @@ class StudioWorkspaceManager(QWidget):
         self._hosts_by_name: dict[str, DetachablePanelHost] = {}
         self.last_probe_point: dict[str, Any] | None = None
 
-        self._state_path: Path = (
-            Path(state_path) if state_path is not None else default_workspace_state_path()
-        )
+        self._state_path: Path = Path(state_path) if state_path is not None else default_workspace_state_path()
         if auto_persist_state is None:
             self._auto_persist_state: bool = (state_path is not None) or (
                 not is_headless_qt() and "PYTEST_CURRENT_TEST" not in os.environ
@@ -1729,9 +1773,7 @@ class StudioWorkspaceManager(QWidget):
         else:
             self._auto_persist_state = bool(auto_persist_state)
         if auto_eval_vlm_on_start is None:
-            self._auto_eval_vlm_on_start = (
-                not is_headless_qt() and "PYTEST_CURRENT_TEST" not in os.environ
-            )
+            self._auto_eval_vlm_on_start = not is_headless_qt() and "PYTEST_CURRENT_TEST" not in os.environ
         else:
             self._auto_eval_vlm_on_start = bool(auto_eval_vlm_on_start)
         self._used_state_fallback: bool = False
@@ -1829,7 +1871,9 @@ class StudioWorkspaceManager(QWidget):
         lbl_cfd_side.setStyleSheet("color: #E6E6E6; font-weight: 700; font-size: 11px;")
         cfd_side_layout.addWidget(lbl_cfd_side)
         self.combo_tunnel_scalar = QComboBox(self.cfd_side_panel)
-        self.combo_tunnel_scalar.addItems(["Cp", "Pressure_Coefficient", "Mach", "Velocity_Magnitude", "Pressure", "y+"])
+        self.combo_tunnel_scalar.addItems(
+            ["Cp", "Pressure_Coefficient", "Mach", "Velocity_Magnitude", "Pressure", "y+"]
+        )
         self.combo_tunnel_scalar.setMinimumWidth(36)
         cfd_side_layout.addWidget(self.combo_tunnel_scalar)
 
@@ -1954,18 +1998,22 @@ class StudioWorkspaceManager(QWidget):
         self._vlm_debounce_timer.setInterval(300)
         self._vlm_debounce_timer.timeout.connect(lambda: self.evaluate_vlm())
 
-        self.thread_pool = QThreadPool(self)
+        self.thread_pool = QThreadPool.globalInstance()
         self._active_workers: set[WorkerRunnable] = set()
         self._solver_state: str = "IDLE"
         self._active_run_dir: Path | None = None
         self._active_nsga2_proc: subprocess.Popen[Any] | None = None
         self._active_nsga2_log: Any = None
+        self._optimization_profile: str | None = None
         self._last_pareto_candidates: list[dict[str, Any]] = []
         self._last_hist_csv_sig: tuple[int, int, int] | None = None
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(250)
         self._poll_timer.timeout.connect(self._poll_nsga2_progress)
 
+        self._verified_su2: Probe | None = None
+        self.cfd_drawer.setup_dialog.inventoryChanged.connect(self._solver_inventory)
+        self.cfd_drawer.setup_dialog.declined.connect(self._use_internal)
         self._wire_cross_editors()
         if self._auto_persist_state:
             self.restore_workspace_state()
@@ -1973,6 +2021,36 @@ class StudioWorkspaceManager(QWidget):
             self.set_workspace("Modeling")
         if self._auto_eval_vlm_on_start:
             QTimer.singleShot(150, lambda: self.evaluate_vlm())
+
+    def check_solvers(self) -> None:
+        """Start the application-level probe without blocking the Qt event loop."""
+        self._use_internal()
+        self.cfd_drawer.solver_indicator.setText("Vérification CFD…")
+        self.cfd_drawer.setup_dialog.refresh(prompt=True)
+
+    def _use_internal(self) -> None:
+        self._solver_inventory({})
+
+    def _solver_inventory(self, inventory: dict[str, Probe]) -> None:
+        if self._resources_closed:
+            return
+        su2 = inventory.get("SU2", Probe("SU2"))
+        foam = inventory.get("OpenFOAM", Probe("OpenFOAM"))
+        self._verified_su2 = su2
+        text = su2.version if su2.ready else "VLM + BEMT"
+        if foam.ready:
+            text += f" • OpenFOAM ({foam.backend})"
+        drawer = self.cfd_drawer
+        drawer.solver_indicator.setText(text)
+        drawer.solver_indicator.setToolTip(
+            "Les audits Top N nécessitent SU2. OpenFOAM est disponible pour les cas compatibles."
+            if foam.ready
+            else text
+        )
+        self.properties_editor.combo_cfd_solver.setCurrentText("su2" if su2.ready else "fallback")
+        drawer.btn_audit_current.setText("Auditer Géométrie Courante" if su2.ready else "Évaluer en VLM")
+        drawer.btn_launch_batch.setEnabled(su2.ready)
+        drawer.btn_launch_batch.setToolTip("Audit RANS" if su2.ready else "Installez SU2 pour auditer le front.")
 
     @property
     def active_workspace(self) -> str:
@@ -2059,6 +2137,8 @@ class StudioWorkspaceManager(QWidget):
         self.timeline_editor.geometryMorphRequested.connect(self._on_timeline_geometry_morph)
         self.timeline_editor.cfdParticlePayloadRequested.connect(self._on_timeline_cfd_particles)
 
+        self.top_bar.profiles.selected.connect(self._select_profile)
+        self.analytics_drawer.profiles.selected.connect(self._select_profile)
         self.top_bar.preset_selector.textActivated.connect(self._apply_civil_preset)
         editor = self.properties_editor.import_advanced_editor
         self.top_bar.importDatasheetRequested.connect(self.open_import_datasheet)
@@ -2168,7 +2248,7 @@ class StudioWorkspaceManager(QWidget):
                     float(self.slider_slice_pos.value()) / 100.0,
                     visible=bool(self.chk_slice.isChecked()),
                 )
-            except Exception as exc:
+            except (RuntimeError, ValueError, KeyError, AttributeError) as exc:
                 self._report_error("Slice", str(exc))
 
     def _on_tunnel_streamlines_toggled(self, checked: bool) -> None:
@@ -2176,7 +2256,7 @@ class StudioWorkspaceManager(QWidget):
         if callable(fn):
             try:
                 fn(n_seeds=24, visible=bool(checked))
-            except Exception as exc:
+            except (RuntimeError, ValueError, KeyError, AttributeError) as exc:
                 self._report_error("Streamlines", str(exc))
 
     def _on_tunnel_isosurface_changed(self) -> None:
@@ -2188,8 +2268,14 @@ class StudioWorkspaceManager(QWidget):
                     float(self.spin_iso_val.value()),
                     visible=bool(self.chk_isosurface.isChecked()),
                 )
-            except Exception as exc:
+            except (RuntimeError, ValueError, KeyError, AttributeError) as exc:
                 self._report_error("Isosurface", str(exc))
+
+    def _select_profile(self, name: str) -> None:
+        for bar in (self.top_bar.profiles, self.analytics_drawer.profiles):
+            bar.buttons[name].setChecked(True)
+        self._optimization_profile = name
+        self._set_status_message(f"Priorité de la prochaine optimisation NSGA-II · {name}")
 
     def _apply_civil_preset(self, name: str) -> None:
         """Load a fresh civil preset into all Studio editors."""
@@ -2262,9 +2348,7 @@ class StudioWorkspaceManager(QWidget):
         payload = dict(candidate)
         raw_x = payload.get("x", payload.get("vector"))
         dna_vec = (
-            [float(v) for v in raw_x]
-            if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes))
-            else []
+            [float(v) for v in raw_x] if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes)) else []
         )
 
         loader = getattr(self.viewport_studio, "load_candidate_geometry", None)
@@ -2454,9 +2538,7 @@ class StudioWorkspaceManager(QWidget):
             shading_mode = "Solid Clay"
 
         cfd_field = str(
-            getattr(self.viewport_studio, "active_cfd_field", "")
-            or self.combo_tunnel_scalar.currentText()
-            or "Cp"
+            getattr(self.viewport_studio, "active_cfd_field", "") or self.combo_tunnel_scalar.currentText() or "Cp"
         )
 
         win_w = max(900, int(self.width()))
@@ -2498,7 +2580,7 @@ class StudioWorkspaceManager(QWidget):
         if callable(set_shading):
             try:
                 set_shading(state.shading_mode)
-            except Exception:
+            except (RuntimeError, ValueError, KeyError, AttributeError):
                 pass
         self.top_bar.set_active_shading(state.shading_mode)
 
@@ -2506,7 +2588,7 @@ class StudioWorkspaceManager(QWidget):
         if callable(set_cfd_field) and state.cfd_scalar_field:
             try:
                 set_cfd_field(state.cfd_scalar_field)
-            except Exception:
+            except (RuntimeError, ValueError, KeyError, AttributeError):
                 pass
 
         splitter_map: dict[str, QSplitter | None] = {
@@ -2584,7 +2666,7 @@ class StudioWorkspaceManager(QWidget):
             self.append_log(f"[Projet] Sauvegardé -> {target}")
             self.projectSaved.emit(str(target))
             return target
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._report_error("Projet", f"Échec sauvegarde {target}: {exc}")
             return None
 
@@ -2621,7 +2703,7 @@ class StudioWorkspaceManager(QWidget):
             self.append_log(f"[Projet] Chargé <- {target}")
             self.projectLoaded.emit(str(target))
             return loaded
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._report_error("Projet", f"Échec chargement {target}: {exc}")
             return None
 
@@ -2650,7 +2732,7 @@ class StudioWorkspaceManager(QWidget):
         self._import_snapshot = None
         self.properties_editor.import_advanced_editor.rollback_button.setEnabled(False)
 
-    def _apply_imported_datasheet(self, payload: dict) -> None:
+    def _apply_imported_datasheet(self, payload: dict[str, Any]) -> None:
         """Swap validated state across the Studio or restore the original state on failure."""
         editor = self.properties_editor.import_advanced_editor
         previous = self._job.to_dict(), self._active_design_vector
@@ -2659,7 +2741,7 @@ class StudioWorkspaceManager(QWidget):
             editor.ghost_checkbox.setChecked(False)
             self.properties_editor.set_job_config(candidate)
             self._on_job_edited(candidate)
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._restore_import_snapshot(*previous)
             self._report_error("Import", str(exc))
             return
@@ -2668,7 +2750,7 @@ class StudioWorkspaceManager(QWidget):
         editor.rollback_button.setEnabled(True)
         self._set_status_message("Fiche appliquée · annulation disponible")
 
-    def _restore_import_snapshot(self, payload: dict, vector: list[float] | None) -> None:
+    def _restore_import_snapshot(self, payload: dict[str, Any], vector: list[float] | None) -> None:
         """Restore the prior configuration and selected design before the next VLM run."""
         job = JobConfig.from_dict(payload)
         self.properties_editor.set_job_config(job)
@@ -2699,7 +2781,7 @@ class StudioWorkspaceManager(QWidget):
             try:
                 res = evaluate_design_with_polar(job_copy, x=x_vec, alpha_ref_deg=alpha_ref)
                 return self._apply_vlm_payload(req_seq, res)
-            except Exception as exc:
+            except (ValueError, RuntimeError, OSError, ArithmeticError, ImportError) as exc:
                 self._on_vlm_worker_error(req_seq, str(exc), "")
                 return {"valid": False, "error": str(exc)}
 
@@ -2787,8 +2869,7 @@ class StudioWorkspaceManager(QWidget):
         records: list[dict[str, Any]] = []
         for idx, (_, row) in enumerate(df.iterrows()):
             rec: dict[str, Any] = {
-                k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v))
-                for k, v in row.items()
+                k: (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v)) for k, v in row.items()
             }
             if all(k in rec and rec[k] is not None for k in var_keys):
                 rec["x"] = [float(rec[k]) for k in var_keys]
@@ -2837,16 +2918,18 @@ class StudioWorkspaceManager(QWidget):
             return None
         self.set_workspace("Optimization")
         run_dir = (
-            Path(output_dir)
-            if output_dir is not None
-            else Path("runs") / f"studio-{time.strftime('%Y%m%d-%H%M%S')}"
+            Path(output_dir) if output_dir is not None else Path("runs") / f"studio-{time.strftime('%Y%m%d-%H%M%S')}"
         )
         run_dir.mkdir(parents=True, exist_ok=True)
         stop_file = run_dir / "STOP"
         if stop_file.exists():
             stop_file.unlink()
         job_json = run_dir / "job.json"
-        self._job.to_json(str(job_json))
+        run_job = JobConfig.from_dict(self._job.to_dict())
+        if self._optimization_profile:
+            run_job.algo.profile = self._optimization_profile
+            self.append_log(f"[NSGA-II] Priorité · {run_job.algo.profile}")
+        run_job.to_json(str(job_json))
 
         self._active_run_dir = run_dir
         self._nsga2_log_offset = 0
@@ -2863,12 +2946,12 @@ class StudioWorkspaceManager(QWidget):
         try:
             project_root = Path(__file__).resolve().parents[2]
             proc = subprocess.Popen(
-                [sys.executable, "-m", "droneopt.run", str(job_json), str(run_dir)],
+                [sys.executable, "-m", "droneopt.run", str(job_json.resolve()), str(run_dir.resolve())],
                 cwd=str(project_root),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
             )
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             log_file.close()
             self._set_solver_state("ERROR", message=f"Erreur lancement : {str(exc)[:36]}")
             return None
@@ -2912,7 +2995,7 @@ class StudioWorkspaceManager(QWidget):
                         )
                         self._sync_analytics_from_history(hist_df)
                         self._last_hist_csv_sig = sig
-                    except Exception:
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                         pass
 
         log_file = run_dir / "log.txt"
@@ -2968,7 +3051,7 @@ class StudioWorkspaceManager(QWidget):
                 self.analytics_drawer.update_pareto_front(candidates)
                 self.cfd_drawer.populate_rows(candidates[:10])
                 self.timeline_editor.load_history_csv(hist_csv)
-            except Exception as exc:
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
                 self._set_solver_state("ERROR", message=f"Erreur analyse : {str(exc)[:40]}")
                 self._report_error("NSGA-II", f"Erreur analyse post-run : {exc}")
                 return
@@ -3020,16 +3103,12 @@ class StudioWorkspaceManager(QWidget):
             self._set_status_message(msg)
             self.append_log(f"[Pareto] {msg}")
             return candidates
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._report_error("Pareto", f"Échec chargement {run_dir.name}: {exc}")
             return []
 
     def _on_launch_cfd_batch_clicked(self) -> None:
-        if (
-            not self._last_pareto_candidates
-            and not is_headless_qt()
-            and "PYTEST_CURRENT_TEST" not in os.environ
-        ):
+        if not self._last_pareto_candidates and not is_headless_qt() and "PYTEST_CURRENT_TEST" not in os.environ:
             box = QMessageBox(self)
             box.setWindowTitle("Aucun front de Pareto en mémoire")
             box.setText(
@@ -3050,6 +3129,17 @@ class StudioWorkspaceManager(QWidget):
             return
         self.launch_cfd_audit(mode="auto")
 
+    def _use_rans(self, opts: CfdOptions, launch_worker: bool) -> bool:
+        if self._verified_su2 is None:
+            return True
+        if self._verified_su2.ready and opts.preferred_solver != "fallback":
+            opts.solver_executable = self._verified_su2.executable
+            return True
+        self._set_status_message("Mode interne VLM + BEMT — sans calcul RANS")
+        if launch_worker:
+            self.evaluate_vlm()
+        return False
+
     def launch_cfd_audit(
         self,
         *,
@@ -3065,7 +3155,9 @@ class StudioWorkspaceManager(QWidget):
 
         top_n = max(1, int(self.cfd_drawer.spin_top_n.value()))
         opts = cfd_options if cfd_options is not None else self.properties_editor.get_cfd_options()
-        use_pareto = (mode == "pareto" or (mode == "auto" and bool(self._last_pareto_candidates)))
+        if cfd_options is None and not self._use_rans(opts, launch_worker):
+            return None
+        use_pareto = mode == "pareto" or (mode == "auto" and bool(self._last_pareto_candidates))
         if use_pareto and not self._last_pareto_candidates:
             loaded = self.load_latest_pareto_run()
             if not loaded:
@@ -3093,6 +3185,8 @@ class StudioWorkspaceManager(QWidget):
 
         self.cfd_drawer.btn_rerank_cfd.setEnabled(False)
         self.cfd_drawer.populate_rows(source)
+        if self._job.jet.integrated_edf:
+            self.append_log("[CFD] Deux EDF intégrées · écoulement externe sans flux moteur. Propulsion calculée séparément.")
         self._set_status_message(f"Audit CFD lancé ({len(source)} candidat(s), solveur={opts.preferred_solver})...")
         self._set_solver_state("RUNNING", progress=5, message="Audit CFD (Gmsh + SU2)...")
         if not launch_worker:
@@ -3104,7 +3198,9 @@ class StudioWorkspaceManager(QWidget):
             else Path("runs") / f"studio-cfd-{time.strftime('%Y%m%d-%H%M%S')}"
         )
         job_copy = JobConfig.from_dict(self._job.to_dict())
-        vlm_metrics = dict(self._last_vlm_payload) if self._last_vlm_payload and self._last_vlm_payload.get("valid") else None
+        vlm_metrics = (
+            dict(self._last_vlm_payload) if self._last_vlm_payload and self._last_vlm_payload.get("valid") else None
+        )
         x_single = list(source[0].get("x", job_copy.start())) if not use_pareto else None
 
         def _cfd_task(
@@ -3131,7 +3227,9 @@ class StudioWorkspaceManager(QWidget):
                     metrics=vlm_metrics,
                     output_dir=out_dir,
                     cfd_options=opts,
-                    status_callback=lambda st: self._cfdStatusEvent.emit(0, str(source[0].get("id") or "design_actuel"), st),
+                    status_callback=lambda st: self._cfdStatusEvent.emit(
+                        0, str(source[0].get("id") or "design_actuel"), st
+                    ),
                     log_callback=log_callback,
                 )
             return {"source": source, "payload": payload, "used_pareto": use_pareto}
@@ -3150,7 +3248,9 @@ class StudioWorkspaceManager(QWidget):
         """Update the Studio solver progress after each CFD case."""
         if not self._resources_closed and self._solver_state == "RUNNING":
             self.analytics_drawer.set_solver_state(
-                "RUNNING", progress=5 + round(fraction * 90), message=f"Audit CFD · {case_name}",
+                "RUNNING",
+                progress=5 + round(fraction * 90),
+                message=f"Audit CFD · {case_name}",
             )
 
     def _on_cfd_worker_result(self, result: object) -> None:
@@ -3177,7 +3277,7 @@ class StudioWorkspaceManager(QWidget):
             info = loader(str(vtu_path))
             self.append_log(f"[CFD VTK] Chargé -> {vtu_path}")
             return info if isinstance(info, dict) else {}
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._report_error("VTK", f"Impossible de charger {vtu_path}: {exc}")
             return None
 
@@ -3218,23 +3318,19 @@ class StudioWorkspaceManager(QWidget):
                 row["cd_vlm"] = float(res.cd_vlm) if math.isfinite(float(res.cd_vlm)) else row.get("CD")
                 row["ld_vlm"] = float(res.ld_vlm) if math.isfinite(float(res.ld_vlm)) else row.get("finesse")
                 row["cl_cfd"] = (
-                    float(res.cl_cfd)
-                    if res.cl_cfd is not None and math.isfinite(float(res.cl_cfd))
-                    else None
+                    float(res.cl_cfd) if res.cl_cfd is not None and math.isfinite(float(res.cl_cfd)) else None
                 )
                 row["cd_cfd"] = (
-                    float(res.cd_cfd)
-                    if res.cd_cfd is not None and math.isfinite(float(res.cd_cfd))
-                    else None
+                    float(res.cd_cfd) if res.cd_cfd is not None and math.isfinite(float(res.cd_cfd)) else None
                 )
                 row["ld_cfd"] = (
-                    float(res.ld_cfd)
-                    if res.ld_cfd is not None and math.isfinite(float(res.ld_cfd))
-                    else None
+                    float(res.ld_cfd) if res.ld_cfd is not None and math.isfinite(float(res.ld_cfd)) else None
                 )
                 row["delta_ld_pct"] = res.delta_ld_pct
                 row["error_message"] = res.error_message
-                if res.status == "SUCCESS":
+                if res.status in {"SUCCESS", "SKIPPED"} and not res.cauchy_converged:
+                    row["status"] = "Non convergé"
+                elif res.status == "SUCCESS":
                     row["status"] = "Convergé"
                 elif res.status == "SKIPPED":
                     row["status"] = "Convergé (Cache)"
@@ -3258,7 +3354,8 @@ class StudioWorkspaceManager(QWidget):
 
         self._last_cfd_vtu_paths = vtu_paths
         self.cfd_drawer.populate_rows(merged_rows)
-        has_valid_cfd = any(r.status in {"SUCCESS", "SKIPPED"} for r in results)
+        has_valid_cfd = any(r.status in {"SUCCESS", "SKIPPED"} and
+            (r.cauchy_converged or not self._job.cfd_criteria.require_cauchy_convergence) for r in results)
         self.cfd_drawer.btn_rerank_cfd.setEnabled(bool(self._last_pareto_candidates) and has_valid_cfd)
         self.export_panel.set_telemetry_context(cfd_rows=merged_rows, cfd_case_dir=first_case_dir)
 
@@ -3285,9 +3382,10 @@ class StudioWorkspaceManager(QWidget):
             self._set_solver_state("ERROR", progress=0, message=f"Erreur CFD ({n_fail} échec(s))")
             self._report_error("CFD", str(first_err))
         else:
-            msg = f"Audit CFD terminé ({n_ok} réussi(s), {n_fail} échec(s))"
+            pending = sum(r.status in {"SUCCESS", "SKIPPED"} and not r.cauchy_converged for r in results)
+            msg = f"Audit CFD terminé ({n_ok - pending} convergé(s), {pending} non convergé(s), {n_fail} échec(s))"
             self._set_status_message(msg, is_error=(n_fail > 0))
-            self._set_solver_state("CONVERGED", progress=100, message=msg)
+            self._set_solver_state("IDLE" if pending or n_fail else "CONVERGED", progress=100, message=msg)
 
         self.cfdAuditFinished.emit(dict(payload))
 
@@ -3329,7 +3427,7 @@ class StudioWorkspaceManager(QWidget):
             self._set_status_message(msg)
             self.paretoReranked.emit(reranked_dicts)
             return reranked_dicts
-        except Exception as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._report_error("Reclassement CFD", str(exc))
             return []
 
@@ -3348,11 +3446,20 @@ class StudioWorkspaceManager(QWidget):
             except OSError:
                 pass
         if self._active_nsga2_proc is not None and self._active_nsga2_proc.poll() is None:
-            self._active_nsga2_proc.terminate()
-            try:
-                self._active_nsga2_proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                self._active_nsga2_proc.kill()
+            proc = self._active_nsga2_proc
+
+            def _reap() -> None:
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+
+            self.thread_pool.start(_reap)
             self._active_nsga2_proc = None
         self._close_nsga2_log()
         if self._auto_persist_state:
@@ -3361,11 +3468,15 @@ class StudioWorkspaceManager(QWidget):
             except OSError:
                 pass
         self._resources_closed = True
+        if self.cfd_drawer.setup_dialog.worker is not None:
+            self.cfd_drawer.setup_dialog.worker.stop.set()
         self.timeline_editor.stop()
         if self._telemetry_timer.isActive():
             self._telemetry_timer.stop()
-        self.thread_pool.waitForDone(5000)
+        for worker in tuple(self._active_workers):
+            worker.cancel()
         self._active_workers.clear()
+        self.export_panel.cancel_exports()
         for host in self._hosts_by_name.values():
             if host.is_detached:
                 host.reattach()

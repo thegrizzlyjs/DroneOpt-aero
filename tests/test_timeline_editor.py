@@ -1,4 +1,5 @@
 """Tests unitaires Qt6 (pytest-qt) de la Dope Sheet / Timeline Interactive."""
+
 from __future__ import annotations
 
 import csv
@@ -288,9 +289,7 @@ def test_timeline_scrub_signals_geometry_morph(qtbot) -> None:
         last_payload = morph_payloads[-1]
         expected_span_25 = archive[25]["x"][0]
         assert last_payload["frame"] == pytest.approx(timeline.current_frame, abs=1)
-        assert last_payload["x"][0] == pytest.approx(
-            archive[timeline.current_frame]["x"][0], abs=0.02
-        )
+        assert last_payload["x"][0] == pytest.approx(archive[timeline.current_frame]["x"][0], abs=0.02)
         assert vp_stub.loaded_geometries[-1]["x"][0] == pytest.approx(last_payload["x"][0])
         assert abs(last_payload["x"][0] - expected_span_25) <= 0.02
 

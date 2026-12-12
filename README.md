@@ -31,6 +31,67 @@ python -m droneopt
 
 Le script `python run_desktop.py` ouvre aussi le Studio. Pour installer la prise en charge PDF optionnelle avec uv, utilisez `uv sync --extra pdf`.
 
+## Choisir un modèle et une priorité d’optimisation
+
+Choisissez **Préréglages → Drone à deux réacteurs intégrés**. Dans le panneau de propulsion, **Deux EDF intégrées à l’aile** active la paire de turbines électriques carénées et **Entraxe EDF** règle leur écartement. Les diamètres concernent chaque moteur. La poussée et la masse sèche indiquées sont celles de la paire.
+
+Le [rendu du Studio](docs/apercu-bireacteur.png) montre les deux sorties arrière et le raccord des winglets. La vue **X-Ray** révèle les moteurs. L’optimisation et les exports utilisent le corps central épaissi. L’entraxe reste fixe pendant la recherche. SU2 traite uniquement l’écoulement extérieur sans poussée. Voir les [limites du modèle](docs/bloc10.md#deux-edf-intégrées).
+
+Pour une aile à hélice arrière et empennage en H, choisissez **Préréglages → Endurance Twin-Boom**. Le panneau **Fuselage et empennage** permet de choisir **Twin-Boom** et de régler la longueur avant, le diamètre, la longueur et l’entraxe des poutres ainsi que les dimensions de l’empennage. [Voir le rendu du Studio](docs/apercu-twin-boom.png) et [les limites du modèle](docs/bloc10.md#endurance-twin-boom).
+
+Les quatre boutons de la barre supérieure et du tiroir **Optimization** règlent la priorité du prochain lancement de NSGA-II. Ils conservent le modèle 3D, le préréglage, les objectifs cochés, les plages de recherche et le point Pareto affiché. Une optimisation en cours garde sa priorité initiale.
+
+| Priorité | Finesse | Autonomie | Vitesse | Docilité |
+|---|---:|---:|---:|---:|
+| Équilibré | 30 % | 25 % | 25 % | 20 % |
+| Docile | 10 % | 15 % | 10 % | 65 % |
+| Autonomie | 25 % | 60 % | 5 % | 10 % |
+| Vitesse | 15 % | 5 % | 70 % | 10 % |
+
+Lors des tournois de sélection des parents, ces poids départagent les candidats admissibles de même rang Pareto. Sans priorité, NSGA-II conserve sa sélection habituelle. Le fichier `job.json` de chaque calcul conserve la priorité sous `algo.profile`. Voir le [détail des critères](docs/bloc10.md).
+
+## Détecter ou installer un solveur facultatif
+
+Au démarrage du Studio, la vérification des solveurs s’exécute en arrière-plan. Si SU2 est absent, trop ancien ou inutilisable, le Studio propose l’assistant. Pour le rouvrir, choisissez **CFD Tunnel → Installer CFD**. La commande **Vérifier à nouveau** permet de détecter une installation effectuée pendant la session.
+
+1. Consultez l’état, la version et le mode d’exécution des deux solveurs. Survolez chaque état pour voir le chemin de l’exécutable.
+2. Sélectionnez **SU2** ou **OpenFOAM**. Le dialogue indique la source, son empreinte et le volume à prévoir. L’installation ne démarre qu’après un clic sur **Installer le solveur sélectionné**.
+3. Suivez la progression et le journal. Après vérification, cliquez sur **Utiliser les solveurs vérifiés**. **Annuler et continuer avec VLM/BEMT** rend immédiatement la main au calcul interne. Un transfert en cours s’arrête au prochain contrôle d’annulation. Le moteur Docker peut conserver les couches déjà reçues.
+
+### SU2
+
+La version de référence retenue pour les audits est [SU2 8.6.0](https://github.com/su2code/SU2/releases/tag/v8.6.0). Le Studio cherche une version 8.6 ou supérieure. Cette limite est un choix de compatibilité de l’application. La sonde exécute `SU2_CFD --help` sans lancer de simulation.
+
+| Plateforme | Archive sélectionnée | Volume décompressé approximatif |
+|---|---|---:|
+| Linux x86-64 | linux64-omp | 82 Mo |
+| Windows x86-64 | win64-omp | 87 Mo |
+| Mac Intel | macos64 | 59 Mo |
+| Mac Apple Silicon | macos64 avec Rosetta | 59 Mo |
+
+Sur Apple Silicon, une installation native opérationnelle est utilisable directement. Le catalogue de cette version ne contient pas de ZIP natif ARM64 vérifié. Prévoyez 125 Mo libres pour le téléchargement et l’extraction. L’assistant compare le SHA-256 du flux à l’empreinte embarquée avant toute extraction, refuse les chemins dangereux et les liens symboliques, puis teste le binaire avant de publier le répertoire. Il vérifie encore le binaire à son emplacement définitif.
+
+Les installations locales se trouvent sous `~/.local/share/droneopt/solvers/` sur macOS et Linux ou `%LOCALAPPDATA%\\droneopt\\solvers\\` sur Windows. L’ancien répertoire `~/.droneopt/solvers/` reste détectable. L’assistant n’écrase pas une installation existante. Il met à jour les variables de la session sans modifier les profils du shell.
+
+### OpenFOAM
+
+L’installation proposée utilise [l’image OpenCFD](https://hub.docker.com/r/opencfd/openfoam-default) identifiée par son empreinte SHA-256. Docker doit être installé et démarré. Le transfert représente environ 386 à 478 Mo selon l’architecture, auxquels s’ajoute l’espace nécessaire aux couches décompressées. Le journal affiche les opérations Docker. La vérification lance `simpleFoam -help` dans un conteneur temporaire sans réseau. Les audits Top N du Studio restent spécifiques à SU2. OpenFOAM est destiné aux cas compatibles avec ce moteur.
+
+La détection examine les variables `SU2_RUN`, `SU2_HOME`, `FOAM_APPBIN`, `WM_PROJECT_DIR` et `FOAM_RUN`, puis le PATH, les dépôts applicatifs et les répertoires système. Selon la plateforme, elle consulte Homebrew, les bases de paquets Debian, RPM ou Pacman, le registre Windows, Winget et les distributions Ubuntu sous WSL2. La détection seule n’installe aucun paquet. Les sondes exécutent les programmes trouvés dans ces emplacements. Utilisez des répertoires de confiance.
+
+## Compiler un exécutable autonome
+
+Depuis la racine du dépôt, sur le système cible avec uv installé, exécutez les commandes suivantes.
+
+```bash
+uv sync --locked
+uv run python packaging/build_onefile.py
+```
+
+PyInstaller produit un fichier dans `dist/` et lance le contrôle `--smoke-test` en mode hors écran. Le script demande ensuite au binaire de calculer une génération NSGA-II et vérifie que le CSV contient quatre évaluations dont au moins une valide. Le résultat s’appelle `DroneOPT` sous macOS, `droneopt.exe` sous Windows et `droneopt` sous Linux. Sur Unix, rétablissez le droit d’exécution après décompression si nécessaire. Les pilotes graphiques et bibliothèques système restent requis. Les solveurs CFD externes sont facultatifs.
+
+Le [workflow de distribution](.github/workflows/release.yml) se déclenche manuellement ou sur un tag commençant par `v`. Chaque machine contrôle le code, exécute les tests et dépose son propre artefact GitHub Actions. La signature de distribution et la notarisation macOS restent à organiser avant diffusion publique.
+
 ## Parcours conseillé
 
 1. Dans **Projet**, renseignez mission, contraintes, plages de variables et inventaire matériel. Vérifiez les masses et coordonnées réelles avant d'activer une contrainte stricte de centrage.
@@ -90,6 +151,6 @@ La CI exécute également ces tests sous Linux, macOS et Windows avec Python 3.1
 - **Structure** : modèle simplifié de peau et de semelles de longeron. Étalonnez les propriétés et marges sur vos matériaux; une masse structurale sous-estimée peut favoriser des géométries irréalistes.
 - **Masses et centrage** : les valeurs présentes dans `config_materiel.json` sont un point de départ à vérifier. Le bilan ne prouve pas que les composants peuvent être réellement installés aux coordonnées indiquées. Utilisez des mesures avant de conclure à la faisabilité du CG.
 - **Winglets et configuration** : les winglets sont désactivés par défaut. Leur géométrie, leur masse et les autres hypothèses doivent être vérifiées pour le véhicule réel.
-- **Domaine du modèle** : pas de fuselage ni d'empennage séparé; la vitesse maximale est calculée pour l'aile seule, sans traînée de braquage des gouvernes.
+- **Domaine du modèle** : la présence d’un arrière-corps ou d’un empennage dans la vue 3D ne garantit pas la modélisation de toutes les interactions aérodynamiques. La traînée de braquage des gouvernes est absente.
 - **Validation** : les solutions optimisées exploitent les hypothèses du modèle. Vérifiez plusieurs finalistes avec un outil indépendant, un solveur CFD réel ou un essai en soufflerie avant toute décision de construction.
 

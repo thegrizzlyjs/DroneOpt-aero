@@ -1,4 +1,5 @@
 """Tests unitaires Qt6/PyVista du moteur de post-traitement 3D (AerodynamicViewport3D)."""
+
 from __future__ import annotations
 
 import os
@@ -41,8 +42,10 @@ def _build_synthetic_flow_grid() -> pv.UnstructuredGrid:
     r2 = y**2 + z**2 + r_c2
     gamma_eff = 1.6  # peak swirl ~ 13 m/s -> Q > 5000 s^-2 in core
     u_inf = 18.0
-    vx = u_inf + 4.0 * np.exp(-((x - 0.35) ** 2) / 0.12 - (y**2 + z**2) / 0.08) - 8.0 * np.exp(
-        -((x + 0.1) ** 2 + y**2 + z**2) / 0.04
+    vx = (
+        u_inf
+        + 4.0 * np.exp(-((x - 0.35) ** 2) / 0.12 - (y**2 + z**2) / 0.08)
+        - 8.0 * np.exp(-((x + 0.1) ** 2 + y**2 + z**2) / 0.04)
     )
     vy = -gamma_eff * z / r2
     vz = gamma_eff * y / r2
