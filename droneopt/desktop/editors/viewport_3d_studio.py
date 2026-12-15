@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
 from droneopt import geometry_3d as _geometry_3d
 from droneopt.aero import fin_thickness_ratio
 from droneopt.config import (
-    FinConfig,
     JetConfig,
     JobConfig,
     PropellerConfig,
@@ -60,9 +59,11 @@ from droneopt.desktop.widgets import (
     PieMenuOverlay,
     StudioDragSlider,
 )
+from droneopt.errors import DroneOptPhysicsError
+from droneopt.geometry import _fin_section_points_3d
 from droneopt.geometry_3d import (
-    _fin_section_points_3d,
     build_afterbody_preview_parts,
+    build_fins_preview_mesh,
     naca4412_modified_coordinates,
     propeller_blade_chord,
     propeller_blade_pitch_rad,
@@ -541,83 +542,6 @@ def _build_tail_preview_mesh(pf: Any, tail: TailConfig | None) -> pv.PolyData | 
     radii = np.maximum(tail.radius_profile(u), 1e-4)
     mesh = _revolve_profile_mesh(x_vals, radii, z_center=float(tail.z_offset_m), n_theta=24, cap_ends=True)
     return mesh.triangulate() if not mesh.is_all_triangles else mesh
-
-
-def _build_fins_preview_mesh(
-    pf: Any,
-    fins: FinConfig | None,
-    *,
-    dihedral_deg: float,
-    tail: TailConfig | None = None,
-) -> pv.PolyData | None:
-    """Build single/central or symmetric twin vertical fin PolyData mounted on wing or tail."""
-    if fins is None or not fins.enabled:
-        return None
-    fin_xy = _naca00xx_xy(fins.airfoil_name, n_half=14)
-    half_span = 0.5 * float(pf.span)
-    tan_dih = math.tan(math.radians(float(dihedral_deg)))
-    c_root = float(fins.root_chord_m)
-    c_tip = float(fins.resolved_tip_chord_m)
-    dx_sw = float(fins.height_m) * math.tan(math.radians(float(fins.sweep_deg)))
-    tail_mounted = bool(tail is not None and tail.enabled and tail.mount_fins_on_tail)
-
-    if fins.is_single:
-        entries = [(0.0, 0.0)]
-    else:
-        y_abs = float(fins.resolve_y_offset_m(half_span))
-        if not tail_mounted and y_abs < 1e-4 and abs(float(fins.cant_deg)) < 1e-6:
-            y_abs = min(half_span, max(1e-3, 1e-4 * half_span))
-        entries = [(-1.0, y_abs), (1.0, y_abs)]
-
-    parts: list[pv.PolyData] = []
-    for side, y_abs in entries:
-        if tail_mounted and tail is not None and (side == 0.0 or y_abs < 0.04):
-            x_te_root = float(pf.x_le[0]) + float(pf.c[0])
-            avail = max(0.02, float(tail.length_m) - c_root)
-            x_fin_le = x_te_root + float(np.clip(fins.x_offset_fraction, 0.0, 1.0)) * avail
-            u_mid = float(np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(tail.length_m), 1e-6), 0.0, 1.0))
-            r_tail = float(tail.radius_profile(np.array([u_mid]))[0])
-            if side == 0.0:
-                y_pos = 0.0
-                z_w = float(tail.z_offset_m) + 0.72 * r_tail
-            else:
-                y_eff = max(y_abs, 0.65 * r_tail)
-                y_pos = side * y_eff
-                z_w = float(tail.z_offset_m) + 0.58 * r_tail
-        else:
-            y_clamped = min(float(y_abs), half_span)
-            y_pos = side * y_clamped
-            x_w_le = float(np.interp(y_clamped, pf.y, pf.x_le))
-            c_w = float(np.interp(y_clamped, pf.y, pf.c))
-            z_w = y_clamped * tan_dih + 0.03 * c_w
-            x_fin_le = x_w_le + float(fins.x_offset_fraction) * c_w
-
-        cant_deg_eff = 0.0 if side == 0.0 else float(fins.cant_deg)
-        toe_deg_eff = 0.0 if side == 0.0 else float(fins.toe_in_deg)
-        cant_rad = math.radians(cant_deg_eff)
-        dy_tip = 0.0 if side == 0.0 else side * float(fins.height_m) * math.sin(cant_rad)
-        dz_tip = float(fins.height_m) * math.cos(cant_rad)
-
-        pts0 = _fin_section_points_3d(
-            fin_xy,
-            (x_fin_le, y_pos, z_w),
-            c_root,
-            side=side,
-            cant_deg=cant_deg_eff,
-            toe_in_deg=toe_deg_eff,
-        )
-        pts1 = _fin_section_points_3d(
-            fin_xy,
-            (x_fin_le + dx_sw, y_pos + dy_tip, z_w + dz_tip),
-            c_tip,
-            side=side,
-            cant_deg=cant_deg_eff,
-            toe_in_deg=toe_deg_eff,
-        )
-        parts.append(_loft_closed_airfoil_section(pts0, pts1))
-
-    merged = pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface")
-    return cast(pv.PolyData | None, merged.triangulate() if not merged.is_all_triangles else merged)
 
 
 def _build_propeller_split_meshes(
@@ -1466,12 +1390,25 @@ class AerodynamicViewportStudio(QWidget):
             if tail.enabled and tail.afterbody is not None
             else {"tail_cone": _build_tail_preview_mesh(pf, tail)}
         )
-        fins_mesh = _build_fins_preview_mesh(
-            pf,
-            self._job.fins,
-            dihedral_deg=dihedral,
-            tail=self._job.tail,
-        )
+        fins_mesh = None
+        fin_warning = ""
+        if self._job.fins.enabled:
+            try:
+                fins_mesh = build_fins_preview_mesh(
+                    design, self._job.fins, self._job.mission.thickness_ratio, dihedral, tail
+                )
+            except DroneOptPhysicsError as exc:
+                fin_warning = str(exc)
+            else:
+                fins = self._job.fins
+                if fins.is_twin and (mount := fins.twin_mount(pf)) is not None:
+                    x, y = mount
+                    requested_x = np.interp(y, pf.y, pf.x_le + fins.x_offset_fraction * pf.c)
+                    if abs(y - fins.resolve_y_offset_m(pf.span / 2)) > 1e-6 or abs(x - requested_x) > 1e-6:
+                        fin_warning = f"Dérives ajustées · X {x:.3f} m · Y ±{y:.3f} m"
+        self.hud_overlay.lbl_fin_mount.setText(fin_warning)
+        self.hud_overlay.lbl_fin_mount.setVisible(bool(fin_warning))
+        self.hud_overlay.adjustSize()
         if mode == "propeller":
             prop_hub_mesh, prop_blades_mesh = _build_propeller_split_meshes(
                 pf,

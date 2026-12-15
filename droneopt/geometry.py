@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ from .config import (
     edf_thickness_scale,
     planform,
 )
+from .errors import DroneOptPhysicsError
 
 
 def airfoil_coordinates(camber: float, reflex: float, thickness: float, n: int = 60) -> np.ndarray:
@@ -62,12 +64,154 @@ def body_section(xy: np.ndarray, y: float, spacing: float) -> np.ndarray:
     return profile
 
 
-def build_fin_wing(plan: Planform, fins: FinConfig, *, tail: TailConfig | None = None) -> Any:
+def _wing_section_points_3d(
+    af_xy: np.ndarray,
+    x_le: float,
+    y_sec: float,
+    z_le: float,
+    chord: float,
+    twist_deg: float,
+    roll_rad: float = 0.0,
+) -> np.ndarray:
+    """Compute 3D airfoil ring points matching AeroSandbox WingXSec twist and dihedral orientation."""
+    px = af_xy[:, 0] * float(chord)
+    pz = af_xy[:, 1] * float(chord)
+    th = float(np.radians(twist_deg))
+    xr = px * float(np.cos(th)) + pz * float(np.sin(th))
+    zn = -px * float(np.sin(th)) + pz * float(np.cos(th))
+    yr = -zn * float(np.sin(roll_rad))
+    zr = zn * float(np.cos(roll_rad))
+    return np.column_stack([float(x_le) + xr, float(y_sec) + yr, float(z_le) + zr])
+
+
+def _fin_section_points_3d(
+    fin_xy: np.ndarray,
+    origin_xyz: Sequence[float],
+    chord: float,
+    *,
+    side: float,
+    cant_deg: float,
+    toe_in_deg: float,
+    z_chord_offset: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute 3D points for a vertical/canted fin cross-section with symmetric toe-in and cant."""
+    ux = fin_xy[:, 0]
+    un = fin_xy[:, 1]
+    if side == 0.0:
+        ec = np.array([1.0, 0.0, 0.0], dtype=float)
+        en = np.array([0.0, 1.0, 0.0], dtype=float)
+    else:
+        cant_rad = float(np.radians(cant_deg))
+        toe_rad = float(np.radians(toe_in_deg))
+        ec0 = np.array([1.0, 0.0, 0.0], dtype=float)
+        en0 = np.array([0.0, float(np.cos(cant_rad)), -float(side) * float(np.sin(cant_rad))], dtype=float)
+        ec = float(np.cos(toe_rad)) * ec0 - float(side) * float(np.sin(toe_rad)) * en0
+        en = float(side) * float(np.sin(toe_rad)) * ec0 + float(np.cos(toe_rad)) * en0
+
+    pts = (
+        np.asarray(origin_xyz, dtype=float)[None, :] + np.outer(ux * float(chord), ec) + np.outer(un * float(chord), en)
+    )
+    if z_chord_offset is not None:
+        pts[:, 2] += z_chord_offset
+    return pts
+
+
+def wing_skin_at(
+    plan: Planform,
+    design: WingDesign,
+    profile: np.ndarray,
+    points: np.ndarray,
+    dihedral_deg: float,
+    tail: TailConfig | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Intersect vertical lines with the ruled upper and lower wing surfaces."""
+    y = np.abs(points[:, 1])
+    hi = np.clip(np.searchsorted(plan.y, y), 1, len(plan.y) - 1)
+    lo = hi - 1
+    fraction = (y - plan.y[lo]) / (plan.y[hi] - plan.y[lo])
+    rings = {}
+    for i in np.unique(np.r_[lo, hi]):
+        station = plan.y[i]
+        chord = plan.c[i]
+        if tail and tail.enabled and tail.afterbody:
+            chord -= tail.afterbody.notch_depth_m * np.exp(-((station / tail.afterbody.root_width_m) ** 2))
+        rings[i] = _wing_section_points_3d(
+            body_section(profile, station, design.edf_spacing_m),
+            plan.x_le[i],
+            station,
+            station * np.tan(np.radians(dihedral_deg)),
+            chord,
+            float(design.twist_at(station)),
+        )
+    start = np.stack([rings[i] for i in lo])
+    end = np.stack([rings[i] for i in hi])
+    sections = start + fraction[:, None, None] * (end - start)
+    le = int(np.argmin(profile[:, 0]))
+
+    def ordinate(surface: np.ndarray) -> np.ndarray:
+        return np.array(
+            [np.interp(x, row[:, 0], row[:, 2], left=np.nan, right=np.nan) for x, row in zip(points[:, 0], surface)]
+        )
+
+    return ordinate(sections[:, le:]), ordinate(sections[:, le::-1])
+
+
+def twin_fin_sections(
+    plan: Planform,
+    design: WingDesign,
+    fins: FinConfig,
+    profile: np.ndarray,
+    fin_xy: np.ndarray,
+    dihedral_deg: float,
+    tail: TailConfig | None,
+    depth: float = 0.003,
+    requested_y: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Seat the right root inside the actual wing. The left fin is its exact mirror."""
+    mount = fins.twin_mount(plan, requested_y=requested_y)
+    if mount is None:
+        raise DroneOptPhysicsError("Emplanture des doubles dérives trop longue pour cette aile.")
+    x, y = mount
+    cant = np.radians(fins.cant_deg)
+    root = _fin_section_points_3d(
+        fin_xy, (x, y, 0), fins.root_chord_m, side=1, cant_deg=fins.cant_deg, toe_in_deg=fins.toe_in_deg
+    )
+    lower, upper = wing_skin_at(plan, design, profile, root, dihedral_deg, tail)
+    if not np.all(upper > lower):
+        raise DroneOptPhysicsError("Emplanture des doubles dérives hors de l’aile.")
+    # OCC needs a planar end cap. Fit the local camber plane, then move it
+    # towards the upper skin within the clearance available at every vertex.
+    basis = np.column_stack((root[:, 0] - x, root[:, 1] - y, np.ones(len(root))))
+    plane = basis @ np.linalg.lstsq(basis, (upper + lower) * 0.5, rcond=None)[0]
+    clearance = np.minimum(depth, 0.2 * (upper - lower))
+    low = np.max(lower + clearance - plane)
+    high = np.min(upper - clearance - plane)
+    if low > high:
+        raise DroneOptPhysicsError("Épaisseur insuffisante pour ancrer les doubles dérives.")
+    root[:, 2] = plane + high
+    top = (
+        x + fins.height_m * np.tan(np.radians(fins.sweep_deg)),
+        y + fins.height_m * np.sin(cant),
+        float(np.max(upper)) + fins.height_m * np.cos(cant),
+    )
+    tip = _fin_section_points_3d(
+        fin_xy, top, fins.resolved_tip_chord_m, side=1, cant_deg=fins.cant_deg, toe_in_deg=fins.toe_in_deg
+    )
+    return root, tip
+
+
+def build_fin_wing(
+    plan: Planform,
+    fins: FinConfig,
+    *,
+    tail: TailConfig | None = None,
+    design: WingDesign | None = None,
+    profile: np.ndarray | None = None,
+) -> Any:
     """Build an AeroSandbox vertical stabilizer wing (single/central or symmetric twin fins)."""
     import aerosandbox as asb
 
     fin_airfoil = asb.Airfoil(name=fins.airfoil_name.lower())
-    half_span = float(plan["span"]) / 2.0
     dx_sweep = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
     tip_chord = float(fins.resolved_tip_chord_m)
 
@@ -100,26 +244,31 @@ def build_fin_wing(plan: Planform, fins: FinConfig, *, tail: TailConfig | None =
             ],
         )
 
-    y_wing = float(fins.resolve_y_offset_m(half_span))
-    x_wing_le = float(np.interp(y_wing, plan["y"], plan["x_le"]))
-    c_wing_local = float(np.interp(y_wing, plan["y"], plan["c"]))
-    x_root_le = x_wing_le + float(fins.x_offset_fraction) * c_wing_local
+    mount = fins.twin_mount(plan)
+    if mount is None:
+        raise DroneOptPhysicsError("Emplanture des doubles dérives trop longue pour cette aile.")
+    x_root_le, y_root = mount
     cant_rad = float(np.radians(fins.cant_deg))
     dy_tip = float(fins.height_m) * float(np.sin(cant_rad))
     dz_tip = float(fins.height_m) * float(np.cos(cant_rad))
-    y_root = max(y_wing, 1e-3) if (y_wing == 0.0 and abs(fins.cant_deg) < 1e-6) else y_wing
+    z_root = z_tip_base = 0.0
+    if design is not None and profile is not None:
+        root, tip = twin_fin_sections(plan, design, fins, profile, np.asarray(fin_airfoil.coordinates), 0.0, tail)
+        leading = int(np.argmin(fin_airfoil.coordinates[:, 0]))
+        z_root = float(root[leading, 2])
+        z_tip_base = float(tip[leading, 2]) - dz_tip
     return asb.Wing(
         name="FinTwin",
         symmetric=True,
         xsecs=[
             asb.WingXSec(
-                xyz_le=[x_root_le, y_root, 0.0],
+                xyz_le=[x_root_le, y_root, z_root],
                 chord=float(fins.root_chord_m),
                 twist=float(fins.toe_in_deg),
                 airfoil=fin_airfoil,
             ),
             asb.WingXSec(
-                xyz_le=[x_root_le + dx_sweep, y_root + dy_tip, dz_tip],
+                xyz_le=[x_root_le + dx_sweep, y_root + dy_tip, z_tip_base + dz_tip],
                 chord=tip_chord,
                 twist=float(fins.toe_in_deg),
                 airfoil=fin_airfoil,
@@ -201,7 +350,7 @@ def build_airplane(
         )
         wings.append(winglet)
     if fins is not None and fins.enabled:
-        wings.append(build_fin_wing(p, fins, tail=tail))
+        wings.append(build_fin_wing(p, fins, tail=tail, design=d, profile=coords))
     advanced = tail.afterbody if tail is not None and tail.enabled else None
     if advanced is not None and tail is not None:
         origin = np.array([p.c[0], 0.0, tail.z_offset_m])

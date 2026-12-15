@@ -645,3 +645,25 @@ def test_integrated_edf_studio_skin(qtbot) -> None:
         assert "engine_envelope" not in studio._propulsion_overlays
     finally:
         studio.close_resources()
+
+
+def test_twin_fin_mount_feedback(qtbot):
+    from droneopt.config import FinConfig
+    from droneopt.presets import integrated_twin_edf
+
+    studio = Viewport3DStudio()
+    qtbot.addWidget(studio)
+    try:
+        job = integrated_twin_edf()
+        job.fins = FinConfig(enabled=True, layout="twin", span_fraction=0.85, x_offset_fraction=0.96)
+        studio.set_job_config(job)
+        assert "ajustées" in studio.hud_overlay.lbl_fin_mount.text()
+        assert studio._part_meshes["fins"].n_open_edges == 0
+        job.fins.root_chord_m = 1.2
+        studio.set_job_config(job)
+        assert "trop longue" in studio.hud_overlay.lbl_fin_mount.text()
+        assert studio._part_meshes["fins"] is None
+        studio.set_job_config(integrated_twin_edf())
+        assert studio.hud_overlay.lbl_fin_mount.isHidden()
+    finally:
+        studio.close_resources()

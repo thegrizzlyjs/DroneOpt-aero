@@ -1706,6 +1706,41 @@ class FinConfig:
             return float(min(self.y_offset_m, h_span))
         return float(self.span_fraction * h_span)
 
+    def twin_mount(
+        self, plan: Planform | Mapping[str, Any], *, requested_y: float | None = None
+    ) -> tuple[float, float] | None:
+        """Fit both unscaled root footprints to the common chord across their width."""
+        y, le, chord = (np.asarray(plan[k], dtype=float) for k in ("y", "x_le", "c"))
+        requested = self.resolve_y_offset_m(float(y[-1])) if requested_y is None else abs(requested_y)
+        name = self.airfoil_name.lower()
+        thickness = int(name[-2:]) / 100 if name.startswith("naca00") and name[-2:].isdigit() else 0.30
+        toe = np.radians(self.toe_in_deg)
+        radius = self.root_chord_m * thickness * 0.52
+        width = radius + self.root_chord_m * abs(np.sin(toe))
+        # Reserve space on both sides of the centreline and at the wing tip.
+        if 2 * width >= y[-1]:
+            return None
+        target = float(np.clip(requested, width, y[-1] - width))
+        # Test all planform kinks inside the footprint, including EDF shoulders.
+        stations = np.linspace(target, width, 97)
+        left, right = stations - width, stations + width
+        front, back = le + 0.05 * chord, le + 0.92 * chord
+        lo = np.maximum(np.interp(left, y, front), np.interp(right, y, front))
+        hi = np.minimum(np.interp(left, y, back), np.interp(right, y, back))
+        inside = (left[:, None] <= y) & (y <= right[:, None])
+        lo = np.maximum(lo, np.max(np.where(inside, front, -np.inf), axis=1))
+        hi = np.minimum(hi, np.min(np.where(inside, back, np.inf), axis=1))
+        pad = radius * abs(np.sin(toe))
+        lo += pad
+        hi -= self.root_chord_m * np.cos(toe) + pad
+        fits = np.flatnonzero(hi >= lo)
+        if not len(fits):
+            return None
+        i = fits[0]
+        station = float(stations[i])
+        desired = np.interp(station, y, le + self.x_offset_fraction * chord)
+        return float(np.clip(desired, lo[i], hi[i])), station
+
     def resolve_span_fraction(self, half_span_m: float) -> float:
         """Return normalized spanwise fraction |y_fin| / (b/2) in [0, 1]."""
         h_span = _require_positive(half_span_m, "half_span_m")
@@ -1796,6 +1831,8 @@ class FinConfig:
             z_base = float(z_surf + tail.z_offset_m + 0.5 * tail.tip_diameter_m)
         else:
             x_fin_le = float(x_wing_root + self.x_offset_fraction * c_local)
+            if self.is_twin and (mount := self.twin_mount(plan)) is not None:
+                x_fin_le, y_root_abs = mount
             z_base = float(z_surf)
 
         c_mac_fin = self.mac_m()

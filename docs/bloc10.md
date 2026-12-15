@@ -37,6 +37,14 @@ Le modèle de coque estime les masses et les inerties à partir des sections uti
 
 L’export STL avec hélice conserve deux pièces fermées pour le préréglage, la cellule et l’hélice avec son moyeu.
 
+## Ancrage des doubles dérives
+
+En mode double, les réglages X et Y donnent la position souhaitée du bord d’attaque de l’emplanture. Sur chaque aile, le logiciel recherche une zone commune aux sections couvertes par le pied de dérive, avec une réserve de 5 % à l’avant et de 8 % à l’arrière. Ces marges géométriques limitent l’ancrage dans les zones très minces. Le calcul ajuste d’abord X, puis rapproche les deux dérives du centre si nécessaire, sans changer leur corde. Le Studio indique les coordonnées retenues lorsque le placement change. Les réglages saisis restent disponibles pour le candidat suivant.
+
+L’ancrage tient compte du vrillage, du profil et de l’épaisseur locale. Le calcul contrôle les sommets du contour de base entre intrados et extrados. Si le montage est impossible, le candidat est déclaré invalide et le Studio masque les dérives en affichant la raison. Ce contrôle géométrique ne dimensionne pas les fixations mécaniques.
+
+[Voir le raccord en aperçu Cp et en vue solide](apercu-derives.png)
+
 ## Contrôle des bases de départ
 
 Les valeurs ci-dessous proviennent de l’évaluation de chaque vecteur initial par le modèle interne. Les cinq exemples respectent leurs contraintes numériques. Les résultats décrivent les hypothèses du logiciel et ne constituent pas une qualification en vol.

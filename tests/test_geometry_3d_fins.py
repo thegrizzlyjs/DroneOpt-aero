@@ -364,3 +364,55 @@ def test_repeated_and_concurrent_occ_fin_sessions_are_crash_free():
         outcomes = list(pool.map(_build_for_height, [0.12, 0.14, 0.16, 0.18]))
 
     assert all(ok and cells > 0 for ok, cells in outcomes)
+
+
+@pytest.mark.parametrize(
+    ("span_fraction", "offset", "cant", "toe", "dihedral"),
+    [(0.47, 0.86, 16, 3, 0), (0.95, 1.1, 20, -5, 4), (0.32, -0.3, -8, 4, -2)],
+)
+def test_twin_roots_inside_actual_wing(span_fraction, offset, cant, toe, dihedral):
+    """Check both root rings against the independent closed AeroSandbox wing mesh."""
+    from droneopt.config import planform
+    from droneopt.geometry import build_airplane
+    from droneopt.geometry_3d import build_fast_aircraft_preview_mesh, build_fins_preview_mesh
+    from droneopt.presets import integrated_twin_edf
+
+    job = integrated_twin_edf()
+    fins = FinConfig(
+        enabled=True,
+        layout="twin",
+        span_fraction=span_fraction,
+        x_offset_fraction=offset,
+        root_chord_m=0.16,
+        cant_deg=cant,
+        toe_in_deg=toe,
+    )
+    vec = job.start()
+    design = decode(vec, job.param_mode, job.mission)
+    pf = planform(design)
+    x, y = fins.twin_mount(pf)
+    if span_fraction > 0.9:
+        assert y < span_fraction * pf.span / 2
+    airplane, _, _ = build_airplane(vec, job.mission, fins=fins)
+    assert airplane.wings[-1].xsecs[0].xyz_le[:2] == pytest.approx((x, y))
+    props = fins.mass_properties(pf, job.mission.areal_structural_density)
+    assert props["y_root_abs_m"] == pytest.approx(y)
+    wing = build_fast_aircraft_preview_mesh(design, mission=job.mission, dihedral_deg=dihedral)
+    pair = build_fins_preview_mesh(design, fins, job.mission.thickness_ratio, dihedral, None)
+    assert pair.n_open_edges == 0
+    right, left = pair.points.reshape(2, 7, -1, 3)
+    np.testing.assert_allclose(left, right * [1, -1, 1], atol=1e-8)
+    for root in (right[0], left[0]):
+        distance = pv.PolyData(root).compute_implicit_distance(wing)["implicit_distance"]
+        assert np.all(distance < 0)
+    assert fins.x_offset_fraction == offset and fins.span_fraction == span_fraction
+
+
+def test_twin_mount_rejects_impossible_geometry():
+    from droneopt.evaluate import evaluate_design
+    from droneopt.presets import integrated_twin_edf
+
+    job = integrated_twin_edf()
+    job.fins = FinConfig(enabled=True, layout="twin", span_fraction=0.7, root_chord_m=1.2)
+    result = evaluate_design(job.start(), job)
+    assert not result["valid"] and "dérives" in result["error"]

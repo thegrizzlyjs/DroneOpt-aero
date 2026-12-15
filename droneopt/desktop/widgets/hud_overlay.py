@@ -82,6 +82,10 @@ class HudOverlayWidget(QFrame):
         grid.addWidget(self.lbl_cd, 2, 1)
         grid.addWidget(self.lbl_cl, 3, 0, 1, 2)
         grid.addWidget(self.lbl_probe_info, 4, 0, 1, 2)
+        self.lbl_fin_mount = QLabel("", self)
+        self.lbl_fin_mount.hide()
+        self.lbl_fin_mount.setStyleSheet("color: #FFC477;")
+        grid.addWidget(self.lbl_fin_mount, 5, 0, 1, 2)
 
         self.adjustSize()
 

@@ -29,6 +29,7 @@ from .config import (
     JetConfig,
     JobConfig,
     Mission,
+    Planform,
     PropellerConfig,
     TailConfig,
     WingDesign,
@@ -39,7 +40,13 @@ from .config import (
     planform,
 )
 from .errors import MeshGenerationError
-from .geometry import airfoil_coordinates, body_section
+from .geometry import (
+    _fin_section_points_3d,
+    _wing_section_points_3d,
+    airfoil_coordinates,
+    body_section,
+    twin_fin_sections,
+)
 
 _TData = TypeVar("_TData", bound=pv.DataSet)
 
@@ -1120,58 +1127,6 @@ def _add_airfoil_wire_occ(gmsh_mod: Any, pts_3d: np.ndarray, le_idx: int) -> int
     return int(gmsh_mod.model.occ.addWire(curves))
 
 
-def _wing_section_points_3d(
-    af_xy: np.ndarray,
-    x_le: float,
-    y_sec: float,
-    z_le: float,
-    chord: float,
-    twist_deg: float,
-    roll_rad: float = 0.0,
-) -> np.ndarray:
-    """Compute 3D airfoil ring points matching AeroSandbox WingXSec twist and dihedral orientation."""
-    px = af_xy[:, 0] * float(chord)
-    pz = af_xy[:, 1] * float(chord)
-    th = float(np.radians(twist_deg))
-    xr = px * float(np.cos(th)) + pz * float(np.sin(th))
-    zn = -px * float(np.sin(th)) + pz * float(np.cos(th))
-    yr = -zn * float(np.sin(roll_rad))
-    zr = zn * float(np.cos(roll_rad))
-    return np.column_stack([float(x_le) + xr, float(y_sec) + yr, float(z_le) + zr])
-
-
-def _fin_section_points_3d(
-    fin_xy: np.ndarray,
-    origin_xyz: Sequence[float],
-    chord: float,
-    *,
-    side: float,
-    cant_deg: float,
-    toe_in_deg: float,
-    z_chord_offset: np.ndarray | None = None,
-) -> np.ndarray:
-    """Compute 3D points for a vertical/canted fin cross-section with symmetric toe-in and cant."""
-    ux = fin_xy[:, 0]
-    un = fin_xy[:, 1]
-    if side == 0.0:
-        ec = np.array([1.0, 0.0, 0.0], dtype=float)
-        en = np.array([0.0, 1.0, 0.0], dtype=float)
-    else:
-        cant_rad = float(np.radians(cant_deg))
-        toe_rad = float(np.radians(toe_in_deg))
-        ec0 = np.array([1.0, 0.0, 0.0], dtype=float)
-        en0 = np.array([0.0, float(np.cos(cant_rad)), -float(side) * float(np.sin(cant_rad))], dtype=float)
-        ec = float(np.cos(toe_rad)) * ec0 - float(side) * float(np.sin(toe_rad)) * en0
-        en = float(side) * float(np.sin(toe_rad)) * ec0 + float(np.cos(toe_rad)) * en0
-
-    pts = (
-        np.asarray(origin_xyz, dtype=float)[None, :] + np.outer(ux * float(chord), ec) + np.outer(un * float(chord), en)
-    )
-    if z_chord_offset is not None:
-        pts[:, 2] += z_chord_offset
-    return pts
-
-
 def _compute_fin_anchor_z_profile(
     sec_wing: np.ndarray,
     le_idx_wing: int,
@@ -1203,14 +1158,137 @@ def _compute_fin_anchor_z_profile(
     return z_a0 + (z_a1 - z_a0) * np.asarray(ux_fin, dtype=float)
 
 
-def _fin_side_entries(fins: FinConfig, half_span: float) -> list[tuple[float, float]]:
-    """Return list of (side_sign, eta_abs) entries for single/central or symmetric twin fins."""
-    if fins.is_single:
-        return [(0.0, 0.0)]
-    eta = float(fins.resolve_span_fraction(half_span))
-    if eta == 0.0 and abs(float(fins.cant_deg)) < 1e-6:
-        eta = min(1.0, max(1e-3 / max(half_span, 1e-3), 1e-4))
-    return [(-1.0, eta), (1.0, eta)]
+def _mounted_fin(
+    pf: Planform,
+    wing_design: WingDesign,
+    fin_cfg: FinConfig,
+    af_xy: np.ndarray,
+    fin_xy: np.ndarray,
+    resolved_dihedral: float,
+    tail_cfg: TailConfig | None,
+    anchor_depth_m: float,
+    y_pos: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build the same closed root and tip sections for previews, CAD and meshing."""
+    if not MIN_FIN_ANCHOR_DEPTH_M <= anchor_depth_m <= MAX_FIN_ANCHOR_DEPTH_M:
+        raise ValueError("Profondeur d’ancrage hors limites.")
+    if fin_cfg.is_twin:
+        root, tip = twin_fin_sections(
+            pf, wing_design, fin_cfg, af_xy, fin_xy, resolved_dihedral, tail_cfg, anchor_depth_m, y_pos
+        )
+        if y_pos is not None and y_pos < 0:
+            root[:, 1] *= -1
+            tip[:, 1] *= -1
+        return root, tip
+    le_idx_w = int(np.argmin(af_xy[:, 0]))
+    y_pos = y_pos or 0.0
+    y_val = float(y_pos)
+    y_abs = min(abs(y_val), float(pf.span) / 2.0)
+    side = 0.0 if abs(y_val) < 1e-9 else (1.0 if y_val > 0.0 else -1.0)
+    x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
+    c_w = float(np.interp(y_abs, pf.y, pf.c))
+    tw_w = float(wing_design.twist_at(y_abs))
+    z_w_le = y_abs * float(np.tan(np.radians(resolved_dihedral)))
+    sec_w = _wing_section_points_3d(af_xy, x_w_le, y_val, z_w_le, c_w, tw_w)
+
+    c_fin_root = float(fin_cfg.root_chord_m)
+    c_fin_tip = float(fin_cfg.resolved_tip_chord_m)
+    cant_deg_eff = 0.0 if side == 0.0 else float(fin_cfg.cant_deg)
+    toe_deg_eff = 0.0 if side == 0.0 else float(fin_cfg.toe_in_deg)
+    cant_rad = float(np.radians(cant_deg_eff))
+    fin_half_thick = float(np.max(np.abs(fin_xy[:, 1]))) * c_fin_root
+
+    mount_on_tail = bool(
+        tail_cfg is not None and tail_cfg.enabled and tail_cfg.mount_fins_on_tail and fin_cfg.is_single and side == 0.0
+    )
+    if mount_on_tail and tail_cfg is not None:
+        x_te_root = float(pf.x_le[0]) + float(pf.c[0])
+        x_fin_le = x_te_root + float(tail_cfg.length_m) - c_fin_root
+        u_tail = np.clip(
+            (x_fin_le + fin_xy[:, 0] * c_fin_root - x_te_root) / max(float(tail_cfg.length_m), 1e-6), 0.0, 1.0
+        )
+        r_tail_u = tail_cfg.radius_profile(u_tail)
+        z_tail_top = float(tail_cfg.z_offset_m) + r_tail_u
+        z_anchor = z_tail_top - np.minimum(float(anchor_depth_m), 0.45 * np.maximum(r_tail_u, 1e-3))
+        z_extrados = float(np.max(z_tail_top))
+    else:
+        z_extrados = float(np.max(sec_w[:, 2]))
+        x_fin_le = x_w_le + float(fin_cfg.x_offset_fraction) * c_w
+        z_anchor = _compute_fin_anchor_z_profile(
+            sec_w,
+            le_idx_w,
+            x_fin_le,
+            c_fin_root,
+            fin_xy[:, 0],
+            anchor_depth_m=anchor_depth_m,
+            normal_z_pad=fin_half_thick * abs(float(np.sin(cant_rad))),
+        )
+    pts_root = _fin_section_points_3d(
+        fin_xy,
+        (x_fin_le, y_val, 0.0),
+        c_fin_root,
+        side=side,
+        cant_deg=cant_deg_eff,
+        toe_in_deg=toe_deg_eff,
+        z_chord_offset=z_anchor,
+    )
+    dx_sw = float(fin_cfg.height_m) * float(np.tan(np.radians(fin_cfg.sweep_deg)))
+    dy_tip = 0.0 if side == 0.0 else side * float(fin_cfg.height_m) * float(np.sin(cant_rad))
+    dz_tip = float(fin_cfg.height_m) * float(np.cos(cant_rad))
+    pts_tip = _fin_section_points_3d(
+        fin_xy,
+        (x_fin_le + dx_sw, y_val + dy_tip, z_extrados + dz_tip),
+        c_fin_tip,
+        side=side,
+        cant_deg=cant_deg_eff,
+        toe_in_deg=toe_deg_eff,
+    )
+
+    return pts_root, pts_tip
+
+
+def _mounted_fins(
+    pf: Planform,
+    design: WingDesign,
+    fins: FinConfig,
+    profile: np.ndarray,
+    fin_xy: np.ndarray,
+    dihedral: float,
+    tail: TailConfig | None,
+    depth: float,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    root, tip = _mounted_fin(pf, design, fins, profile, fin_xy, dihedral, tail, depth)
+    yield root, tip
+    if fins.is_twin:
+        mirror = np.array([1.0, -1.0, 1.0])
+        yield root * mirror, tip * mirror
+
+
+def build_fins_preview_mesh(
+    design: WingDesign,
+    fins: FinConfig,
+    thickness_ratio: float,
+    dihedral: float,
+    tail: TailConfig | None,
+    n_airfoil_points: int = 24,
+) -> pv.PolyData:
+    """Loft both preview surfaces using the same placement as the fused solid."""
+    coords = airfoil_coordinates(design.camber, design.reflex, thickness_ratio, n=n_airfoil_points)
+    profile = np.asarray(enforce_minimum_te_thickness(asb.Airfoil(name="custom", coordinates=coords)).coordinates)
+    fin_xy = np.asarray(enforce_minimum_te_thickness(asb.Airfoil(name=fins.airfoil_name.lower())).coordinates)
+    parts = []
+    n = len(fin_xy)
+    for root, tip in _mounted_fins(
+        planform(design), design, fins, profile, fin_xy, dihedral, tail, DEFAULT_FIN_ANCHOR_DEPTH_M
+    ):
+        # Shorter faces keep cap normals from shading the entire fin.
+        rings = np.linspace(root, tip, 7)
+        i = np.arange(n * (len(rings) - 1))
+        j = i + 1 - n * ((i + 1) % n == 0)
+        walls = np.column_stack((np.full_like(i, 4), i, j, j + n, i + n))
+        faces = np.r_[walls.ravel(), n, np.arange(n)[::-1], n, np.arange(n) + len(i)]
+        parts.append(pv.PolyData(rings.reshape(-1, 3), faces).triangulate())
+    return cast(pv.PolyData, pv.merge(parts, merge_points=False).compute_normals(auto_orient_normals=True))
 
 
 def _populate_occ_streamlined_pylon(
@@ -1562,67 +1640,11 @@ def _populate_fused_occ_aircraft(
         )
         fin_xy = np.asarray(fin_af.coordinates, dtype=float)
         le_idx_f = int(np.argmin(fin_xy[:, 0]))
-        fin_half_thick_m = float(np.max(np.abs(fin_xy[:, 1]))) * float(fins.root_chord_m)
-        mount_on_tail = bool(tail_active and tail is not None and tail.mount_fins_on_tail and fins.is_single)
-
-        for side, eta_abs in _fin_side_entries(fins, half_span):
-            y_abs = eta_abs * half_span
-            y_pos = side * y_abs
-            x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
-            c_w = float(np.interp(y_abs, pf.y, pf.c))
-            tw_w = float(wing_design.twist_at(y_abs))
-            z_w_le = y_abs * tan_dih
-            sec_w = _wing_section_points_3d(af_xy, x_w_le, y_pos, z_w_le, c_w, tw_w)
-
-            c_fin_root = float(fins.root_chord_m)
-            c_fin_tip = float(fins.resolved_tip_chord_m)
-            cant_deg_eff = 0.0 if side == 0.0 else float(fins.cant_deg)
-            toe_deg_eff = 0.0 if side == 0.0 else float(fins.toe_in_deg)
-            cant_rad = float(np.radians(cant_deg_eff))
-
-            if mount_on_tail and tail is not None:
-                x_fin_le = x_te_root + float(tail.length_m) - c_fin_root
-                x_pts = x_fin_le + fin_xy[:, 0] * c_fin_root
-                u_tail = np.clip((x_pts - x_te_root) / max(float(tail.length_m), 1e-6), 0.0, 1.0)
-                r_tail_u = tail.radius_profile(u_tail)
-                z_tail_top = float(tail.z_offset_m) + r_tail_u
-                z_anchor = z_tail_top - np.minimum(float(anchor_depth_m), 0.45 * np.maximum(r_tail_u, 1e-3))
-                z_extrados = float(np.max(z_tail_top))
-            else:
-                z_extrados = float(np.max(sec_w[:, 2]))
-                x_fin_le = x_w_le + float(fins.x_offset_fraction) * c_w
-                normal_z_pad = fin_half_thick_m * abs(float(np.sin(cant_rad)))
-                z_anchor = _compute_fin_anchor_z_profile(
-                    sec_w,
-                    le_idx_w,
-                    x_fin_le,
-                    c_fin_root,
-                    fin_xy[:, 0],
-                    anchor_depth_m=anchor_depth_m,
-                    normal_z_pad=normal_z_pad,
-                )
-
-            z_extrados_max = max(z_extrados_max, z_extrados)
-            pts_fin_root = _fin_section_points_3d(
-                fin_xy,
-                (x_fin_le, y_pos, 0.0),
-                c_fin_root,
-                side=side,
-                cant_deg=cant_deg_eff,
-                toe_in_deg=toe_deg_eff,
-                z_chord_offset=z_anchor,
-            )
-
-            dx_sw = float(fins.height_m) * float(np.tan(np.radians(fins.sweep_deg)))
-            dy_tip = 0.0 if side == 0.0 else side * float(fins.height_m) * float(np.sin(cant_rad))
-            dz_tip = float(fins.height_m) * float(np.cos(cant_rad))
-            pts_fin_tip = _fin_section_points_3d(
-                fin_xy,
-                (x_fin_le + dx_sw, y_pos + dy_tip, z_extrados + dz_tip),
-                c_fin_tip,
-                side=side,
-                cant_deg=cant_deg_eff,
-                toe_in_deg=toe_deg_eff,
+        for pts_fin_root, pts_fin_tip in _mounted_fins(
+            pf, wing_design, fins, af_xy, fin_xy, dihedral_deg, tail, anchor_depth_m
+        ):
+            z_extrados_max = max(
+                z_extrados_max, float(np.max(pts_fin_tip[:, 2])) - fins.height_m * np.cos(np.radians(fins.cant_deg))
             )
             w_fr = _add_airfoil_wire_occ(gmsh_mod, pts_fin_root, le_idx_f)
             w_ft = _add_airfoil_wire_occ(gmsh_mod, pts_fin_tip, le_idx_f)
@@ -1670,72 +1692,12 @@ def build_single_fin_mesh(
     coords = airfoil_coordinates(wing_design.camber, wing_design.reflex, thickness_ratio, n=int(n_airfoil_points))
     af = enforce_minimum_te_thickness(asb.Airfoil(name="custom", coordinates=coords), minimum_te_thickness)
     af_xy = np.asarray(af.coordinates, dtype=float)
-    le_idx_w = int(np.argmin(af_xy[:, 0]))
-
     fin_af = enforce_minimum_te_thickness(asb.Airfoil(name=fin_cfg.airfoil_name.lower()), minimum_te_thickness)
     fin_xy = np.asarray(fin_af.coordinates, dtype=float)
     le_idx_f = int(np.argmin(fin_xy[:, 0]))
 
-    y_val = float(y_pos)
-    y_abs = min(abs(y_val), float(pf.span) / 2.0)
-    side = 0.0 if abs(y_val) < 1e-9 else (1.0 if y_val > 0.0 else -1.0)
-    x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
-    c_w = float(np.interp(y_abs, pf.y, pf.c))
-    tw_w = float(wing_design.twist_at(y_abs))
-    z_w_le = y_abs * float(np.tan(np.radians(resolved_dihedral)))
-    sec_w = _wing_section_points_3d(af_xy, x_w_le, y_val, z_w_le, c_w, tw_w)
-
-    c_fin_root = float(fin_cfg.root_chord_m)
-    c_fin_tip = float(fin_cfg.resolved_tip_chord_m)
-    cant_deg_eff = 0.0 if side == 0.0 else float(fin_cfg.cant_deg)
-    toe_deg_eff = 0.0 if side == 0.0 else float(fin_cfg.toe_in_deg)
-    cant_rad = float(np.radians(cant_deg_eff))
-    fin_half_thick = float(np.max(np.abs(fin_xy[:, 1]))) * c_fin_root
-
-    mount_on_tail = bool(
-        tail_cfg is not None and tail_cfg.enabled and tail_cfg.mount_fins_on_tail and fin_cfg.is_single and side == 0.0
-    )
-    if mount_on_tail and tail_cfg is not None:
-        x_te_root = float(pf.x_le[0]) + float(pf.c[0])
-        x_fin_le = x_te_root + float(tail_cfg.length_m) - c_fin_root
-        u_tail = np.clip(
-            (x_fin_le + fin_xy[:, 0] * c_fin_root - x_te_root) / max(float(tail_cfg.length_m), 1e-6), 0.0, 1.0
-        )
-        r_tail_u = tail_cfg.radius_profile(u_tail)
-        z_tail_top = float(tail_cfg.z_offset_m) + r_tail_u
-        z_anchor = z_tail_top - np.minimum(float(anchor_depth_m), 0.45 * np.maximum(r_tail_u, 1e-3))
-        z_extrados = float(np.max(z_tail_top))
-    else:
-        z_extrados = float(np.max(sec_w[:, 2]))
-        x_fin_le = x_w_le + float(fin_cfg.x_offset_fraction) * c_w
-        z_anchor = _compute_fin_anchor_z_profile(
-            sec_w,
-            le_idx_w,
-            x_fin_le,
-            c_fin_root,
-            fin_xy[:, 0],
-            anchor_depth_m=anchor_depth_m,
-            normal_z_pad=fin_half_thick * abs(float(np.sin(cant_rad))),
-        )
-    pts_root = _fin_section_points_3d(
-        fin_xy,
-        (x_fin_le, y_val, 0.0),
-        c_fin_root,
-        side=side,
-        cant_deg=cant_deg_eff,
-        toe_in_deg=toe_deg_eff,
-        z_chord_offset=z_anchor,
-    )
-    dx_sw = float(fin_cfg.height_m) * float(np.tan(np.radians(fin_cfg.sweep_deg)))
-    dy_tip = 0.0 if side == 0.0 else side * float(fin_cfg.height_m) * float(np.sin(cant_rad))
-    dz_tip = float(fin_cfg.height_m) * float(np.cos(cant_rad))
-    pts_tip = _fin_section_points_3d(
-        fin_xy,
-        (x_fin_le + dx_sw, y_val + dy_tip, z_extrados + dz_tip),
-        c_fin_tip,
-        side=side,
-        cant_deg=cant_deg_eff,
-        toe_in_deg=toe_deg_eff,
+    pts_root, pts_tip = _mounted_fin(
+        pf, wing_design, fin_cfg, af_xy, fin_xy, resolved_dihedral, tail_cfg, anchor_depth_m, y_pos
     )
 
     if not _is_main_thread():
@@ -2605,65 +2567,11 @@ def build_fast_aircraft_preview_mesh(
             parts.append(tail_mesh)
 
     if resolved_fins is not None and resolved_fins.enabled:
-        fin_xy = np.asarray(
-            enforce_minimum_te_thickness(asb.Airfoil(name=resolved_fins.airfoil_name.lower()), 0.001).coordinates,
-            dtype=float,
-        )
-        half_span = 0.5 * float(pf.span)
-        tan_dih = float(np.tan(np.radians(resolved_dihedral)))
-        n_sec = len(fin_xy)
-        mount_on_tail = bool(
-            tail_active and resolved_tail is not None and resolved_tail.mount_fins_on_tail and resolved_fins.is_single
-        )
-        for side, eta_abs in _fin_side_entries(resolved_fins, half_span):
-            y_abs = eta_abs * half_span
-            y_pos = side * y_abs
-            x_w_le = float(np.interp(y_abs, pf.y, pf.x_le))
-            c_w = float(np.interp(y_abs, pf.y, pf.c))
-            c_root = float(resolved_fins.root_chord_m)
-            c_tip = float(resolved_fins.resolved_tip_chord_m)
-            if mount_on_tail and resolved_tail is not None:
-                x_fin_le = x_te_root + float(resolved_tail.length_m) - c_root
-                u_mid = float(
-                    np.clip((x_fin_le + 0.5 * c_root - x_te_root) / max(float(resolved_tail.length_m), 1e-6), 0.0, 1.0)
-                )
-                z_w = float(resolved_tail.z_offset_m) + float(
-                    resolved_tail.radius_profile(np.asarray([u_mid], dtype=float))[0]
-                )
-            else:
-                z_w = y_abs * tan_dih + 0.04 * c_w
-                x_fin_le = x_w_le + float(resolved_fins.x_offset_fraction) * c_w
-            cant_deg_eff = 0.0 if side == 0.0 else float(resolved_fins.cant_deg)
-            toe_deg_eff = 0.0 if side == 0.0 else float(resolved_fins.toe_in_deg)
-            cant_rad = float(np.radians(cant_deg_eff))
-            dx_sw = float(resolved_fins.height_m) * float(np.tan(np.radians(resolved_fins.sweep_deg)))
-            dy_tip = 0.0 if side == 0.0 else side * float(resolved_fins.height_m) * float(np.sin(cant_rad))
-            dz_tip = float(resolved_fins.height_m) * float(np.cos(cant_rad))
-
-            pts0 = _fin_section_points_3d(
-                fin_xy,
-                (x_fin_le, y_pos, z_w),
-                c_root,
-                side=side,
-                cant_deg=cant_deg_eff,
-                toe_in_deg=toe_deg_eff,
+        parts.append(
+            build_fins_preview_mesh(
+                wing_design, resolved_fins, thickness_ratio, resolved_dihedral, resolved_tail, n_airfoil_points
             )
-            pts1 = _fin_section_points_3d(
-                fin_xy,
-                (x_fin_le + dx_sw, y_pos + dy_tip, z_w + dz_tip),
-                c_tip,
-                side=side,
-                cant_deg=cant_deg_eff,
-                toe_in_deg=toe_deg_eff,
-            )
-            pts = np.vstack([pts0, pts1])
-            faces: list[int] = []
-            for j in range(n_sec):
-                jn = (j + 1) % n_sec
-                faces.extend([3, j, n_sec + j, n_sec + jn, 3, j, n_sec + jn, jn])
-            for j in range(1, n_sec - 1):
-                faces.extend([3, 0, j + 1, j, 3, n_sec, n_sec + j, n_sec + j + 1])
-            parts.append(pv.PolyData(pts, faces))
+        )
 
     jet_active = resolved_jet is not None and resolved_jet.enabled
     if jet_active and resolved_jet is not None:
