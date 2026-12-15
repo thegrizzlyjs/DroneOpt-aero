@@ -9,7 +9,7 @@ a = Analysis(
     pathex=[str(root)],
     hookspath=[str(root / "packaging/hooks")],
     excludes=["mypy", "pyarrow", "tkinter", "PyQt5", "PyQt6", "matplotlib.tests",
-              "scipy.tests", "IPython", "notebook", "pytest", "stpyvista", "bokeh"],
+              "scipy.tests", "IPython", "notebook", "pytest", "stpyvista", "bokeh", "streamlit"],
 )
 exe = EXE(
     PYZ(a.pure), a.scripts, a.binaries, a.datas, [],

@@ -30,12 +30,14 @@ datas = [
     (str(root / "data/sample_cfd_result.vtu"), "data"),
     (str(_font_cache()), "."),
     (str(root / "LICENSE"), "."),
+    (str(root / "packaging/licenses"), "licenses"),
     (str(root / "THIRD_PARTY_NOTICES.md"), "."),
 ]
 for package in ("moocore", "pymoo"):
     datas.extend(copy_metadata(package))
-for package in ("droneopt", "moocore", "aerosandbox", "qtawesome", "pyvista", "casadi"):
+for package in ("droneopt", "moocore", "aerosandbox", "qtawesome", "pyvista"):
     datas.extend(collect_data_files(package, excludes=["**/tests/**", "**/__pycache__/**"]))
+datas.extend(collect_data_files("casadi", includes=["include/licenses/**"]))
 hiddenimports = (
     collect_submodules("droneopt")
     + collect_submodules("pymoo")
@@ -53,6 +55,9 @@ hiddenimports = (
 # Include upstream notices without copying local installation metadata.
 for dist in distributions():
     for item in dist.files or ():
+        if dist.name.lower() == "gmsh" and item.name in {"LICENSE.txt", "CREDITS.txt"}:
+            datas.append((str(dist.locate_file(item)), "licenses/gmsh"))
+            continue
         if ".dist-info" not in item.parts[0] or not item.name.lower().startswith(
             ("license", "copying", "notice", "copyright")
         ):

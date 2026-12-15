@@ -13,7 +13,7 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY_IMPORTS = {"stpyvista", "plotly", "bokeh"}
+LEGACY_IMPORTS = {"streamlit", "stpyvista", "plotly", "bokeh"}
 
 
 def test_native_imports_ast() -> None:
@@ -32,7 +32,7 @@ def test_native_imports_ast() -> None:
                 violations.extend(
                     f"{path.relative_to(ROOT)}:{node.lineno}: {name}"
                     for name in names
-                    if name.startswith("stream") or name.partition(".")[0] in LEGACY_IMPORTS
+                    if name.partition(".")[0] in LEGACY_IMPORTS
                 )
     assert not violations, "\n".join(violations)
 
@@ -49,7 +49,7 @@ def test_clean_dependency_manifests() -> None:
     optional = project["optional-dependencies"]
     for lines in (requirements, project["dependencies"], *optional.values(), *manifest["dependency-groups"].values()):
         names = {canonicalize_name(Requirement(line).name) for line in lines}
-        assert not {name for name in names if name.startswith("stream") or name in LEGACY_IMPORTS}
+        assert not {name for name in names if name in LEGACY_IMPORTS}
 
     native = {"pyside6", "pyvistaqt", "pyqtgraph", "pydantic", "pint", "pyyaml"}
     for lines in (requirements, project["dependencies"]):

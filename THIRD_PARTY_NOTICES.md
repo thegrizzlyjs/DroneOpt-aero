@@ -1,6 +1,6 @@
 # Composants redistribués avec DroneOPT
 
-Le code original de DroneOPT est distribué sous AGPL-3.0-or-later. Les bibliothèques conservent leurs licences respectives. Les textes fournis dans les métadonnées des distributions sont embarqués dans le dossier `licenses` extrait pendant l’exécution. Le fichier `uv.lock` du tag donne versions, provenances et empreintes des distributions. Les sources du Studio, les hooks et le script de reconstruction sont disponibles avec chaque tag sur [GitHub](https://github.com/thegrizzlyjs/OFPMOPS/releases).
+Le code original de DroneOPT est distribué sous AGPL-3.0-or-later. Les bibliothèques conservent leurs licences respectives. Les textes fournis dans les métadonnées des distributions sont embarqués dans le dossier `licenses` extrait pendant l’exécution. Les [textes GPL et LGPL](packaging/licenses) sont aussi fournis avec les notices de Gmsh et des composants de CasADi. Le fichier `uv.lock` du tag donne versions, provenances et empreintes des distributions. Les sources du Studio, les hooks et le script de reconstruction sont disponibles avec chaque tag sur [GitHub](https://github.com/thegrizzlyjs/OFPMOPS/releases).
 
 | Composants | Licence ou régime de distribution | Sources et notices |
 |---|---|---|
