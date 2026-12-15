@@ -225,8 +225,8 @@ def test_render_backend_selects_gpu_or_headless_per_os():
 def test_path_normalization_subprocess_flags_and_no_os_path_usage():
     """Path helpers convert Windows/POSIX paths cleanly and Bloc 5 modules avoid os.path."""
     assert isinstance(normalize_host_path("~/cfd_cases"), Path)
-    assert to_posix_path(r"C:\Users\Aero\wing\geometry.stl") == "C:/Users/Aero/wing/geometry.stl"
-    assert to_wsl_path(r"C:\Users\Aero\wing") == "/mnt/c/Users/Aero/wing"
+    assert to_posix_path(r"C:\Sandbox\Aero\wing\geometry.stl") == "C:/Sandbox/Aero/wing/geometry.stl"
+    assert to_wsl_path(r"C:\Sandbox\Aero\wing") == "/mnt/c/Sandbox/Aero/wing"
     assert to_wsl_path("/tmp/cfd_cases/w1") == "/tmp/cfd_cases/w1"
     assert to_docker_mount_path(r"D:\Projects\OFPMOPS\cfd_cases\w1") == "D:/Projects/OFPMOPS/cfd_cases/w1"
 

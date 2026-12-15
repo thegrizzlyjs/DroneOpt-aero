@@ -1,0 +1,75 @@
+"""Public CLI, bundled resources and single-file packaging contracts."""
+
+import ast
+import hashlib
+import os
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from droneopt import __version__, solvers_manager
+from droneopt.resources import get_resource_path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_resources(tmp_path, monkeypatch):
+    """Check independent roots and prevent missing or escaping asset paths."""
+    monkeypatch.chdir(tmp_path)
+    assert get_resource_path("config_materiel.json").is_file()
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    sample = tmp_path / "test.svg"
+    sample.write_text("<svg/>", encoding="utf-8")
+    assert get_resource_path(Path("test.svg")) == sample.resolve()
+    with pytest.raises(FileNotFoundError, match="absent"):
+        get_resource_path("absent")
+    for path in (sample, "../file", r"..\file", "C:/sandbox/file"):
+        with pytest.raises(ValueError):
+            get_resource_path(path)
+
+
+def test_selftest_offscreen(tmp_path):
+    """Exercise all checks in a fresh interpreter, without external provisioning."""
+    env = {**os.environ, "TMPDIR": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path)}
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+        env.pop(key, None)
+    for flag in ("--version", "--self-test"):
+        result = subprocess.run(
+            [sys.executable, "-m", "droneopt", flag], cwd=ROOT, env=env, capture_output=True, timeout=60
+        )
+        output = result.stdout.decode(errors="replace")
+        assert result.returncode == 0, (output, result.stderr)
+        if flag == "--version":
+            assert output.strip() == __version__
+        else:
+            assert all(s in output for s in ("VLM + BEMT", "STL", "Studio", "SU2", "OpenFOAM", "SELF-TEST OK"))
+    assert not list(tmp_path.glob("droneopt-check-*"))
+
+
+def test_offline_inventory(monkeypatch):
+    """Missing native executables do not trigger downloads or external tools."""
+    monkeypatch.setattr(solvers_manager, "environment_dirs", lambda: [])
+    monkeypatch.setattr(solvers_manager, "installed_dirs", lambda: [])
+    monkeypatch.setattr(os, "get_exec_path", lambda: [])
+    inventory = solvers_manager.quick_inventory()
+    assert set(inventory) == {"SU2", "OpenFOAM"}
+    assert not any(probe.ready for probe in inventory.values())
+
+
+def test_onefile_spec_and_manifest(tmp_path):
+    """Import the build script without starting PyInstaller and verify SHA-256."""
+    spec = ROOT / "packaging/droneopt.spec"
+    calls = [node for node in ast.walk(ast.parse(spec.read_bytes())) if isinstance(node, ast.Call)]
+    executables = [node for node in calls if ast.unparse(node.func) == "EXE"]
+    assert len(executables) == 1 and not any(ast.unparse(node.func) in {"COLLECT", "BUNDLE"} for node in calls)
+    flags = {kw.arg: ast.literal_eval(kw.value) for kw in executables[0].keywords if kw.arg in {"console", "upx"}}
+    assert flags == {"console": False, "upx": False}
+    script = ROOT / "packaging/build_onefile.py"
+    ast.parse(script.read_bytes())
+    build = runpy.run_path(str(script))
+    binary = tmp_path / "droneopt"
+    binary.write_bytes(b"fixture")
+    assert build["checksum"](binary) == hashlib.sha256(b"fixture").hexdigest() + "  droneopt\n"

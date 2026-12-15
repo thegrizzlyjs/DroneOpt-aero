@@ -25,10 +25,6 @@ def test_source_boundaries():
                 assert not any(
                     isinstance(n, ast.Name) and n.id in {"BaseException", "Exception"} for n in ast.walk(node.type)
                 ), path
-            if isinstance(node, ast.ImportFrom):
-                assert (node.module or "").split(".")[0] != "streamlit", path
-            if isinstance(node, ast.Import):
-                assert all(alias.name.split(".")[0] != "streamlit" for alias in node.names), path
 
 
 def test_seeded_history(tmp_path):

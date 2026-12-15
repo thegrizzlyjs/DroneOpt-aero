@@ -13,10 +13,10 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parents[1]
-LEGACY_IMPORTS = {"streamlit", "stpyvista", "plotly", "bokeh"}
+LEGACY_IMPORTS = {"stpyvista", "plotly", "bokeh"}
 
 
-def test_no_streamlit_imports_ast() -> None:
+def test_native_imports_ast() -> None:
     """Reject legacy imports anywhere in the application and test suite."""
     violations: list[str] = []
     for directory in ("droneopt", "tests"):
@@ -32,7 +32,7 @@ def test_no_streamlit_imports_ast() -> None:
                 violations.extend(
                     f"{path.relative_to(ROOT)}:{node.lineno}: {name}"
                     for name in names
-                    if name.partition(".")[0] in LEGACY_IMPORTS
+                    if name.startswith("stream") or name.partition(".")[0] in LEGACY_IMPORTS
                 )
     assert not violations, "\n".join(violations)
 
@@ -49,7 +49,7 @@ def test_clean_dependency_manifests() -> None:
     optional = project["optional-dependencies"]
     for lines in (requirements, project["dependencies"], *optional.values(), *manifest["dependency-groups"].values()):
         names = {canonicalize_name(Requirement(line).name) for line in lines}
-        assert not {name for name in names if "streamlit" in name or name in LEGACY_IMPORTS}
+        assert not {name for name in names if name.startswith("stream") or name in LEGACY_IMPORTS}
 
     native = {"pyside6", "pyvistaqt", "pyqtgraph", "pydantic", "pint", "pyyaml"}
     for lines in (requirements, project["dependencies"]):
@@ -74,8 +74,9 @@ assert result["valid"], result
 for key in ("CL_cruise", "CD", "mass_kg", "endurance_min"):
     assert math.isfinite(result[key]) and result[key] > 0, (key, result)
 assert result["g"].size > 0
+assert not any(name.startswith("stream") for name in sys.modules)
 assert not {name.partition(".")[0] for name in sys.modules} & {
-    "PySide6", "pyvistaqt", "streamlit", "stpyvista", "plotly", "bokeh"
+    "PySide6", "pyvistaqt", "stpyvista", "plotly", "bokeh"
 }
 """
     studio = '''
