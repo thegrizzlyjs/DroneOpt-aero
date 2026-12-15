@@ -73,3 +73,29 @@ def test_onefile_spec_and_manifest(tmp_path):
     binary = tmp_path / "droneopt"
     binary.write_bytes(b"fixture")
     assert build["checksum"](binary) == hashlib.sha256(b"fixture").hexdigest() + "  droneopt\n"
+
+
+def test_verification_rejects_timeout_and_cleans_workspace(monkeypatch, tmp_path):
+    """A failed time budget blocks publication while preserving worker diagnostics."""
+    build = runpy.run_path(str(ROOT / "packaging/build_onefile.py"))
+    workspaces = []
+
+    def launch(args, *, cwd, env, **kwargs):
+        """Simulate a slow self-test and successful version and worker commands."""
+        assert "PYTHONPATH" not in env and "VIRTUAL_ENV" not in env
+        assert cwd != ROOT and Path(env["HOME"]) == cwd
+        workspaces.append(cwd)
+        if args[1] == "--self-test":
+            return subprocess.CompletedProcess(args, 1, "", "Budget de 10 s dépassé")
+        if args[1] == "--version":
+            return subprocess.CompletedProcess(args, 0, __version__, "")
+        assert args[1:3] == ["-m", "droneopt.run"]
+        (cwd / "run").mkdir()
+        (cwd / "run/history.csv").write_text("valid\n" + "True\n" * 8, encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setattr(subprocess, "run", launch)
+    with pytest.raises(RuntimeError, match="--self-test"):
+        build["verify"](tmp_path / "binary")
+    assert len(workspaces) == 3 and not workspaces[0].exists()

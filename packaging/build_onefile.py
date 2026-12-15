@@ -27,17 +27,25 @@ def verify(binary: Path) -> None:
 
     with tempfile.TemporaryDirectory(prefix="verify-droneopt-") as directory:
         work = Path(directory)
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith(("PYTHON", "_PYI", "VIRTUAL_ENV", "MPLCONFIGDIR", "QT_PLUGIN_PATH", "QML2_IMPORT_PATH"))
-        }
+        # Keep Windows system directories and Xvfb credentials, without
+        # inheriting editable installs, solver paths or the user's settings.
+        keep = {"SYSTEMROOT", "WINDIR", "COMSPEC", "DISPLAY", "XAUTHORITY", "LANG", "LC_ALL"}
+        env = {k: v for k, v in os.environ.items() if k.upper() in keep}
         env.update(
+            PATH=os.defpath,
+            HOME=directory,
+            USERPROFILE=directory,
+            APPDATA=directory,
+            LOCALAPPDATA=directory,
+            TEMP=directory,
+            TMP=directory,
             QT_QPA_PLATFORM="offscreen",
             PYVISTA_OFF_SCREEN="true",
             PYTHONNOUSERSITE="1",
             DRONEOPT_WORKSPACE_STATE=str(work / "workspace.json"),
         )
+
+        failures: list[str] = []
 
         def run(*args: str) -> str:
             """Capture CLI output and propagate the executable's exit status."""
@@ -48,11 +56,14 @@ def verify(binary: Path) -> None:
             print(result.stdout, flush=True)
             print(result.stderr, file=sys.stderr, flush=True)
             print(f"{args[0]} wall {time.perf_counter() - start:.3f} s", flush=True)
-            result.check_returncode()
+            if result.returncode:
+                failures.append(f"{args[0]} (code {result.returncode})")
             return result.stdout.strip()
 
-        if "SELF-TEST OK" not in run("--self-test") or run("--version") != __version__:
-            raise RuntimeError("Diagnostics absents ou version incorrecte")
+        if "SELF-TEST OK" not in run("--self-test"):
+            failures.append("Autotest non validé")
+        if run("--version") != __version__:
+            failures.append("Version incorrecte")
         job = integrated_twin_edf()
         job.algo.n_workers = 1
         job.algo.pop_size = 4
@@ -65,6 +76,8 @@ def verify(binary: Path) -> None:
         if len(rows) != 8 or not any(row["valid"] == "True" for row in rows):
             raise RuntimeError("Échec du processus NSGA-II autonome")
         print("NSGA-II OK · 8 candidats")
+        if failures:
+            raise RuntimeError(", ".join(failures))
 
 
 def main() -> None:
