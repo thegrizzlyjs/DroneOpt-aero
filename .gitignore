@@ -8,3 +8,15 @@ runs/
 build/
 dist/
 .uv-cache/
+.idea/
+.venv/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.spec.bak
+SHA256SUMS.txt
+*.log
+*.tmp
+.env
+.env.*

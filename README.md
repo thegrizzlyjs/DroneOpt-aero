@@ -1,4 +1,4 @@
-# DroneOpt — optimisation d'aile volante
+# DroneOPT 1.0.0 — conception aérodynamique civile
 
 DroneOpt configure et optimise une aile volante par algorithme multi-objectifs NSGA-II (`pymoo`), avec évaluation aérodynamique VLM (`AeroSandbox`). Le Studio 3D natif PySide6 permet de suivre le calcul, comparer les solutions du front de Pareto, examiner la géométrie en 3D et exporter le design retenu.
 
@@ -12,24 +12,25 @@ DroneOpt configure et optimise une aile volante par algorithme multi-objectifs N
 - **CFD** : génération et suivi asynchrone de cas RANS k-ω SST, lecture de résultats VTU/VTK, visualisation de champs et comparaison des résultats VLM/CFD lorsqu'un résultat compatible est disponible.
 - **Validation indépendante** : `droneopt.validation` réévalue un design avec des objets VLM natifs AeroSandbox et produit un rapport avec analyse de sensibilité.
 
-## Installation et lancement
+## Lancer DroneOPT 1.0.0
 
-Python 3.11 est utilisé par la CI. Sur macOS, depuis la racine du dépôt :
+Dans les [versions publiées](https://github.com/thegrizzlyjs/OFPMOPS/releases), choisissez le fichier de votre système dès sa mise en ligne. Aucun environnement Python séparé n’est nécessaire. Comparez son empreinte avec `SHA256SUMS.txt` avant la première ouverture.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
+| Plateforme | Fichier | Vérification locale |
+|---|---|---|
+| Windows x64 | `droneopt.exe` | `Get-FileHash .\droneopt.exe -Algorithm SHA256` |
+| macOS Apple Silicon | `DroneOPT` | `shasum -a 256 DroneOPT` |
+| Linux x86_64 | `droneopt` | `sha256sum droneopt` |
 
-Lancez le Studio 3D en fenêtre native.
+Ouvrez l’exécutable sous Windows. Sur macOS ou Linux, donnez-lui le droit d’exécution si nécessaire avec `chmod +x DroneOPT` ou `chmod +x droneopt`, puis lancez-le. Le premier démarrage extrait les bibliothèques dans un répertoire temporaire. Les pilotes graphiques et bibliothèques système restent nécessaires. Les builds actuels ne bénéficient pas d’une signature de distribution Windows ou d’une notarisation Apple.
 
-```bash
-python -m droneopt
-```
+Pour travailler depuis les sources, lancez `uv sync --locked` puis `uv run python -m droneopt`. Les options `--version` et `--self-test` fonctionnent aussi sur les binaires. L’autotest hors ligne contrôle les ressources, le calcul, un export STL et les quatre profils dans le Studio. Un code de sortie 1 indique un échec.
 
-Le script `python run_desktop.py` ouvre aussi le Studio. Pour installer la prise en charge PDF optionnelle avec uv, utilisez `uv sync --extra pdf`.
+![Aile à deux EDF intégrées, vue arrière et raccord de winglet](docs/apercu-bireacteur.png)
+
+## Modèles internes hors ligne
+
+Le Studio permet de travailler sans SU2 ni OpenFOAM. L’aile utilise un modèle VLM et l’arrière-corps peut suivre une loi quintique C². Pour une hélice, choisissez **BEMT** dans les réglages de propulsion pour calculer les efforts par éléments de pale. Le disque de Froude reste la valeur par défaut des projets sans choix explicite. Les EDF suivent un modèle dédié. Les hypothèses et la [comparaison numérique](docs/bloc10.md#modèle-bemt) bornent l’interprétation des résultats.
 
 ## Choisir un modèle et une priorité d’optimisation
 
@@ -81,16 +82,14 @@ La détection examine les variables `SU2_RUN`, `SU2_HOME`, `FOAM_APPBIN`, `WM_PR
 
 ## Compiler un exécutable autonome
 
-Depuis la racine du dépôt, sur le système cible avec uv installé, exécutez les commandes suivantes.
-
 ```bash
 uv sync --locked
-uv run python packaging/build_onefile.py
+uv run python packaging/build_onefile.py --verify
 ```
 
-PyInstaller produit un fichier dans `dist/` et lance le contrôle `--smoke-test` en mode hors écran. Le script demande ensuite au binaire de calculer une génération NSGA-II et vérifie que le CSV contient quatre évaluations dont au moins une valide. Le résultat s’appelle `DroneOPT` sous macOS, `droneopt.exe` sous Windows et `droneopt` sous Linux. Sur Unix, rétablissez le droit d’exécution après décompression si nécessaire. Les pilotes graphiques et bibliothèques système restent requis. Les solveurs CFD externes sont facultatifs.
+La commande vérifie l’autotest, la version et huit évaluations NSGA-II dans un répertoire isolé. Elle dépose le fichier natif et son empreinte dans `dist/`. Le délai de 10 s couvre les imports applicatifs et les contrôles Python. Le temps de lancement complet est mesuré séparément.
 
-Le [workflow de distribution](.github/workflows/release.yml) se déclenche manuellement ou sur un tag commençant par `v`. Chaque machine contrôle le code, exécute les tests et dépose son propre artefact GitHub Actions. La signature de distribution et la notarisation macOS restent à organiser avant diffusion publique.
+Le [workflow de distribution](.github/workflows/release.yml) produit des artefacts de test sur demande. Un tag de version concordant déclenche la publication des trois exécutables et du manifeste après succès des contrôles multi-OS.
 
 ## Parcours conseillé
 
@@ -154,3 +153,7 @@ La CI exécute également ces tests sous Linux, macOS et Windows avec Python 3.1
 - **Domaine du modèle** : la présence d’un arrière-corps ou d’un empennage dans la vue 3D ne garantit pas la modélisation de toutes les interactions aérodynamiques. La traînée de braquage des gouvernes est absente.
 - **Validation** : les solutions optimisées exploitent les hypothèses du modèle. Vérifiez plusieurs finalistes avec un outil indépendant, un solveur CFD réel ou un essai en soufflerie avant toute décision de construction.
 
+
+## Licence et citation
+
+Projet civil de [thegrizzlyjs](https://github.com/thegrizzlyjs) sous [AGPL-3.0-or-later](LICENSE). Consultez les [notices des dépendances](THIRD_PARTY_NOTICES.md), les [conventions de contribution](CONTRIBUTING.md), l’[historique](CHANGELOG.md) et les [métadonnées de citation](CITATION.cff).

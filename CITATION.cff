@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "Pour citer DroneOPT dans une publication, utilisez ces métadonnées et indiquez la version évaluée."
+type: software
+title: "DroneOPT — Studio de conception et d’optimisation aérodynamique civile"
+authors:
+  - family-names: "thegrizzlyjs"
+    website: "https://github.com/thegrizzlyjs"
+version: "1.0.0"
+license: AGPL-3.0-or-later
+repository-code: "https://github.com/thegrizzlyjs/OFPMOPS"
+keywords:
+  - aerodynamics
+  - multi-objective optimization
+  - vortex lattice method
+  - civil aviation

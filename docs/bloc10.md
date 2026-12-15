@@ -101,3 +101,11 @@ Les fichiers de travail Gmsh et les écritures temporaires de l’optimiseur et 
 Les rapports sont calculés à partir des luminances relatives sRGB. Ce contrôle porte sur les cinq couleurs de texte du thème. Les surcharges locales, les icônes et les états de survol nécessitent une inspection séparée.
 
 La version 2 de `workspace_state.json` accepte les fichiers de version 1, y compris les anciens noms `workspace` et `splitter_sizes`. Le Studio vérifie les valeurs, applique les valeurs par défaut nécessaires et enregistre la nouvelle version à la sauvegarde suivante. Un fichier de version inconnue déclenche le retour aux réglages par défaut.
+
+## Modèle BEMT
+
+La loi de corde et le pas sont communs au calcul et à la CAO. Le calcul en vol axial positif équilibre les efforts des sections avec les flux de quantité de mouvement axiale et tangentielle. La discrétisation utilise 32 anneaux, une correction de pertes en bout et une polaire analytique saturée. Voir les [équations de référence de la BEMT](https://pybemt.readthedocs.io/en/latest/theory.html). Le modèle construit une courbe normalisée à 1 m/s et 1 kg/m³ puis interpole la puissance d’arbre en fonction de la poussée. En mode BEMT, le rendement de mission représente la chaîne électrique en amont de l’arbre.
+
+Le calcul écarte les sections dont le résidu d’induction dépasse 10⁻⁵, les incidences absolues à partir de 28° et les vitesses résultantes de bout de pale à partir de 260 m/s. Ces limites de calcul sont conventionnelles. Les effets de Reynolds sur les polaires, le fonctionnement statique, le décrochage détaillé et les interactions avec le fuselage ne sont pas étalonnés.
+
+Sur l’hélice du préréglage Twin-Boom, pour 2 N, 16 m/s et 1,225 kg/m³, les puissances d’arbre obtenues à 16, 32 et 64 anneaux valent 48,203 W, 48,208 W et 48,213 W. Au point de croisière initial du préréglage, le rapport puissance utile sur puissance électrique hors avionique passe de 0,515 avec Froude à 0,369 avec la BEMT. Cette comparaison mesure la sensibilité aux hypothèses. Une qualification physique demanderait des données de banc.
