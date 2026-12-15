@@ -16,6 +16,7 @@ from .aero import (
     stall_estimate,
     vlm_trim,
 )
+from .bemt import bemt_power
 from .config import (
     OBJECTIVES,
     FinConfig,
@@ -210,6 +211,10 @@ def min_power_speed(design: dict[str, Any], job: JobConfig) -> float:
                 return float(drag / tilt_cos)
             return jet_cfg.edf_electric_power_w(drag / tilt_cos, V, rho) + mission.p_avionics_w
         if prop_cfg is not None:
+            if prop_cfg.model == "bemt":
+                return float(
+                    bemt_power(prop_cfg, drag, np.asarray([V]), rho)[0] / mission.eta_total + mission.p_avionics_w
+                )
             perf = propeller_momentum_performance(prop_cfg, drag, V, rho)
             tilt_cos = max(0.1, float(np.cos(np.radians(prop_cfg.thrust_tilt_deg))))
             eta_eff = float(mission.eta_total) * float(perf["ideal_efficiency"]) * tilt_cos
@@ -278,7 +283,7 @@ def vmax_estimate(
         ok = drag <= t_avail
         if not ok[0]:
             return float(mission.v_cruise * 0.999)
-        last = int(np.where(ok)[0].max())
+        last = int(np.flatnonzero(ok)[-1])
         if last == len(V) - 1:
             return float(V[-1])
         margin0 = t_avail[last] - drag[last]
@@ -290,7 +295,10 @@ def vmax_estimate(
     CL = W / (q * plan["S"])
     cd = profile_cd0(plan, mission, V, fins=fins, tail=tail) + CD_i_factor * CL**2
     drag = q * plan["S"] * cd
-    if propeller is not None and propeller.enabled:
+    if propeller is not None and propeller.enabled and propeller.model == "bemt":
+        power = bemt_power(propeller, drag, V, rho)
+        eta_mech_power = (mission.p_max_elec_w - mission.p_avionics_w) * mission.eta_total
+    elif propeller is not None and propeller.enabled:
         a_disk = float(propeller.disk_area_m2())
         tilt_cos = max(0.1, float(np.cos(np.radians(propeller.thrust_tilt_deg))))
         t_disk = drag / tilt_cos
@@ -302,7 +310,7 @@ def vmax_estimate(
     ok = power <= eta_mech_power
     if not ok[0]:
         return float(mission.v_cruise * 0.999)
-    last = int(np.where(ok)[0].max())
+    last = int(np.flatnonzero(ok)[-1])
     if last == len(V) - 1:
         return float(V[-1])
     f0, f1 = eta_mech_power - power[last], power[last + 1] - eta_mech_power
@@ -415,6 +423,9 @@ def _propulsion_rate_and_endurance(
 
     if prop_active:
         prop_cfg = job.propeller
+        if prop_cfg.model == "bemt":
+            power_w = float(bemt_power(prop_cfg, drag_n, speed_ms, rho_air) / mission.eta_total + mission.p_avionics_w)
+            return power_w, power_w, 60 * mission.battery_wh * mission.battery_usable / power_w
         perf = propeller_momentum_performance(prop_cfg, drag_n, speed_ms, rho_air)
         tilt_cos = max(0.1, float(np.cos(np.radians(prop_cfg.thrust_tilt_deg))))
         eta_eff = float(mission.eta_total) * float(perf["ideal_efficiency"]) * tilt_cos
@@ -742,6 +753,7 @@ def evaluate_design(x: np.ndarray, job: JobConfig) -> dict[str, Any]:
         )
         shaft_input = cruise_power - mission.p_avionics_w
         m.update(
+            propulsion_model=job.propeller.model if prop_active else prop_mode,
             CD_cruise=cruise_cd,
             v_cruise=V,
             eta_prop=cruise_drag * V / shaft_input if shaft_input > 0 else 1.0,

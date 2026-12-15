@@ -1798,7 +1798,7 @@ def build_certification_report_markdown(
     elif prop is not None and prop.enabled:
         propulsion_line = (
             "- **Hélice propulsive arrière** : "
-            f"Activée ({prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
+            f"Activée ({prop.model.upper()}, {prop.num_blades} pales, D={prop.diameter_m * 1e3:.0f} mm, pas={prop.pitch_m * 1e3:.0f} mm)"
         )
     else:
         propulsion_line = "- **Propulsion** : Planeur (désactivée)"

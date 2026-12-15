@@ -23,6 +23,8 @@ import aerosandbox as asb
 import numpy as np
 import pyvista as pv
 
+from .bemt import propeller_blade_chord as propeller_blade_chord
+from .bemt import propeller_blade_pitch_rad as propeller_blade_pitch_rad
 from .cancellation import checkpoint
 from .config import (
     FinConfig,
@@ -1958,21 +1960,6 @@ def naca4412_modified_coordinates(n_points: int = 40, te_thickness: float = 0.01
     xu, yu = x - yt * np.sin(th), yc + yt * np.cos(th)
     xl, yl = x + yt * np.sin(th), yc - yt * np.cos(th)
     return np.column_stack([np.concatenate([xu[::-1], xl[1:]]), np.concatenate([yu[::-1], yl[1:]])])
-
-
-def propeller_blade_chord(r_m: float, prop_cfg: PropellerConfig) -> float:
-    """Return truncated-ellipse blade chord c(r) from hub radius to blade tip."""
-    r_tip = 0.5 * float(prop_cfg.diameter_m)
-    r_hub = 0.5 * float(prop_cfg.hub_diameter_m)
-    xi = float(np.clip((float(r_m) - r_hub) / max(r_tip - r_hub, 1e-6), 0.0, 1.0))
-    xi_eff = 0.985 * xi
-    c_max = 0.13 * float(prop_cfg.diameter_m)
-    return float(max(0.004, c_max * float(np.sqrt(max(0.0, 1.0 - 0.88 * (2.0 * xi_eff - 1.0) ** 2)))))
-
-
-def propeller_blade_pitch_rad(r_m: float, prop_cfg: PropellerConfig) -> float:
-    """Return constant-pitch aerodynamic blade twist angle beta(r) = arctan(pitch / (2*pi*r))."""
-    return float(np.arctan(float(prop_cfg.pitch_m) / (2.0 * np.pi * max(float(r_m), 1e-4))))
 
 
 def _build_revolved_polydata(

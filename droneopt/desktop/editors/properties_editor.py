@@ -512,6 +512,11 @@ class PropertiesEditor(QFrame):
             self._make_slider("prop_diameter", "Diamètre D", 0.254, 0.10, 0.70, 0.005, "m", decimals=3)
         )
         self.sec_prop.add_widget(self._make_slider("prop_pitch", "Pas p", 0.1524, 0.05, 0.50, 0.005, "m", decimals=3))
+        self.combo_prop_model = QComboBox()
+        self.combo_prop_model.addItem("Disque de Froude", "froude")
+        self.combo_prop_model.addItem("BEMT · polaire analytique", "bemt")
+        self.combo_prop_model.currentIndexChanged.connect(lambda _i: self._on_control_edited())
+        self.sec_prop.add_widget(self.combo_prop_model)
         self.combo_prop_blades = QComboBox()
         self.combo_prop_blades.addItems(["2", "3", "4"])
         self.combo_prop_blades.currentIndexChanged.connect(lambda _i: self._on_control_edited())
@@ -899,6 +904,7 @@ class PropertiesEditor(QFrame):
             self.sec_prop.set_section_enabled(active_mode == "propeller")
             self.sliders["prop_diameter"].set_value_silent(prop.diameter_m)
             self.sliders["prop_pitch"].set_value_silent(prop.pitch_m)
+            self.combo_prop_model.setCurrentIndex(self.combo_prop_model.findData(prop.model))
             self.combo_prop_blades.setCurrentText(str(prop.num_blades))
             self.sliders["prop_hub_diameter"].set_value_silent(prop.hub_diameter_m)
             self.sliders["prop_spinner_length"].set_value_silent(prop.spinner_length_m)
@@ -1520,6 +1526,7 @@ class PropertiesEditor(QFrame):
         diam = float(self.sliders["prop_diameter"].value)
         hub_d = min(float(self.sliders["prop_hub_diameter"].value), 0.45 * diam)
         job.propeller = PropellerConfig(
+            model=self.combo_prop_model.currentData(),
             folding=job.propeller.folding,
             motor_kv_rpm_per_volt=job.propeller.motor_kv_rpm_per_volt,
             enabled=(prop_mode == "propeller"),

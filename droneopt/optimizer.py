@@ -192,6 +192,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
                 gmax=float(np.max(g_row)),
                 error=r["error"],
             )
+            row["propulsion_model"] = r.get("propulsion_model", "")
             history.append(row)
         state["evals"] += len(full)
         return F, G

@@ -2154,8 +2154,11 @@ class PropellerConfig:
     ground_clearance_min_m: float = 0.04
     motor_kv_rpm_per_volt: float | None = None
     folding: bool = False
+    model: Literal["froude", "bemt"] = "froude"
 
     def __post_init__(self) -> None:
+        if self.model not in ("froude", "bemt"):
+            raise ValueError("Modèle hélice inconnu")
         self.enabled = bool(self.enabled)
         self.diameter_m = _require_positive(self.diameter_m, "PropellerConfig.diameter_m")
         self.pitch_m = _require_positive(self.pitch_m, "PropellerConfig.pitch_m")
