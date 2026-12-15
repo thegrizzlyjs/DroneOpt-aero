@@ -490,3 +490,25 @@ def default_standard_binary_dirs(
             seen.add(key)
             deduped.append(entry)
     return deduped
+
+
+def quick_inventory(timeout_s: float = 0.6) -> dict[str, Probe]:
+    """Probe local executables within a shared time budget, without provisioning."""
+    deadline = time.monotonic() + timeout_s
+    dirs = environment_dirs() + [Path(d) for d in os.get_exec_path() if Path(d).is_absolute()]
+    dirs.extend(installed_dirs())
+    results = {}
+    for solver, name in SOLVERS.items():
+        results[solver] = Probe(solver, error="Absent ou non vérifié")
+        for directory in dirs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            exe = directory / (name + (".exe" if os.name == "nt" else ""))
+            if exe.is_file():
+                flag = "--help" if solver == "SU2" else "-help"
+                probe = _parse(solver, str(exe), _command([str(exe), flag], min(remaining, timeout_s / 2)), "natif")
+                if probe.ready:
+                    results[solver] = probe
+                    break
+    return results

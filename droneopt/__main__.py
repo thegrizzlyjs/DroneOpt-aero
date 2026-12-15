@@ -1,6 +1,9 @@
-"""Launch the native DroneOpt Studio with python -m droneopt."""
+"""Run the Studio or native diagnostics with python -m droneopt."""
 
-from droneopt.desktop.launcher import main
+import time
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    started = time.perf_counter()
+    from .cli import main
+
+    raise SystemExit(main(started=started))

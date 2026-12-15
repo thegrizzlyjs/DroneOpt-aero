@@ -23,6 +23,8 @@ from typing import Any, Literal, cast
 import numpy as np
 import pandas as pd
 
+from droneopt.resources import runtime_root
+
 from .aero import isa, profile_cd0
 from .cancellation import checkpoint, stop_flag
 from .cfd_su2_mesh import (
@@ -412,13 +414,10 @@ def compute_rans_boundary_conditions(cfg: CFDConfig, ref_chord_m: float) -> Boun
 
 def resolve_resource_path(relative_path: Path | str) -> Path:
     """Resolve an asset or resource path in source checkouts or PyInstaller frozen bundles."""
+    from .resources import get_resource_path
+
     rel = Path(relative_path)
-    if rel.is_absolute():
-        return rel
-    meipass = getattr(sys, "_MEIPASS", None)
-    if getattr(sys, "frozen", False) and meipass:
-        return Path(str(meipass)) / rel
-    return Path(__file__).resolve().parents[1] / rel
+    return rel if rel.is_absolute() else get_resource_path(rel)
 
 
 def _find_in_standard_dirs(
@@ -2029,7 +2028,7 @@ def launch_cfd_case(
         },
     )
 
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = runtime_root()
     env = dict(
         os.environ,
         OMP_NUM_THREADS="1",

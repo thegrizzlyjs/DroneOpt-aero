@@ -42,3 +42,10 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["droneopt*"]
+
+[project.scripts]
+droneopt = "droneopt.cli:main"
+
+[tool.setuptools.data-files]
+"share/droneopt" = ["config_materiel.json"]
+"share/droneopt/data" = ["data/sample_cfd_result.vtu"]

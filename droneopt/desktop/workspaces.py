@@ -75,6 +75,7 @@ from droneopt.desktop.workspace_state import (
 )
 from droneopt.io.datasheet_importer import import_datasheet
 from droneopt.presets import CIVIL_PRESETS
+from droneopt.resources import runtime_root
 from droneopt.selection import rank_pareto_with_cfd
 from droneopt.service import (
     DEFAULT_MIN_TE_THICKNESS,
@@ -2944,7 +2945,7 @@ class StudioWorkspaceManager(QWidget):
         log_path = run_dir / "log.txt"
         log_file = log_path.open("w", encoding="utf-8")
         try:
-            project_root = Path(__file__).resolve().parents[2]
+            project_root = runtime_root()
             proc = subprocess.Popen(
                 [sys.executable, "-m", "droneopt.run", str(job_json.resolve()), str(run_dir.resolve())],
                 cwd=str(project_root),

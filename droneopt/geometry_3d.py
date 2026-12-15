@@ -23,6 +23,8 @@ import aerosandbox as asb
 import numpy as np
 import pyvista as pv
 
+from droneopt.resources import runtime_root
+
 from .bemt import propeller_blade_chord as propeller_blade_chord
 from .bemt import propeller_blade_pitch_rad as propeller_blade_pitch_rad
 from .cancellation import checkpoint
@@ -149,7 +151,7 @@ def _wing_design_to_dict(wing_design: WingDesign) -> dict[str, Any]:
 
 def _run_gmsh_subprocess_job(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute a Gmsh/OCC job inside an isolated child process on its main thread."""
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = runtime_root()
     env = dict(os.environ)
     env["PYVISTA_OFF_SCREEN"] = "true"
     env["VTK_SILENT_OUTPUT"] = "1"
@@ -5050,7 +5052,7 @@ def launch_native_cfd_viewer(
     if not show_volume_slice:
         cmd.append("--no-slice")
 
-    project_root = Path(__file__).resolve().parents[1]
+    project_root = runtime_root()
     env = dict(os.environ, PYVISTA_OFF_SCREEN="false")
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{project_root}{os.pathsep}{existing_pp}" if existing_pp else str(project_root)
