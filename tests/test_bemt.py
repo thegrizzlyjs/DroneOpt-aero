@@ -37,3 +37,14 @@ def test_bemt_legacy_and_roundtrip():
     assert second["valid"] and second["propulsion_model"] == "bemt"
     assert 0 < second["eta_prop"] < 1 and second["eta_prop"] != first["eta_prop"]
     assert second["vmax_ms"] != first["vmax_ms"]
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_bemt_endurance_envelope():
+    """The endurance search can cross invalid tip speeds without invalid arithmetic."""
+    job = endurance_twin_boom()
+    job.propeller.model = "bemt"
+    job.mission.endurance_speed_mode = "optimal"
+    result = evaluate_design(job.start(), job)
+    assert result["valid"], result["error"]
+    assert result["v_endurance_ms"] >= job.constraints.stall_margin * result["vstall_ms"]

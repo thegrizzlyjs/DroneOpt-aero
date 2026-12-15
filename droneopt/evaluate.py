@@ -223,7 +223,27 @@ def min_power_speed(design: dict[str, Any], job: JobConfig) -> float:
 
     from scipy.optimize import minimize_scalar
 
-    result = minimize_scalar(total_cost, bounds=(lower, upper), method="bounded")
+    if prop_cfg is not None and prop_cfg.model == "bemt":
+        # Bracket a feasible minimum before interpolation. Infinite power outside
+        # the tabulated branch would otherwise contaminate parabolic steps.
+        grid = np.unique(np.append(np.linspace(lower, upper, 33), np.clip(mission.v_cruise, lower, upper)))
+        costs = np.array([total_cost(float(v)) for v in grid])
+        if not np.any(np.isfinite(costs)):
+            raise DroneOptPhysicsError("Aucune vitesse d’endurance dans le domaine BEMT")
+        best = int(np.argmin(costs))
+        lower = float(grid[max(0, best - 1)])
+        upper = float(grid[min(len(grid) - 1, best + 1)])
+
+        def bounded_cost(speed: float) -> float:
+            """Return electrical power in W or a finite out-of-envelope penalty."""
+            cost = total_cost(speed)
+            return cost if np.isfinite(cost) else 1e6 * float(costs[best])
+
+        result = minimize_scalar(bounded_cost, bounds=(lower, upper), method="bounded")
+        if result.fun >= costs[best]:
+            return float(grid[best])
+    else:
+        result = minimize_scalar(total_cost, bounds=(lower, upper), method="bounded")
     if not result.success or not np.isfinite(result.fun):
         raise RuntimeError(f"Minimum-power speed search failed: {result.message}")
     speed = float(result.x)
