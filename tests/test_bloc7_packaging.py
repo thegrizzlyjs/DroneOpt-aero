@@ -41,7 +41,7 @@ def test_standard_binary_dirs_and_cross_platform_discovery(tmp_path: Path) -> No
         env={
             "ProgramFiles": "C:/Program Files",
             "ProgramFiles(x86)": "C:/Program Files (x86)",
-            "LOCALAPPDATA": "C:/Users/Pilot/AppData/Local",
+            "LOCALAPPDATA": "C:/Sandbox/AppData/Local",
             "SU2_RUN": "D:/Tools/SU2/bin",
         },
     )
@@ -180,13 +180,14 @@ def test_droneopt_spec_validity_and_frozen_resource_path(
 ) -> None:
     """Valide droneopt.spec (AST + bibliothèques Qt6/VTK/OpenCASCADE) et resolve_resource_path."""
     root = Path(__file__).resolve().parents[1]
-    spec_path = root / "droneopt.spec"
+    spec_path = root / "packaging" / "droneopt.spec"
     assert spec_path.exists()
 
     spec_src = spec_path.read_text(encoding="utf-8")
     tree = ast.parse(spec_src)
     assert tree is not None
 
+    spec_src += (root / "packaging/hooks/hook-droneopt.py").read_text(encoding="utf-8")
     for expected_token in (
         "run_desktop.py",
         "PySide6",
@@ -202,8 +203,8 @@ def test_droneopt_spec_validity_and_frozen_resource_path(
         "Analysis",
         "PYZ",
         "EXE",
-        "COLLECT",
-        "BUNDLE",
+        "console=False",
+        "upx=False",
     ):
         assert expected_token in spec_src, f"Symbole ou dépendance manquant dans droneopt.spec : {expected_token}"
 
@@ -226,7 +227,7 @@ def test_repository_wide_pathlib_compliance() -> None:
     targets = (
         sorted((root / "droneopt").rglob("*.py"))
         + sorted((root / "tests").rglob("*.py"))
-        + [root / "run_desktop.py", root / "droneopt.spec"]
+        + [root / "run_desktop.py", root / "packaging" / "droneopt.spec"]
     )
     for py_path in targets:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
