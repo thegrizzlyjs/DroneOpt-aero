@@ -2955,9 +2955,15 @@ def validate_mesh(mesh: pv.PolyData) -> dict[str, Any]:
             dtype=float,
         )
         min_cell_area = float(np.min(areas)) if areas.size > 0 else 0.0
-        conn = mesh.connectivity()
-        region_ids = np.asarray(conn["RegionId"], dtype=np.int64)
-        n_connected_components = int(np.max(region_ids)) + 1 if region_ids.size > 0 else 0
+        # Avoid materializing VTK implicit RegionId arrays in the frozen runtime.
+        from vtkmodules.vtkFiltersCore import vtkPolyDataConnectivityFilter
+
+        regions = vtkPolyDataConnectivityFilter()
+        regions.SetInputData(mesh)
+        regions.SetExtractionModeToAllRegions()
+        regions.ColorRegionsOff()
+        regions.Update()
+        n_connected_components = int(regions.GetNumberOfExtractedRegions())
     else:
         min_cell_area = 0.0
         n_connected_components = 0

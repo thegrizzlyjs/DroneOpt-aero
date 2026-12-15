@@ -76,7 +76,7 @@ def main() -> None:
     build.mkdir(exist_ok=True)
     dist = ROOT / "dist"
     with tempfile.TemporaryDirectory(prefix="onefile-", dir=build) as temp:
-        stage = Path(temp) / "dist"
+        stage = build / "candidate"
         subprocess.run(
             [
                 sys.executable,
@@ -93,13 +93,14 @@ def main() -> None:
             check=True,
         )
         binary = stage / NAME
+        manifest = checksum(binary)
+        (stage / "SHA256SUMS.txt").write_text(manifest, encoding="utf-8", newline="\n")
+        print(f"{binary.stat().st_size} bytes\n{manifest}", end="", flush=True)
         if args.verify:
             verify(binary)
-        manifest = checksum(binary)
         dist.mkdir(exist_ok=True)
         binary.replace(dist / NAME)
-        (dist / "SHA256SUMS.txt").write_text(manifest, encoding="utf-8", newline="\n")
-        print(f"{(dist / NAME).stat().st_size} bytes\n{manifest}", end="")
+        (stage / "SHA256SUMS.txt").replace(dist / "SHA256SUMS.txt")
 
 
 if __name__ == "__main__":

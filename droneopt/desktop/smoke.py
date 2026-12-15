@@ -8,9 +8,14 @@ from PySide6.QtWidgets import QApplication
 from .workspaces import WorkspaceTopBar
 
 
+def create_application() -> QApplication:
+    """Start an isolated Qt application for a command-line check."""
+    return QApplication([])
+
+
 def check_runtime() -> None:
     """Load Qt icons, Gmsh, VTK and an AeroSandbox airfoil without a display."""
-    app = QApplication([])
+    app = create_application()
     bar = WorkspaceTopBar()
     gmsh.initialize([])
     gmsh.finalize()

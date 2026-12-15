@@ -71,12 +71,11 @@ def run(started: float) -> int:
                 mesh = pv.read(path)
                 _require(mesh.n_cells > 0 and mesh.n_open_edges == 0 and mesh.volume > 0, "Maillage STL invalide")
             with _step("Studio et quatre profils"):
-                from PySide6.QtWidgets import QApplication
-
+                from .desktop.smoke import create_application
                 from .desktop.workspaces import StudioWorkspaceManager
                 from .solvers_manager import quick_inventory
 
-                app = QApplication([])
+                app = create_application()
                 window = StudioWorkspaceManager(
                     job=job, state_path=Path(tmp) / "state.json", auto_persist_state=False, auto_eval_vlm_on_start=False
                 )
@@ -113,6 +112,7 @@ def run(started: float) -> int:
         ArithmeticError,
         KeyError,
         TypeError,
+        NameError,
         AttributeError,
         AssertionError,
     ) as exc:
