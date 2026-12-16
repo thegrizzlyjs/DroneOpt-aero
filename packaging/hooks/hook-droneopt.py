@@ -4,7 +4,7 @@ from importlib.metadata import distributions
 from pathlib import Path
 
 from PyInstaller.config import CONF
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
 
 def _font_cache() -> Path:
@@ -38,6 +38,14 @@ for package in ("moocore", "pymoo"):
 for package in ("droneopt", "moocore", "aerosandbox", "qtawesome", "pyvista"):
     datas.extend(collect_data_files(package, excludes=["**/tests/**", "**/__pycache__/**"]))
 datas.extend(collect_data_files("casadi", includes=["include/licenses/**"]))
+# CasADi loads its spline interpolator and linear solvers at runtime.
+binaries = []
+for plugin in ("interpolant_bspline", "interpolant_linear", "linsol_lsqr"):
+    patterns = [f"*casadi_{plugin}*.{ext}" for ext in ("dll", "dylib", "so", "so.*")]
+    libraries = collect_dynamic_libs("casadi", search_patterns=patterns)
+    if not libraries:
+        raise FileNotFoundError(f"CasADi plugin missing: {plugin}")
+    binaries.extend(libraries)
 hiddenimports = (
     collect_submodules("droneopt")
     + collect_submodules("pymoo")

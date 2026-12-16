@@ -74,7 +74,8 @@ def verify(binary: Path) -> None:
         with (work / "run/history.csv").open(encoding="utf-8-sig") as stream:
             rows = list(csv.DictReader(stream))
         if len(rows) != 8 or not any(row["valid"] == "True" for row in rows):
-            raise RuntimeError("Échec du processus NSGA-II autonome")
+            error = next((row["error"] for row in rows if row.get("error")), "aucun candidat valide")
+            raise RuntimeError(f"Échec du processus NSGA-II autonome ({len(rows)} lignes) {error}")
         print("NSGA-II OK · 8 candidats")
         if failures:
             raise RuntimeError(", ".join(failures))
