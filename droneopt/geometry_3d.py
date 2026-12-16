@@ -111,17 +111,20 @@ def _finalize_gmsh_at_exit() -> None:
 
 @contextmanager
 def _gmsh_session(model_name: str) -> Iterator[Any]:
-    """Serialize access to a persistent Gmsh runtime without repeated finalize/re-init cycles."""
+    """Serialize access to an isolated Gmsh runtime without leaking stale options or state."""
     global _GMSH_ATEXIT_REGISTERED
     with _GMSH_LOCK:
         import gmsh
 
-        if not gmsh.isInitialized():
+        was_initialized = bool(gmsh.isInitialized())
+        if not was_initialized:
             gmsh.initialize(interruptible=False)
             if not _GMSH_ATEXIT_REGISTERED:
                 atexit.register(_finalize_gmsh_at_exit)
                 _GMSH_ATEXIT_REGISTERED = True
 
+        if hasattr(gmsh.option, "restoreDefaults"):
+            gmsh.option.restoreDefaults()
         for opt_name, opt_val in _GMSH_DEFAULT_OPTIONS.items():
             gmsh.option.setNumber(opt_name, opt_val)
         gmsh.model.add(model_name)
@@ -132,6 +135,12 @@ def _gmsh_session(model_name: str) -> Iterator[Any]:
                 gmsh.model.remove()
             except (RuntimeError, OSError):
                 pass
+            if not was_initialized and _is_main_thread():
+                try:
+                    if gmsh.isInitialized():
+                        gmsh.finalize()
+                except (RuntimeError, OSError):
+                    pass
 
 
 def _is_main_thread() -> bool:

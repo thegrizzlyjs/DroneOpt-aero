@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import stat
 import sys
 from pathlib import Path
@@ -83,10 +84,20 @@ def _write_minimal_su2_with_markers(path: Path, markers: dict[str, int]) -> None
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_executable_py(path: Path, body: str) -> None:
+def _write_executable_py(path: Path, body: str) -> Path:
     """Write an executable Python CLI shim for mock mpirun / SU2_CFD tests."""
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    if os.name == "nt":
+        script_py = path.with_name(f"{path.name}_impl.py")
+        script_py.write_text(body, encoding="utf-8", newline="\n")
+        wrapper = path.with_name(f"{path.name}.cmd")
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script_py}" %*\r\n',
+            encoding="utf-8",
+        )
+        return wrapper
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8", newline="\n")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
 
 
 def test_su2_config_propeller_populates_takeoff_and_cruise_slots_and_omits_low_mach_prec() -> None:
@@ -306,10 +317,8 @@ def test_mpi_rank_capping_and_native_worker_serial_fallback(tmp_path: Path, monk
 
     bin_dir = tmp_path / "mpi_mock_bin"
     bin_dir.mkdir()
-    mpirun_shim = bin_dir / "mpirun"
-    su2_shim = bin_dir / "SU2_CFD"
-    _write_executable_py(
-        mpirun_shim,
+    mpirun_shim = _write_executable_py(
+        bin_dir / "mpirun",
         """import sys
 print('[host:99] Signal: Segmentation fault: 11 (11)', file=sys.stderr)
 print('[host:99] [1] libpmix.2.dylib _iofdeliver', file=sys.stderr)
@@ -317,8 +326,8 @@ print('prterun noticed that process rank 1 exited on signal 11', file=sys.stderr
 sys.exit(139)
 """,
     )
-    _write_executable_py(
-        su2_shim,
+    su2_shim = _write_executable_py(
+        bin_dir / "SU2_CFD",
         """import json
 from pathlib import Path
 Path('results').mkdir(parents=True, exist_ok=True)

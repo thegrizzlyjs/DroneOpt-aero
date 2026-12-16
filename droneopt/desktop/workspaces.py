@@ -1586,6 +1586,8 @@ class CfdBatchDrawer(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("CfdBatchDrawer")
+        self.setMinimumWidth(200)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setStyleSheet("QFrame#CfdBatchDrawer { background-color: #2A2A2A; border-top: 1px solid #222222; }")
         self._rows_data: list[dict[str, Any]] = []
         root = QVBoxLayout(self)
@@ -1810,6 +1812,8 @@ class StudioWorkspaceManager(QWidget):
         self.center_splitter = QSplitter(Qt.Orientation.Vertical, self.main_splitter)
         self.center_splitter.setObjectName("WorkspaceCenterSplitter")
         self.center_splitter.setHandleWidth(2)
+        self.center_splitter.setMinimumWidth(200)
+        self.center_splitter.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
 
         if viewport is not None:
             self.viewport_studio: Any = viewport
@@ -1823,6 +1827,8 @@ class StudioWorkspaceManager(QWidget):
 
         self.cfd_drawer = CfdBatchDrawer()
         self.cfd_drawer_host = DetachablePanelHost("Audit CFD Top N", self.cfd_drawer, parent=self.center_splitter)
+        self.cfd_drawer_host.setMinimumWidth(200)
+        self.cfd_drawer_host.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.cfd_drawer_host.hide()
         self.center_splitter.addWidget(self.cfd_drawer_host)
         self.center_splitter.setStretchFactor(0, 4)

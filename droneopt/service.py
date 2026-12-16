@@ -306,13 +306,20 @@ def read_history_csv(
 ) -> pd.DataFrame:
     """Read an optimization history CSV safely without mmap or mixed-type warnings."""
     csv_path = Path(path)
-    with csv_path.open("rb") as fh:
-        return pd.read_csv(
-            fh,
-            usecols=usecols,
-            low_memory=False,
-            memory_map=False,
-        )
+    for attempt in range(25):
+        try:
+            with csv_path.open("rb") as fh:
+                return pd.read_csv(
+                    fh,
+                    usecols=usecols,
+                    low_memory=False,
+                    memory_map=False,
+                )
+        except PermissionError:
+            if attempt == 24:
+                raise
+            time.sleep(0.01)
+    raise RuntimeError(f"Impossible de lire {csv_path}")
 
 
 def read_run_log_tail(run_dir: Path, max_chars: int = 1500) -> str:

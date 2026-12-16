@@ -65,7 +65,8 @@ def test_project_tab_propeller_toggle(qtbot) -> None:
     tab.slider_prop_diam.setValue(305)
     QApplication.processEvents()
     assert tab.job_config.propeller.diameter_m == pytest.approx(0.305, abs=1e-3)
-    assert tab.last_rebuild_ms < 150.0
+    rebuild_budget_ms = 400.0 if (sys.gettrace() is not None or os.environ.get("COV_CORE_SOURCE")) else 150.0
+    assert tab.last_rebuild_ms < rebuild_budget_ms
 
 
 def test_optimizer_tab_controls(qtbot, tmp_path: Path) -> None:

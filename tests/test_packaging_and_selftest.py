@@ -34,7 +34,15 @@ def test_resources(tmp_path, monkeypatch):
 def test_selftest_offscreen(tmp_path):
     """Exercise all checks in a fresh interpreter, without external provisioning."""
     env = {**os.environ, "TMPDIR": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path)}
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+    for key in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "QT_QPA_PLATFORM",
+        "COV_CORE_SOURCE",
+        "COV_CORE_CONFIG",
+        "COV_CORE_DATAFILE",
+        "COVERAGE_PROCESS_START",
+    ):
         env.pop(key, None)
     for flag in ("--version", "--self-test"):
         result = subprocess.run(
