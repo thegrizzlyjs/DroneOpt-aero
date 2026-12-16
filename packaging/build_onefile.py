@@ -49,13 +49,14 @@ def verify(binary: Path) -> None:
 
         def run(*args: str) -> str:
             """Capture CLI output and propagate the executable's exit status."""
-            start = time.perf_counter()
+            start = time.perf_counter_ns()
+            env["DRONEOPT_LAUNCH_NS"] = str(start)
             result = subprocess.run(
                 [binary, *args], cwd=work, env=env, capture_output=True, timeout=240, encoding="utf-8", errors="replace"
             )
             print(result.stdout, flush=True)
             print(result.stderr, file=sys.stderr, flush=True)
-            print(f"{args[0]} wall {time.perf_counter() - start:.3f} s", flush=True)
+            print(f"{args[0]} wall {(time.perf_counter_ns() - start) / 1e9:.3f} s", flush=True)
             if result.returncode:
                 failures.append(f"{args[0]} (code {result.returncode})")
             return result.stdout.strip()

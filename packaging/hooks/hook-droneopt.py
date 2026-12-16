@@ -1,5 +1,8 @@
 """Bundle Studio data, dynamically imported modules and portable fonts."""
 
+import os
+import subprocess
+import sys
 from importlib.metadata import distributions
 from pathlib import Path
 
@@ -33,6 +36,14 @@ datas = [
     (str(root / "packaging/licenses"), "licenses"),
     (str(root / "THIRD_PARTY_NOTICES.md"), "."),
 ]
+if sys.platform == "darwin":
+    manifest = Path(CONF["workpath"]) / "native-check.txt"
+    subprocess.run(
+        [sys.executable, str(root / "packaging/native_manifest.py"), str(manifest)],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYVISTA_OFF_SCREEN": "true"},
+        check=True,
+    )
+    datas.append((str(manifest), "."))
 for package in ("moocore", "pymoo"):
     datas.extend(copy_metadata(package))
 for package in ("droneopt", "moocore", "aerosandbox", "qtawesome", "pyvista"):
@@ -48,9 +59,11 @@ for plugin in ("interpolant_bspline", "interpolant_linear", "linsol_lsqr"):
     binaries.extend(libraries)
 hiddenimports = (
     collect_submodules("droneopt")
-    + collect_submodules("pymoo")
+    + collect_submodules("pymoo", filter=lambda name: not name.startswith(("pymoo.gradient.toolbox", "pymoo.tests")))
     + [
-        "vtkmodules.all",
+        "vtkmodules.vtkRenderingOpenGL2",
+        "vtkmodules.vtkInteractionStyle",
+        "vtkmodules.vtkRenderingFreeType",
         "gmsh",
         "pyvistaqt",
         "PySide6.QtOpenGLWidgets",

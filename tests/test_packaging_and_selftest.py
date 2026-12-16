@@ -99,3 +99,27 @@ def test_verification_rejects_timeout_and_cleans_workspace(monkeypatch, tmp_path
     with pytest.raises(RuntimeError, match="--self-test"):
         build["verify"](tmp_path / "binary")
     assert len(workspaces) == 3 and not workspaces[0].exists()
+
+
+@pytest.mark.parametrize("module", ["droneopt.desktop", "droneopt.desktop.smoke", "droneopt.geometry_3d"])
+def test_deferred_rendering_imports(module):
+    """Importing non-rendering entry points must not load a renderer or mesher."""
+    command = f"""
+import importlib, sys
+importlib.import_module({module!r})
+loaded = set(sys.modules) & {{"gmsh", "pyvista", "vtkmodules", "pyvistaqt", "droneopt.cfd_runner"}}
+assert not loaded, loaded
+"""
+    subprocess.run([sys.executable, "-c", command], cwd=ROOT, check=True, timeout=60)
+
+
+def test_native_manifest_cannot_escape_bundle(tmp_path, monkeypatch):
+    """No entry outside the application may be opened by the native loader."""
+    from droneopt import native_check
+
+    (tmp_path / "native-check.txt").write_text("../outside.so\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(ValueError, match="Invalid extension"):
+        native_check.check_group(0)

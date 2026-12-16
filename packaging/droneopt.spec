@@ -8,7 +8,10 @@ a = Analysis(
     [str(root / "run_desktop.py")],
     pathex=[str(root)],
     hookspath=[str(root / "packaging/hooks")],
-    excludes=["mypy", "pyarrow", "tkinter", "PyQt5", "PyQt6", "matplotlib.tests",
+    excludes=["mypy", "vtkmodules.vtkAcceleratorsVTKmCore",
+              "vtkmodules.vtkAcceleratorsVTKmDataModel", "vtkmodules.vtkAcceleratorsVTKmFilters",
+              "vtkmodules.vtkIOImport", "vtkmodules.vtkIOExportPDF", "vtkmodules.vtkIOExportGL2PS",
+              "pyarrow", "tkinter", "PyQt5", "PyQt6", "matplotlib.tests",
               "scipy.tests", "IPython", "notebook", "pytest", "stpyvista", "bokeh", "streamlit"],
 )
 exe = EXE(

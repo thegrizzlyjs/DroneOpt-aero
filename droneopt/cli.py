@@ -32,6 +32,13 @@ def main(argv: list[str] | None = None, *, started: float | None = None) -> int:
     """Dispatch CLI arguments without importing Qt for version and worker commands."""
     start = started if started is not None else time.perf_counter()
     args = sys.argv[1:] if argv is None else argv
+    if sys.platform == "darwin" and getattr(sys, "frozen", False) and args[:1] == ["--native-check"]:
+        from .native_check import check_group
+
+        if len(args) != 2 or not args[1].isdecimal():
+            return 2
+        check_group(int(args[1]))
+        return 0
     if getattr(sys, "frozen", False) and os.environ.get("MPLCONFIGDIR"):
         # PyInstaller isolates the font cache in a fresh directory at every launch.
         for cache in Path(getattr(sys, "_MEIPASS", "")).glob("fontlist-v*.json"):
@@ -65,6 +72,15 @@ def main(argv: list[str] | None = None, *, started: float | None = None) -> int:
         sys.argv = args[1:]
         runpy.run_module(args[1], run_name="__main__")
         return 0
-    from .desktop.launcher import main as launch
+    from .native_check import NativeCheckError, check_macos_libraries
+
+    try:
+        with check_macos_libraries():
+            from .desktop.launcher import main as launch
+    except NativeCheckError as exc:
+        # The GUI can still load libraries normally on constrained systems.
+        if sys.stderr is not None:
+            print(exc, file=sys.stderr)
+        from .desktop.launcher import main as launch
 
     return launch([sys.argv[0], *args])
