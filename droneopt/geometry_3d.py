@@ -163,7 +163,7 @@ def _generate_3d_tetrahedral_mesh_with_fallback(
         if pair not in candidates:
             candidates.append(pair)
 
-    last_exc: Exception | None = None
+    last_exc: RuntimeError | ValueError | OSError | None = None
     for idx, (algo_2d, algo_3d) in enumerate(candidates):
         if idx > 0:
             gmsh_mod.model.mesh.clear()
@@ -172,7 +172,7 @@ def _generate_3d_tetrahedral_mesh_with_fallback(
         gmsh_mod.option.setNumber("Mesh.Algorithm3D", int(algo_3d))
         try:
             gmsh_mod.model.mesh.generate(3)
-        except Exception as exc:
+        except (RuntimeError, ValueError, OSError) as exc:
             last_exc = exc
             continue
         _types, elem_tags, _nodes = gmsh_mod.model.mesh.getElements(3)
