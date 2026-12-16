@@ -1,11 +1,6 @@
 """Frozen Studio startup check for native libraries and packaged assets."""
 
-import aerosandbox
-import gmsh
-import pyvista
 from PySide6.QtWidgets import QApplication
-
-from .workspaces import WorkspaceTopBar
 
 
 def create_application() -> QApplication:
@@ -15,6 +10,12 @@ def create_application() -> QApplication:
 
 def check_runtime() -> None:
     """Load Qt icons, Gmsh, VTK and an AeroSandbox airfoil without a display."""
+    import aerosandbox
+    import gmsh
+    import pyvista
+
+    from .workspaces import WorkspaceTopBar
+
     app = create_application()
     bar = WorkspaceTopBar()
     gmsh.initialize([])

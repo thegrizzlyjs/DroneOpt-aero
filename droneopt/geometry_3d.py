@@ -17,11 +17,10 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 import aerosandbox as asb
 import numpy as np
-import pyvista as pv
 
 from droneopt.resources import runtime_root
 
@@ -52,11 +51,16 @@ from .geometry import (
     twin_fin_sections,
 )
 
-_TData = TypeVar("_TData", bound=pv.DataSet)
+if TYPE_CHECKING:
+    import pyvista as pv
+
+_TData = TypeVar("_TData", bound="pv.DataSet")
 
 
 def _read_polydata_clean(path: str | Path, tolerance: float = 1e-7) -> pv.PolyData:
     """Read a surface mesh file (e.g. STL) as a cleaned PyVista PolyData."""
+    import pyvista as pv
+
     raw = pv.read(str(path))
     poly = raw if isinstance(raw, pv.PolyData) else raw.extract_surface(algorithm="dataset_surface")
     cleaned = poly.clean(tolerance=tolerance, absolute=True)
@@ -666,6 +670,8 @@ def configure_headless_vtk(
     interactive: bool = False,
 ) -> dict[str, Any]:
     """Configure VTK and PyVista environment variables for GPU or headless rendering."""
+    import pyvista as pv
+
     os.environ.setdefault("VTK_SILENT_OUTPUT", "1")
     try:
         import vtk
@@ -1277,6 +1283,8 @@ def build_fins_preview_mesh(
     n_airfoil_points: int = 24,
 ) -> pv.PolyData:
     """Loft both preview surfaces using the same placement as the fused solid."""
+    import pyvista as pv
+
     coords = airfoil_coordinates(design.camber, design.reflex, thickness_ratio, n=n_airfoil_points)
     profile = np.asarray(enforce_minimum_te_thickness(asb.Airfoil(name="custom", coordinates=coords)).coordinates)
     fin_xy = np.asarray(enforce_minimum_te_thickness(asb.Airfoil(name=fins.airfoil_name.lower())).coordinates)
@@ -1682,6 +1690,8 @@ def build_single_fin_mesh(
     mesh_size_max: float = 0.025,
 ) -> pv.PolyData:
     """Build a standalone watertight PolyData surface mesh for a single vertical fin anchored into the wing."""
+    import pyvista as pv
+
     fin_cfg = _resolve_fin_config(fin_config)
     if fin_cfg is None:
         raise ValueError("fin_config ne peut pas être None.")
@@ -1813,6 +1823,8 @@ def build_airplane_3d_with_fins(
     binary: bool = True,
 ) -> pv.PolyData:
     """Build a watertight 3D fused surface mesh (wing, winglets, fins, tail, jet nacelle) and save STL."""
+    import pyvista as pv
+
     fin_cfg = _extract_fins_from_design(wing_geom, fin_config)
     tail_cfg = _extract_tail_from_design(wing_geom, tail)
     jet_cfg = _extract_jet_from_design(wing_geom, jet)
@@ -1972,6 +1984,8 @@ def _build_revolved_polydata(
     n_theta: int = 36,
 ) -> pv.PolyData:
     """Build a watertight 2-manifold closed surface-of-revolution PolyData around axis y=0, z=z_center."""
+    import pyvista as pv
+
     xs_arr = np.asarray(xs, dtype=float)
     rs_arr = np.asarray(rs, dtype=float)
     if len(xs_arr) < 2 or len(xs_arr) != len(rs_arr):
@@ -2047,6 +2061,8 @@ def build_tail_preview_mesh(
     n_theta: int = 32,
 ) -> pv.PolyData:
     """Build a lightweight watertight 3D PolyData mesh for TailConfig cone or boom-pod geometry."""
+    import pyvista as pv
+
     cfg = _resolve_tail_config(tail_cfg)
     if cfg is None:
         raise ValueError("tail_cfg ne peut pas être None.")
@@ -2063,6 +2079,8 @@ def build_tail_preview_mesh(
 
 def build_afterbody_preview_parts(cfg: TailConfig, x_te_root: float) -> dict[str, pv.PolyData]:
     """Build separate capped preview surfaces for the fairing, booms and empennage."""
+    import pyvista as pv
+
     advanced = cfg.afterbody
     if not cfg.enabled or advanced is None:
         return {}
@@ -2103,6 +2121,8 @@ def build_jet_preview_mesh(
     n_theta: int = 36,
 ) -> pv.PolyData:
     """Build a lightweight watertight 3D PolyData mesh for JetConfig nacelle (intake, nozzle, inner plug)."""
+    import pyvista as pv
+
     cfg = _resolve_jet_config(jet_cfg)
     if cfg is None:
         raise ValueError("jet_cfg ne peut pas être None.")
@@ -2304,6 +2324,8 @@ def build_propeller_3d_assembly(
     binary: bool = True,
 ) -> pv.PolyData:
     """Build a watertight 3D B-Rep mesh (spinner, hub, twisted blades) and optionally save STL."""
+    import pyvista as pv
+
     prop_cfg = _resolve_propeller_config(prop_config)
     if prop_cfg is None:
         raise ValueError("prop_config ne peut pas être None.")
@@ -2418,6 +2440,8 @@ def build_fast_propeller_preview_mesh(
     n_airfoil_points: int = 10,
 ) -> pv.PolyData:
     """Build a lightweight analytical 3D propeller mesh (< 5 ms) for real-time slider previews."""
+    import pyvista as pv
+
     prop_cfg = _resolve_propeller_config(prop_config)
     if prop_cfg is None:
         raise ValueError("prop_config ne peut pas être None.")
@@ -2520,6 +2544,8 @@ def build_fast_aircraft_preview_mesh(
     n_airfoil_points: int = 24,
 ) -> pv.PolyData:
     """Build an ultra-fast (< 10 ms) 3D PolyData preview of wing, winglets, fins, tail, and propulsion."""
+    import pyvista as pv
+
     wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
         wing_geom,
         mission=mission,
@@ -2812,6 +2838,8 @@ def airplane_to_polydata(
     clean_tolerance: float = 1e-7,
 ) -> pv.PolyData:
     """Extract a 3D surface mesh from an AeroSandbox Airplane and return a cleaned PyVista PolyData."""
+    import pyvista as pv
+
     tol = _validate_finite_non_negative(clean_tolerance, "clean_tolerance")
     points, faces = airplane.mesh_body(thin_wings=False, stack_meshes=True)
 
@@ -2857,6 +2885,8 @@ def build_wing_mesh(
     clean_tolerance: float = 1e-7,
 ) -> pv.PolyData:
     """Build and clean a triangulated PyVista PolyData surface mesh for a wing design or Airplane."""
+    import pyvista as pv
+
     if isinstance(design, pv.PolyData):
         return design.copy(deep=True)
     if isinstance(design, asb.Airplane):
@@ -2936,6 +2966,8 @@ def _referenced_point_indices(mesh: pv.PolyData) -> np.ndarray:
 
 def validate_mesh(mesh: pv.PolyData) -> dict[str, Any]:
     """Compute topological and geometric quality metrics for a PyVista PolyData surface mesh."""
+    import pyvista as pv
+
     if not isinstance(mesh, pv.PolyData):
         raise ValueError(f"Un maillage pyvista.PolyData est attendu (reçu {type(mesh).__name__}).")
 
@@ -3094,6 +3126,8 @@ def build_3d_plotter(
     cfd_data: CFDFieldDataset | None = None,
 ) -> pv.Plotter:
     """Build a configured off-screen PyVista Plotter with wing mesh, CFD overlays, axes, CG, and NP."""
+    import pyvista as pv
+
     configure_headless_vtk(force_off_screen=True)
     opts = options or Viewer3DOptions()
 
@@ -3422,6 +3456,8 @@ def integrate_surface_forces(
     x_cg_m: float = 0.18,
 ) -> dict[str, float]:
     """Integrate pressure and wall-friction forces over a wing skin PolyData."""
+    import pyvista as pv
+
     if not isinstance(surface_mesh, pv.PolyData) or surface_mesh.n_cells == 0:
         raise ValueError("Un maillage surfacique PolyData non vide est requis pour l'intégration.")
 
@@ -3511,6 +3547,8 @@ def ingest_cfd_vtk(
     n_streamlines: int = 24,
 ) -> CFDFieldDataset:
     """Read a VTK/VTU CFD file or results directory and normalize scalars, vectors, and streamlines."""
+    import pyvista as pv
+
     raw_path = Path(filepath)
     if not raw_path.exists():
         raise FileNotFoundError(f"Fichier CFD introuvable : {raw_path}")
@@ -3693,6 +3731,8 @@ def generate_synthetic_cfd_vtu(
     override_summary: Mapping[str, Any] | None = None,
 ) -> pv.UnstructuredGrid:
     """Generate a lightweight synthetic RANS k-omega SST VTU dataset with skin Cp, friction, and 3D streamlines."""
+    import pyvista as pv
+
     from .aero import isa, profile_cd0
 
     wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
@@ -4363,6 +4403,8 @@ def generate_volume_mesh(
     jet_outlet_marker: str | None = None,
 ) -> Path:
     """Generate a 3D CFD tetrahedral fluid volume mesh (.su2) around a watertight wing STL via Gmsh."""
+    import pyvista as pv
+
     stl = Path(stl_path)
     if not stl.exists():
         raise FileNotFoundError(f"Fichier STL introuvable : {stl}")
@@ -4934,6 +4976,8 @@ def build_native_cfd_plotter(
     window_size: tuple[int, int] = (1280, 800),
 ) -> pv.Plotter:
     """Build a dedicated high-FPS native PyVista Plotter for dense volumetric CFD results."""
+    import pyvista as pv
+
     if scalar_field not in ALLOWED_CFD_SCALARS:
         raise ValueError(f"scalar_field doit appartenir à {ALLOWED_CFD_SCALARS} (reçu {scalar_field!r}).")
     if cmap not in ALLOWED_CFD_CMAPS:

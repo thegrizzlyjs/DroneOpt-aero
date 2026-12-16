@@ -7,10 +7,9 @@ import inspect
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import pyvista as pv
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, Signal
 from PySide6.QtGui import (
     QCloseEvent,
@@ -69,6 +68,9 @@ from droneopt.geometry_3d import (
     propeller_blade_pitch_rad,
 )
 from droneopt.service import build_fast_aircraft_preview_mesh, compute_mass_and_cg
+
+if TYPE_CHECKING:
+    import pyvista as pv
 
 SHADING_MODES: tuple[str, ...] = ("Wireframe", "Solid Clay", "X-Ray", "CFD Physics")
 _SHADING_ALIASES: dict[str, str] = {
@@ -415,6 +417,8 @@ def _naca00xx_xy(airfoil_name: str = "naca0009", n_half: int = 16) -> np.ndarray
 
 def _loft_closed_airfoil_section(pts0: np.ndarray, pts1: np.ndarray) -> pv.PolyData:
     """Build a watertight triangulated loft between two aligned closed airfoil point rings."""
+    import pyvista as pv
+
     n_sec = len(pts0)
     c0 = np.mean(pts0, axis=0, keepdims=True)
     c1 = np.mean(pts1, axis=0, keepdims=True)
@@ -439,6 +443,8 @@ def _revolve_profile_mesh(
     cap_ends: bool = True,
 ) -> pv.PolyData:
     """Build a triangulated body-of-revolution PolyData from axial x and radius samples."""
+    import pyvista as pv
+
     thetas = np.linspace(0.0, 2.0 * math.pi, max(8, int(n_theta)), endpoint=False)
     cos_t = np.cos(thetas)
     sin_t = np.sin(thetas)
@@ -484,6 +490,8 @@ def _build_winglet_preview_mesh(
     dihedral_deg: float,
 ) -> pv.PolyData | None:
     """Build separate watertight left/right winglet PolyData when winglets are enabled."""
+    import pyvista as pv
+
     if winglets is None or not winglets.enabled:
         return None
     half_span = 0.5 * float(pf.span)
@@ -521,6 +529,8 @@ def _build_winglet_preview_mesh(
 
 def _build_tail_preview_mesh(pf: Any, tail: TailConfig | None) -> pv.PolyData | None:
     """Build 3D preview PolyData for TailConfig ('cone' or 'boom_pod'), preferring geometry_3d when merged."""
+    import pyvista as pv
+
     if tail is None or not tail.enabled:
         return None
     ext_fn = getattr(_geometry_3d, "build_tail_preview_mesh", None)
@@ -551,6 +561,8 @@ def _build_propeller_split_meshes(
     tail: TailConfig | None = None,
 ) -> tuple[pv.PolyData | None, pv.PolyData | None]:
     """Build separate (hub_spinner_mesh, blades_mesh) for pusher propeller mounted behind root or tail."""
+    import pyvista as pv
+
     if prop_cfg is None or not prop_cfg.enabled:
         return None, None
     x_anchor = float(pf.x_le[0]) + float(pf.c[0])
@@ -674,6 +686,8 @@ _TOOL_ALIASES: dict[str, str] = {
 
 def _has_3d_volume_cells(dataset: pv.DataSet | None) -> bool:
     """Return True when dataset contains genuine 3D volumetric cells (VTK type >= 10 or 3D structured grid)."""
+    import pyvista as pv
+
     if dataset is None or getattr(dataset, "n_cells", 0) == 0:
         return False
     if isinstance(dataset, (pv.ImageData, pv.RectilinearGrid, pv.StructuredGrid)):
@@ -693,6 +707,8 @@ def _build_preview_flow_volume(
     vlm_spanwise: Mapping[str, Any] | None = None,
 ) -> pv.ImageData:
     """Build a fast 3D aerodynamic preview velocity field around a wing surface for Peigne streamlines."""
+    import pyvista as pv
+
     xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in mesh.bounds)
     span = max(0.4, ymax - ymin)
     chord = max(0.15, xmax - xmin)
@@ -782,6 +798,7 @@ class AerodynamicViewportStudio(QWidget):
         dark_mode: bool = True,
     ) -> None:
         """Build the unified 3D studio viewport, overlays, contextual panels, and shortcut wiring."""
+
         super().__init__(parent)
         self.setObjectName("Viewport3DStudio")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -1072,6 +1089,8 @@ class AerodynamicViewportStudio(QWidget):
 
     def _apply_studio_chrome(self) -> None:
         """Apply Studio viewport gradient (#1D1D1D -> #2B2B2B), grid (#3A3A3A), and 3-point lighting."""
+        import pyvista as pv
+
         if self.plotter is None:
             return
         if self._dark_mode:
@@ -1106,6 +1125,8 @@ class AerodynamicViewportStudio(QWidget):
 
     def _build_internal_structure_meshes(self, design: Any, pf: Any) -> dict[str, pv.PolyData]:
         """Construct X-Ray internal structure meshes: carbon spars, aileron servos, battery, motor."""
+        import pyvista as pv
+
         del design
         y_arr = np.asarray(pf.y, dtype=float)
         x_le_arr = np.asarray(pf.x_le, dtype=float)
@@ -1165,11 +1186,6 @@ class AerodynamicViewportStudio(QWidget):
             "battery": battery_mesh,
             "motor": motor_mesh,
         }
-
-    def _build_internal_spars_polydata(self, design: Any, pf: Any) -> pv.PolyData:
-        """Construct merged internal carbon spars, servos, battery, and propulsion motor polydata."""
-        parts = list(self._build_internal_structure_meshes(design, pf).values())
-        return cast(pv.PolyData, pv.merge(parts, merge_points=False).extract_surface(algorithm="dataset_surface"))
 
     def set_job_config(
         self,
@@ -1357,6 +1373,8 @@ class AerodynamicViewportStudio(QWidget):
         metrics: Mapping[str, Any] | None = None,
         reset_camera: bool = False,
     ) -> None:
+        import pyvista as pv
+
         if self.plotter is None:
             return
         vec = np.asarray(vector, dtype=float)
@@ -1585,6 +1603,8 @@ class AerodynamicViewportStudio(QWidget):
         vlm_panels: Mapping[str, Any] | None = None,
     ) -> None:
         """Apply evaluated VLM telemetry, CG/NP positions, and vortex-lattice mesh overlay."""
+        import pyvista as pv
+
         self._last_vlm_metrics = dict(metrics)
         self._last_vlm_panels = dict(vlm_panels) if vlm_panels is not None else None
         self._preview_flow_volume = None
@@ -1742,6 +1762,8 @@ class AerodynamicViewportStudio(QWidget):
 
     def _build_propulsion_overlays(self, pf: Any, mode: str) -> None:
         """Create display-only propeller disk or civil EDF body marker."""
+        import pyvista as pv
+
         if self.plotter is None:
             return
         if mode == "propeller":
@@ -1785,6 +1807,8 @@ class AerodynamicViewportStudio(QWidget):
 
     def set_import_ghost(self, enabled: bool, payload: object) -> None:
         """Replace only the translucent import actor and leave the primary mesh intact."""
+        import pyvista as pv
+
         if self.plotter is None:
             return
         self._safe_remove_actor("studio_import_ghost")
@@ -1901,6 +1925,8 @@ class AerodynamicViewportStudio(QWidget):
 
     def _render_slice_plane_gizmo(self, axis: str, pos_m: float) -> None:
         """Render a translucent cutting-plane quad and orange border outline at the active slice."""
+        import pyvista as pv
+
         if self.plotter is None:
             return
         self._safe_remove_actor(self.slice_plane_actor)
@@ -2122,6 +2148,8 @@ class AerodynamicViewportStudio(QWidget):
         span_y: float,
     ) -> Any:
         """Render spanwise aerodynamic lift/velocity vector arrows along the Peigne rake when no CFD volume exists."""
+        import pyvista as pv
+
         if self.plotter is None or seed_points.size == 0:
             return None
         self._safe_remove_actor(self.rake_vectors_actor)
@@ -2178,6 +2206,8 @@ class AerodynamicViewportStudio(QWidget):
         visible: bool = True,
     ) -> Any:
         """Render the 3D injection rake (Peigne) and integrate velocity streamlines or VLM vector rake."""
+        import pyvista as pv
+
         if not visible:
             self.clear_streamlines()
             return None
@@ -2734,6 +2764,8 @@ class AerodynamicViewportStudio(QWidget):
 
     def add_ruler_point(self, xyz: tuple[float, float, float]) -> float | None:
         """Register one 3D point for the metric ruler; measure and render segment on 2nd point."""
+        import pyvista as pv
+
         pt = (float(xyz[0]), float(xyz[1]), float(xyz[2]))
         if not all(math.isfinite(v) for v in pt):
             return None
@@ -2777,6 +2809,8 @@ class AerodynamicViewportStudio(QWidget):
         diag: float,
     ) -> pv.PolyData | None:
         """Build perpendicular metric tick marks along the 3D ruler segment [pt1, pt2]."""
+        import pyvista as pv
+
         p1_arr = np.asarray(pt1, dtype=float)
         p2_arr = np.asarray(pt2, dtype=float)
         diff = p2_arr - p1_arr
@@ -2825,6 +2859,8 @@ class AerodynamicViewportStudio(QWidget):
         p2: tuple[float, float, float],
     ) -> float:
         """Compute Euclidean 3D distance in meters between p1 and p2, render graduated 3D ruler actors, and update HUD."""
+        import pyvista as pv
+
         pt1 = (float(p1[0]), float(p1[1]), float(p1[2]))
         pt2 = (float(p2[0]), float(p2[1]), float(p2[2]))
         dist = float(math.dist(pt1, pt2))

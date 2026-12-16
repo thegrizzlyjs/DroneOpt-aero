@@ -605,8 +605,10 @@ class SystemTelemetrySampler:
 
     def _sample_process_tree_win32(self) -> dict[str, Any] | None:
         """Measure Studio + recursive child processes on Windows via Win32 Toolhelp & PSAPI."""
+        if sys.platform != "win32":
+            return None
         try:
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32 = ctypes.windll.kernel32
             snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
             if snap in (0, -1):
                 return None
@@ -644,7 +646,7 @@ class SystemTelemetrySampler:
             child_names: list[str] = []
             k32_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
             if k32_mem is None:
-                k32_mem = ctypes.windll.psapi.GetProcessMemoryInfo  # type: ignore[attr-defined]
+                k32_mem = ctypes.windll.psapi.GetProcessMemoryInfo
 
             for pid in tree_pids:
                 handle = kernel32.OpenProcess(0x1000, False, pid)
@@ -739,7 +741,7 @@ class SystemTelemetrySampler:
                 return None
         elif sys.platform.startswith("win"):
             try:
-                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                kernel32 = ctypes.windll.kernel32
                 idle_ft, kernel_ft, user_ft = _WinFileTime(), _WinFileTime(), _WinFileTime()
                 if kernel32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)):
                     idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
@@ -795,7 +797,7 @@ class SystemTelemetrySampler:
                 return (None, None)
         elif sys.platform.startswith("win"):
             try:
-                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                kernel32 = ctypes.windll.kernel32
                 mem = _WinMemoryStatusEx()
                 mem.dwLength = ctypes.sizeof(mem)
                 if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)) and mem.ullTotalPhys > 0:
@@ -947,14 +949,6 @@ class SystemTelemetrySampler:
             "text": f"{cpu_txt}  {ram_txt}",
             "tooltip": tooltip,
         }
-
-
-_TELEMETRY_SAMPLER = SystemTelemetrySampler()
-
-
-def _read_system_telemetry() -> str:
-    """Read real-time system CPU and RAM usage without blocking the UI thread."""
-    return str(_TELEMETRY_SAMPLER.sample()["text"])
 
 
 class _HostHeaderClickFilter(QObject):

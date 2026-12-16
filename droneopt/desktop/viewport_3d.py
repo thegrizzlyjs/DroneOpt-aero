@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import inspect
 import os
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import numpy as np
-import pyvista as pv
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication, QMouseEvent, QResizeEvent
 from PySide6.QtWidgets import (
@@ -30,17 +28,20 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkPointPicker
 
 from droneopt.geometry_3d import build_propeller_3d_assembly
 from droneopt.service import select_cfd_result_file, select_render_backend
 
 from .theme import get_palette
 
-_TVData = TypeVar("_TVData", bound=pv.DataSet)
+_TVData = TypeVar("_TVData", bound="pv.DataSet")
 
 if TYPE_CHECKING:
+    import pyvista as pv
+
     from droneopt.config import PropellerConfig
+
+    from .offscreen import _HeadlessQtPlotter
 
 ALLOWED_SCALAR_FIELDS: tuple[str, ...] = (
     "Pressure_Coefficient",
@@ -231,6 +232,8 @@ def _streamlines_with_compat(
     max_length: float = 2.0,
 ) -> pv.PolyData:
     """Run PyVista RK45 streamline integration cleanly across PyVista 0.43..0.49+ APIs."""
+    import pyvista as pv
+
     sig_params = inspect.signature(dataset.streamlines_from_source).parameters
     kwargs: dict[str, Any] = {
         "vectors": vectors,
@@ -313,22 +316,6 @@ class _OffscreenInteractorWidget(QFrame):
         super().mousePressEvent(event)
 
 
-class _HeadlessQtPlotter(pv.Plotter):
-    """Offscreen pv.Plotter exposing a live QWidget `.interactor` without OpenGL context crashes."""
-
-    def __init__(
-        self,
-        parent: QWidget,
-        *,
-        viewport: AerodynamicViewport3D,
-        window_size: tuple[int, int] = (960, 640),
-    ) -> None:
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=r"(?s).*xserver.*")
-            super().__init__(off_screen=True, window_size=list(window_size))
-        self.interactor = _OffscreenInteractorWidget(parent, plotter=self, viewport=viewport)
-
-
 class _ProbeClickFilter(QObject):
     """Event filter intercepting non-drag left-clicks on QtInteractor for probe or ruler tools."""
 
@@ -376,6 +363,7 @@ class AerodynamicViewport3D(QWidget):
 
     def __init__(self, parent: QWidget | None = None, *, dark_mode: bool = True) -> None:
         """Initialize the 3D plotter, camera manager, filters state, and OSD overlay."""
+
         super().__init__(parent)
         self.setObjectName("AerodynamicViewport3D")
         self._dark_mode = bool(dark_mode)
@@ -485,6 +473,8 @@ class AerodynamicViewport3D(QWidget):
                 return interactor
             except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, ImportError):
                 self.is_offscreen = True
+
+        from .offscreen import _HeadlessQtPlotter
 
         return _HeadlessQtPlotter(self, viewport=self)
 
@@ -620,6 +610,8 @@ class AerodynamicViewport3D(QWidget):
         auto_percentile: bool = True,
     ) -> dict[str, Any]:
         """Load volumetric/surface SU2 VTU results, prioritizing flow.vtu + surface_flow.vtu."""
+        import pyvista as pv
+
         raw_target = Path(vtu_path)
         if not raw_target.exists():
             raise FileNotFoundError(f"Résultat CFD introuvable : {raw_target}")
@@ -748,6 +740,8 @@ class AerodynamicViewport3D(QWidget):
         reset_camera: bool = True,
     ) -> None:
         """Load an in-memory PyVista dataset into the viewport for quick inspection."""
+        import pyvista as pv
+
         norm = _normalize_aerodynamic_dataset(mesh)
         self._clear_analysis_overlays()
         self.plotter.clear()
@@ -972,6 +966,8 @@ class AerodynamicViewport3D(QWidget):
         glyph_factor: float = 0.015,
     ) -> pv.PolyData | None:
         """Slice the CFD volume along an X/Y/Z (or XYZ) plane and optionally show velocity vectors."""
+        import pyvista as pv
+
         if self.mesh_volume is None or self.plotter is None or self.mesh_volume.n_cells == 0:
             return None
 
@@ -1064,6 +1060,8 @@ class AerodynamicViewport3D(QWidget):
         dataset: pv.DataSet | None = None,
     ) -> pv.PolyData | None:
         """Integrate RK45 streamlines along Velocity from a sphere or upstream injection line."""
+        import pyvista as pv
+
         target_ds = dataset if dataset is not None else self.mesh_volume
         if target_ds is None or self.plotter is None or target_ds.n_cells == 0:
             return None
@@ -1149,6 +1147,8 @@ class AerodynamicViewport3D(QWidget):
 
     def step_particles(self, delta_phase: float | None = None) -> pv.PolyData | None:
         """Advance particle markers one step along active streamlines and re-render."""
+        import pyvista as pv
+
         polylines = self._extract_streamline_polylines()
         if not polylines:
             return None
@@ -1244,6 +1244,8 @@ class AerodynamicViewport3D(QWidget):
         opacity: float = 0.75,
     ) -> pv.PolyData | None:
         """Extract and display a VTK iso-surface (Cp depression lobe or Q-criterion vortex core)."""
+        import pyvista as pv
+
         if self.mesh_volume is None:
             return None
 
@@ -1289,6 +1291,8 @@ class AerodynamicViewport3D(QWidget):
 
     def _evaluate_probe_at_dataset(self, xyz: tuple[float, float, float]) -> dict[str, Any] | None:
         """Sample exact point coordinates, Cp, Mach, Pressure, and Velocity nearest to xyz."""
+        import pyvista as pv
+
         if self.plotter is None:
             return None
         if len(xyz) != 3 or not all(np.isfinite(float(v)) for v in xyz):
@@ -1405,6 +1409,8 @@ class AerodynamicViewport3D(QWidget):
             y_vtk = float(max(0.0, float(h_vtk) - 1.0 - float(y_px) * sy))
 
         try:
+            from vtkmodules.vtkRenderingCore import vtkCellPicker, vtkPointPicker
+
             cell_picker = vtkCellPicker()
             cell_picker.SetTolerance(0.015)
             hit_cell = int(cell_picker.Pick(x_vtk, y_vtk, 0.0, self.plotter.renderer))

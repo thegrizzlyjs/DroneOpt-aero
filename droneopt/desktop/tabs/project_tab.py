@@ -5,10 +5,9 @@ from __future__ import annotations
 import copy
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pyvista as pv
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -43,6 +42,8 @@ from droneopt.service import (
     evaluate_start_design,
 )
 
+if TYPE_CHECKING:
+    pass
 
 class CollapsibleSection(QFrame):
     """Accordion section widget with a toggle header button and collapsible body."""
@@ -491,6 +492,8 @@ class ProjectTab(QWidget):
 
     def _refresh_mass_balance_and_preview(self) -> None:
         """Recompute mass breakdown, static margin, and 3D preview geometry (<50 ms)."""
+        import pyvista as pv
+
         t0 = time.perf_counter()
         x = self._job.start()
         wing_design = decode(x, self._job.param_mode)
