@@ -33,7 +33,13 @@ def test_resources(tmp_path, monkeypatch):
 
 def test_selftest_offscreen(tmp_path):
     """Exercise all checks in a fresh interpreter, without external provisioning."""
-    env = {**os.environ, "TMPDIR": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path)}
+    env = {
+        **os.environ,
+        "TMPDIR": str(tmp_path),
+        "TEMP": str(tmp_path),
+        "TMP": str(tmp_path),
+        "DRONEOPT_SELFTEST_BUDGET_S": os.environ.get("DRONEOPT_SELFTEST_BUDGET_S", "20"),
+    }
     for key in (
         "DISPLAY",
         "WAYLAND_DISPLAY",
