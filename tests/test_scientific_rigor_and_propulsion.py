@@ -607,12 +607,13 @@ def test_vlm_guardrails_and_centered_diff_trim() -> None:
     bad_wing = asb.Wing(
         name="degenerate",
         xsecs=[
-            asb.WingXSec(xyz_le=[0.0, 0.0, 0.0], chord=0.2),
-            asb.WingXSec(xyz_le=[0.0, 0.0, 0.0], chord=0.2),
+            asb.WingXSec(xyz_le=[0.0, 0.0, 0.0], chord=0.2, airfoil=asb.Airfoil("naca0012")),
+            asb.WingXSec(xyz_le=[0.0, 0.0, 0.0], chord=0.2, airfoil=asb.Airfoil("naca0012")),
         ],
     )
-    bad_ap = asb.Airplane(name="bad", wings=[bad_wing])
-    with pytest.raises(ValueError):
+    # Supply references so AeroSandbox need not normalize a zero-span section.
+    bad_ap = asb.Airplane(name="bad", wings=[bad_wing], s_ref=0.2, c_ref=0.2, b_ref=1.0)
+    with pytest.raises(ValueError, match="sections confondues"):
         vlm_trim(bad_ap, Mission(), Resolution(6, 4), CL_req=0.3)
 
     mission = Mission(v_cruise=22.0)

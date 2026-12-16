@@ -261,7 +261,7 @@ def run_job(job: JobConfig, outdir: str | Path) -> None:
             """Update persisted progress after each optimization generation."""
             state["gen"] = algorithm.n_gen
             pop = algorithm.pop
-            feas = int(np.sum(pop.get("feasible"))) if pop.get("feasible") is not None else 0
+            feas = int(np.count_nonzero(pop.get("FEAS")))
             elapsed = time.time() - t_start
             _write_json(
                 progress_path,

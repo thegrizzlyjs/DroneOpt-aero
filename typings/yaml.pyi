@@ -1,0 +1,3 @@
+"""Only the safe, untrusted text loader used by the datasheet importer."""
+
+def safe_load(stream: str) -> object: ...

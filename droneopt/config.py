@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
@@ -94,7 +94,9 @@ class _MappingDataclassMixin(Mapping[str, Any]):
 
     def _field_names(self) -> tuple[str, ...]:
         """Return declared dataclass field names for this instance."""
-        return tuple(f.name for f in fields(self))  # type: ignore[arg-type]
+        if not is_dataclass(self):
+            raise TypeError("Expected a dataclass instance")
+        return tuple(f.name for f in fields(self))
 
     def __getitem__(self, key: str) -> Any:
         if key in self._field_names():

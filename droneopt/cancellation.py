@@ -4,7 +4,8 @@ from collections.abc import Iterator
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from contextvars import ContextVar
-from threading import Event
+from subprocess import Popen
+from threading import Event, Thread
 
 _stop: ContextVar[Event | None] = ContextVar("droneopt_stop", default=None)
 
@@ -30,3 +31,8 @@ def checkpoint() -> None:
 def stop_flag() -> Event | None:
     """Return the active task's flag for asynchronous native process monitoring."""
     return _stop.get()
+
+
+def reap_detached(process: Popen[bytes]) -> None:
+    """Keep a detached process alive until wait() collects its exit status."""
+    Thread(target=process.wait, name=f"wait-{process.pid}", daemon=True).start()

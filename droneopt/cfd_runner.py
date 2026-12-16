@@ -26,18 +26,7 @@ import pandas as pd
 from droneopt.resources import runtime_root
 
 from .aero import isa, profile_cd0
-from .cancellation import checkpoint, stop_flag
-from .cfd_su2_mesh import (
-    build_cfd_su2_volume_mesh,
-    compute_jet_boundary_conditions,
-    list_nonempty_su2_markers,
-)
-from .cfd_su2_mesh import (
-    extract_su2_cfg_markers as extract_su2_cfg_markers,
-)
-from .cfd_su2_mesh import (
-    validate_su2_cfg_markers as validate_su2_cfg_markers,
-)
+from .cancellation import checkpoint, reap_detached, stop_flag
 from .config import (
     FinConfig,
     JetConfig,
@@ -1309,6 +1298,8 @@ def _render_su2_config(
     available_markers: set[str] | frozenset[str] | Sequence[str] | Mapping[str, Any] | None = None,
 ) -> str:
     """Generate SU2 RANS k-omega SST configuration file 0/su2_config.cfg."""
+    from .cfd_su2_mesh import compute_jet_boundary_conditions
+
     _tail_cfg = _resolve_tail_config(tail)
     jet_cfg = _resolve_jet_config(jet)
     prop_cfg = _resolve_propeller_config(propeller)
@@ -1645,6 +1636,8 @@ def prepare_cfd_case(
     generate_su2_mesh: bool = False,
 ) -> Path:
     """Create a complete RANS k-omega SST CFD case directory ready for execution or export."""
+    from .cfd_su2_mesh import build_cfd_su2_volume_mesh, list_nonempty_su2_markers
+
     cfg = config or CFDConfig()
     wing_design, thickness_ratio, resolved_winglets, resolved_dihedral = _normalize_design_inputs(
         design,
@@ -2058,6 +2051,7 @@ def launch_cfd_case(
             stderr=subprocess.STDOUT,
             **_popen_detached_kwargs(),
         )
+    reap_detached(proc)
 
     status_path = case_dir / "cfd_status.json"
     cur_status = json.loads(status_path.read_text(encoding="utf-8"))
@@ -2076,6 +2070,20 @@ def launch_cfd_case(
         "log_path": log_path,
         "status_path": status_path,
     }
+
+
+def extract_su2_cfg_markers(cfg_path: Path | str) -> set[str]:
+    """Read solver markers on demand without initializing the mesher at startup."""
+    from .cfd_su2_mesh import extract_su2_cfg_markers as extract
+
+    return extract(cfg_path)
+
+
+def validate_su2_cfg_markers(cfg_path: Path | str, su2_info: Mapping[str, Any]) -> None:
+    """Check the boundary mapping on demand for the public runner API."""
+    from .cfd_su2_mesh import validate_su2_cfg_markers as validate
+
+    validate(cfg_path, su2_info)
 
 
 def _parse_solver_line(line: str, state: dict[str, Any]) -> None:
@@ -2355,6 +2363,8 @@ def _is_mpi_launcher_startup_crash(log_text: str, last_iter: int) -> bool:
 
 def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_path: Path) -> None:
     """Execute SU2_CFD or simpleFoam asynchronously and stream progress to stdout and cfd_status.json."""
+    from .cfd_su2_mesh import build_cfd_su2_volume_mesh
+
     cfg = meta["config"]
     mode = meta["mode"]
     solver_exe = meta["solver_executable"]
@@ -2504,54 +2514,61 @@ def _run_native_solver_worker(case_dir: Path, meta: Mapping[str, Any], status_pa
         }
         cur_rows: list[dict[str, Any]] = []
         cur_lines: list[str] = []
-        assert popen.stdout is not None
-        for raw_line in popen.stdout:
-            sys.stdout.write(raw_line)
-            sys.stdout.flush()
-            stripped_ln = raw_line.rstrip("\r\n")
-            if stripped_ln:
-                cur_lines.append(stripped_ln)
-            prev_iter = cur_state["iteration"]
-            prev_cl = cur_state["cl"]
-            _parse_solver_line(raw_line, cur_state)
-            if (
-                cur_state["iteration"] != prev_iter
-                or cur_state["residuals"]
-                or (cur_state["cl"] is not None and cur_state["cl"] != prev_cl)
-            ):
-                cur_rows.append(
-                    {
-                        "iteration": int(cur_state["iteration"]),
-                        "cl": cur_state["cl"],
-                        "cd": cur_state["cd"],
-                        "cm": cur_state["cm"],
-                        **{f"res_{k}": v for k, v in cur_state["residuals"].items()},
-                    }
-                )
-                _atomic_write_json(
-                    status_path,
-                    {
-                        "design_id": cfg["design_id"],
-                        "status": "running",
-                        "mode": mode,
-                        "is_fallback": False,
-                        "iteration": int(cur_state["iteration"]),
-                        "max_iterations": max_iters,
-                        "fraction": min(1.0, float(cur_state["iteration"]) / max(1, max_iters)),
-                        "pid": os.getpid(),
-                        "cl": cur_state["cl"],
-                        "cd": cur_state["cd"],
-                        "cm": cur_state["cm"],
-                        "residuals": cur_state["residuals"],
-                        "elapsed_s": float(time.time() - t0),
-                        "error": "",
-                    },
-                )
-            if stop_path.exists():
-                print("[CFD] STOP détecté : arrêt du solveur natif.", flush=True)
-                popen.terminate()
-                break
-        run_rc = int(popen.wait(timeout=10))
+        try:
+            assert popen.stdout is not None
+            for raw_line in popen.stdout:
+                sys.stdout.write(raw_line)
+                sys.stdout.flush()
+                stripped_ln = raw_line.rstrip("\r\n")
+                if stripped_ln:
+                    cur_lines.append(stripped_ln)
+                prev_iter = cur_state["iteration"]
+                prev_cl = cur_state["cl"]
+                _parse_solver_line(raw_line, cur_state)
+                if (
+                    cur_state["iteration"] != prev_iter
+                    or cur_state["residuals"]
+                    or (cur_state["cl"] is not None and cur_state["cl"] != prev_cl)
+                ):
+                    cur_rows.append(
+                        {
+                            "iteration": int(cur_state["iteration"]),
+                            "cl": cur_state["cl"],
+                            "cd": cur_state["cd"],
+                            "cm": cur_state["cm"],
+                            **{f"res_{k}": v for k, v in cur_state["residuals"].items()},
+                        }
+                    )
+                    _atomic_write_json(
+                        status_path,
+                        {
+                            "design_id": cfg["design_id"],
+                            "status": "running",
+                            "mode": mode,
+                            "is_fallback": False,
+                            "iteration": int(cur_state["iteration"]),
+                            "max_iterations": max_iters,
+                            "fraction": min(1.0, float(cur_state["iteration"]) / max(1, max_iters)),
+                            "pid": os.getpid(),
+                            "cl": cur_state["cl"],
+                            "cd": cur_state["cd"],
+                            "cm": cur_state["cm"],
+                            "residuals": cur_state["residuals"],
+                            "elapsed_s": float(time.time() - t0),
+                            "error": "",
+                        },
+                    )
+                if stop_path.exists():
+                    print("[CFD] STOP détecté : arrêt du solveur natif.", flush=True)
+                    popen.terminate()
+                    break
+            run_rc = int(popen.wait(timeout=10))
+        finally:
+            if popen.poll() is None:
+                popen.kill()
+            popen.wait()
+            if popen.stdout is not None:
+                popen.stdout.close()
         return run_rc, cur_state, cur_rows, cur_lines
 
     cmd = build_solver_command(
@@ -3284,6 +3301,8 @@ def build_su2_mesh(
     jet_outlet_marker: str | None = "jet_outlet",
 ) -> Path:
     """Build a watertight STL from an AeroSandbox Airplane (or reuse STL) and mesh the SU2 fluid volume."""
+    from .cfd_su2_mesh import build_cfd_su2_volume_mesh
+
     out_su2 = Path(output_su2_path)
     out_su2.parent.mkdir(parents=True, exist_ok=True)
 
@@ -3882,6 +3901,8 @@ def _execute_single_cfd_case(
     log_callback: Callable[[str], Any] | None = None,
 ) -> BatchCfdCandidateResult:
     """Run geometry -> Gmsh SU2 volume mesh -> SU2 cfg -> SU2_CFD -> postprocessing for one candidate."""
+    from .cfd_su2_mesh import list_nonempty_su2_markers
+
     design_id, cl_vlm, cd_vlm, ld_vlm = _extract_candidate_vlm_info(cand, idx)
     case_dir = Path(case_dir)
     case_dir.mkdir(parents=True, exist_ok=True)

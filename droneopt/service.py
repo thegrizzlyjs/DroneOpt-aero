@@ -22,11 +22,13 @@ import numpy as np
 import pandas as pd
 
 from .aero import compute_vlm_polar, profile_cd0
+from .cancellation import reap_detached
 from .cfd_runner import (
     BatchCfdCandidateResult,
     CandidateResult,
     CFDConfig,
     CfdOptions,
+    SolverMode,
     detect_cfd_solvers,
     launch_cfd_case,
     list_cfd_cases,
@@ -367,7 +369,7 @@ def launch_optimization_run(
         PYTHONPATH=str(project_root),
     )
     with open(run_dir / "log.txt", "w", encoding="utf-8") as log_file:
-        subprocess.Popen(
+        process = subprocess.Popen(
             [sys.executable, "-m", "droneopt.run", str(run_dir / "job.json"), str(run_dir)],
             cwd=str(project_root),
             env=env,
@@ -375,6 +377,7 @@ def launch_optimization_run(
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+    reap_detached(process)
     return run_id
 
 
@@ -1160,7 +1163,7 @@ def launch_cfd_simulation(
     alpha_deg: float = 3.0,
     beta_deg: float = 0.0,
     max_iterations: int = 400,
-    preferred_solver: str = "auto",
+    preferred_solver: SolverMode = "auto",
     n_procs: int = 0,
     fallback_step_delay_s: float = 0.01,
 ) -> dict[str, Any]:
@@ -1182,7 +1185,7 @@ def launch_cfd_simulation(
         beta_deg=float(beta_deg),
         altitude_m=float(rjob.mission.altitude_m),
         max_iterations=int(max_iterations),
-        preferred_solver=preferred_solver,  # type: ignore[arg-type]
+        preferred_solver=preferred_solver,
         n_procs=int(n_procs),
     )
     return launch_cfd_case(
@@ -1294,7 +1297,6 @@ def build_cfd_batch_candidates(
 
 def default_batch_cfd_options(job: JobConfig | None = None) -> CfdOptions:
     """Build CfdOptions configured with the best locally available solver for Top-N audit."""
-    from .cfd_runner import SolverMode
 
     solvers = detect_cfd_solvers()
     preferred: SolverMode = "su2" if solvers.su2_cfd else "fallback"
