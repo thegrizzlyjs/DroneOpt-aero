@@ -10,6 +10,8 @@
 - Détection et assistant d’installation des solveurs externes, contrôle des téléchargements et mode interne hors ligne.
 - Calcul BEMT facultatif et conservation du modèle de Froude pour les anciens projets.
 - Autotest, exécutable autonome multi-OS, empreintes SHA-256 et préparation de la distribution AGPL.
+- Chargement différé du rendu 3D et du maillage, contrôle parallèle des bibliothèques sur macOS et chronométrage du démarrage.
+- Fermeture des flux et récupération des processus CFD, migration vers la propriété `FEAS` de PyMOO et vérification des avertissements dans la chaîne de publication.
 
 ### Travaux antérieurs intégrés
 

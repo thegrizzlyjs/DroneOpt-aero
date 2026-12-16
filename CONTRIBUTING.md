@@ -11,7 +11,7 @@ uv sync --locked
 uv run ruff check .
 uv run mypy --strict droneopt/ packaging/build_onefile.py
 export QT_QPA_PLATFORM=offscreen
-uv run pytest --tb=short -v tests/
+uv run pytest -W error --tb=short -v tests/
 uv run python -m droneopt --self-test
 uv run python packaging/build_onefile.py --verify
 ```

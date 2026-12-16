@@ -56,16 +56,16 @@ jobs:
           sudo apt-get install -y libgl1 libglx-mesa0 libglu1-mesa libegl1 libxrender1 libxkbcommon0 libxcb-cursor0 libdbus-1-3 libfontconfig1 xvfb xauth
       - run: uv sync --locked
       - run: uv run ruff check .
-      - run: uv run mypy --strict droneopt/ packaging/build_onefile.py
+      - run: uv run mypy --strict droneopt/ packaging/build_onefile.py packaging/native_manifest.py
       - name: Headless tests and frozen verification
         run: |
           set -eo pipefail
           display=()
           if [[ "$RUNNER_OS" == Linux ]]; then display=(xvfb-run -a); fi
-          "${display[@]}" uv run pytest --tb=short -v tests/ 2>&1 | tee tests.log
+          "${display[@]}" uv run pytest -W error --tb=short -v tests/ 2>&1 | tee tests.log
           "${display[@]}" uv run python -m droneopt --self-test 2>&1 | tee self-test.log
           "${display[@]}" uv run python packaging/build_onefile.py --verify 2>&1 | tee build.log
-          grep -E 'SELF-TEST OK|wall |bytes$' build.log >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^\[(INFO|OK)\]|SELF-TEST OK|wall |bytes$' build.log >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
