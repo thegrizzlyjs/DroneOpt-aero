@@ -3,6 +3,7 @@ name: DroneOPT standalone release
 on:
   workflow_dispatch:
   push:
+    branches: ["feature/bloc10-pareto-presets-audit-packaging"]
     tags: ["v*.*.*"]
 
 permissions:
@@ -44,7 +45,7 @@ jobs:
           machine = platform.machine().lower()
           expected = os.environ["EXPECT_ARCH"]
           assert machine in {"X64": {"amd64", "x86_64"}, "ARM64": {"arm64", "aarch64"}}[expected]
-          if os.environ["GITHUB_EVENT_NAME"] == "push":
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF_TYPE"] == "tag":
               tag = os.environ["GITHUB_REF_NAME"]
               version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
               if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag != "v" + version:
