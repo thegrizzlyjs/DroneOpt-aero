@@ -143,6 +143,49 @@ def _gmsh_session(model_name: str) -> Iterator[Any]:
                     pass
 
 
+def _generate_3d_tetrahedral_mesh_with_fallback(
+    gmsh_mod: Any,
+    *,
+    primary_algorithm_3d: int = 1,
+    primary_algorithm_2d: int | None = None,
+) -> int:
+    """Generate a non-empty 3D tetrahedral mesh, retrying alternate Gmsh 3D/2D algorithms on boundary-recovery failure."""
+    raw_candidates: list[tuple[int | None, int]] = [
+        (primary_algorithm_2d, int(primary_algorithm_3d)),
+        (primary_algorithm_2d, 10),  # HXT 3D Delaunay
+        (5, 10),  # 2D Delaunay + 3D HXT
+        (1, 10),  # 2D MeshAdapt + 3D HXT
+        (5, 1),  # 2D Delaunay + 3D Delaunay
+        (1, 1),  # 2D MeshAdapt + 3D Delaunay
+    ]
+    candidates: list[tuple[int | None, int]] = []
+    for pair in raw_candidates:
+        if pair not in candidates:
+            candidates.append(pair)
+
+    last_exc: Exception | None = None
+    for idx, (algo_2d, algo_3d) in enumerate(candidates):
+        if idx > 0:
+            gmsh_mod.model.mesh.clear()
+        if algo_2d is not None:
+            gmsh_mod.option.setNumber("Mesh.Algorithm", int(algo_2d))
+        gmsh_mod.option.setNumber("Mesh.Algorithm3D", int(algo_3d))
+        try:
+            gmsh_mod.model.mesh.generate(3)
+        except Exception as exc:
+            last_exc = exc
+            continue
+        _types, elem_tags, _nodes = gmsh_mod.model.mesh.getElements(3)
+        n_vol = sum(len(tags) for tags in elem_tags)
+        if n_vol > 0:
+            return int(n_vol)
+
+    detail = f" ({last_exc})" if last_exc is not None else ""
+    raise MeshGenerationError(
+        f"Gmsh n'a produit aucun élément tétraédrique 3D après {len(candidates)} stratégies de maillage{detail}."
+    )
+
+
 def _is_main_thread() -> bool:
     """Return True when executing on the Python interpreter main thread."""
     return threading.current_thread() is threading.main_thread()
@@ -4595,7 +4638,7 @@ def generate_volume_mesh(
         pg_fluid = gmsh.model.addPhysicalGroup(3, [fluid_vol])
         gmsh.model.setPhysicalName(3, pg_fluid, fluid_marker)
 
-        gmsh.model.mesh.generate(3)
+        _generate_3d_tetrahedral_mesh_with_fallback(gmsh, primary_algorithm_3d=int(algorithm_3d))
         # Re-orient outer farfield triangles inward into the fluid domain (matching WALL orientation for SU2)
         gmsh.model.mesh.reverse([(2, tag) for tag in far_surfs])
         gmsh.write(str(out_path))
@@ -4898,7 +4941,7 @@ def generate_su2_mesh_with_fins(
             gmsh.option.setNumber("Mesh.OptimizeThreshold", 0.3)
             gmsh.option.setNumber("Mesh.SaveAll", 0)
 
-            gmsh.model.mesh.generate(3)
+            _generate_3d_tetrahedral_mesh_with_fallback(gmsh, primary_algorithm_3d=int(algorithm_3d))
             gmsh.write(str(out_path))
 
         orient_info = _check_and_orient_su2_mesh(out_path, fix_in_place=True)
@@ -4953,7 +4996,7 @@ def generate_su2_mesh_with_fins(
         )
 
     info = inspect_su2_mesh(out_path, check_orientation=True)
-    if info["neg_tets"] > 0 or info["zero_tets"] > 0 or info["bad_faces"] > 0:
+    if info["neg_tets"] > 0 or info["zero_tets"] > 0 or info["bad_faces"] > 0 or info["nelem"] <= 0:
         raise MeshGenerationError(f"Maillage SU2 invalide après vérification : {info}")
 
     return {

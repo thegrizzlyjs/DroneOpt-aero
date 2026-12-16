@@ -74,14 +74,14 @@ def _eval_row(x: np.ndarray) -> dict[str, Any]:
 def _atomic_replace_temp(tmp: Path, path: Path) -> None:
     """Atomically move *tmp* over *path*, retrying transient locks and cleaning up on failure."""
     try:
-        for attempt in range(40):
+        for attempt in range(60):
             try:
                 tmp.replace(path)
                 return
             except PermissionError:
-                if attempt == 39:
+                if attempt == 59:
                     raise
-                time.sleep(0.015)
+                time.sleep(0.005)
     finally:
         tmp.unlink(missing_ok=True)
 

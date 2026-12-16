@@ -24,6 +24,7 @@ from .errors import MeshGenerationError
 from .geometry_3d import (
     DEFAULT_MIN_TE_THICKNESS,
     _check_and_orient_su2_mesh,
+    _generate_3d_tetrahedral_mesh_with_fallback,
     _gmsh_session,
     _populate_fused_occ_aircraft,
     generate_su2_mesh_with_fins,
@@ -525,10 +526,12 @@ def generate_flush_jet_su2_mesh(
         gmsh.model.mesh.field.setNumbers(f_min, "FieldsList", [b_wing, b_nac])
         gmsh.model.mesh.field.setAsBackgroundMesh(f_min)
 
-        gmsh.option.setNumber("Mesh.Algorithm", 6)
-        gmsh.option.setNumber("Mesh.Algorithm3D", int(algorithm_3d))
         gmsh.option.setNumber("Mesh.Optimize", 1)
-        gmsh.model.mesh.generate(3)
+        _generate_3d_tetrahedral_mesh_with_fallback(
+            gmsh,
+            primary_algorithm_3d=int(algorithm_3d),
+            primary_algorithm_2d=6,
+        )
         gmsh.write(str(out_path))
 
     _check_and_orient_su2_mesh(out_path, fix_in_place=True)

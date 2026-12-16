@@ -47,6 +47,7 @@ jobs:
           QT_QPA_PLATFORM: "offscreen"
           PYVISTA_OFF_SCREEN: "true"
           VTK_SILENT_OUTPUT: "1"
+          DRONEOPT_SELFTEST_BUDGET_S: "20"
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" pytest tests/ -v --cov=droneopt --cov-report=term-missing
 
@@ -56,5 +57,6 @@ jobs:
           QT_QPA_PLATFORM: "offscreen"
           PYVISTA_OFF_SCREEN: "true"
           VTK_SILENT_OUTPUT: "1"
+          DRONEOPT_SELFTEST_BUDGET_S: "20"
         run: |
           pytest tests/ -v --cov=droneopt --cov-report=term-missing

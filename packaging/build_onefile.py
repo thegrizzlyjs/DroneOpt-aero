@@ -29,7 +29,17 @@ def verify(binary: Path) -> None:
         work = Path(directory)
         # Keep Windows system directories and Xvfb credentials, without
         # inheriting editable installs, solver paths or the user's settings.
-        keep = {"SYSTEMROOT", "WINDIR", "COMSPEC", "DISPLAY", "XAUTHORITY", "LANG", "LC_ALL"}
+        keep = {
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "DISPLAY",
+            "XAUTHORITY",
+            "LANG",
+            "LC_ALL",
+            "VTK_DEFAULT_OPENGL_WINDOW",
+            "LP_NUM_THREADS",
+        }
         env = {k: v for k, v in os.environ.items() if k.upper() in keep}
         env.update(
             PATH=os.defpath,

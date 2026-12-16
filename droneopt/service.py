@@ -7,6 +7,7 @@ and file-system run orchestration independent of the desktop interface.
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import os
 import subprocess
@@ -306,19 +307,20 @@ def read_history_csv(
 ) -> pd.DataFrame:
     """Read an optimization history CSV safely without mmap or mixed-type warnings."""
     csv_path = Path(path)
-    for attempt in range(25):
+    for attempt in range(40):
         try:
-            with csv_path.open("rb") as fh:
-                return pd.read_csv(
-                    fh,
-                    usecols=usecols,
-                    low_memory=False,
-                    memory_map=False,
-                )
+            raw = csv_path.read_bytes()
         except PermissionError:
-            if attempt == 24:
+            if attempt == 39:
                 raise
-            time.sleep(0.01)
+            time.sleep(0.005)
+        else:
+            return pd.read_csv(
+                io.BytesIO(raw),
+                usecols=usecols,
+                low_memory=False,
+                memory_map=False,
+            )
     raise RuntimeError(f"Impossible de lire {csv_path}")
 
 

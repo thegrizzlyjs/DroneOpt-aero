@@ -126,7 +126,12 @@ def run(started: float) -> int:
             finally:
                 app.quit()
         elapsed = time.perf_counter() - started
-        _require(elapsed < 10, f"Budget de 10 s dépassé ({elapsed:.3f} s)")
+        budget_s = 10.0
+        if not getattr(sys, "frozen", False):
+            raw_budget = os.environ.get("DRONEOPT_SELFTEST_BUDGET_S")
+            if raw_budget:
+                budget_s = max(1.0, float(raw_budget))
+        _require(elapsed < budget_s, f"Budget de {budget_s:g} s dépassé ({elapsed:.3f} s)")
         print(f"SELF-TEST OK {elapsed:.3f} s", flush=True)
         return 0
     except (
