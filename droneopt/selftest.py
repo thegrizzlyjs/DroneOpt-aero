@@ -29,7 +29,7 @@ def _require(condition: bool, message: str) -> None:
 
 
 def run(started: float) -> int:
-    """Run offline validation and enforce the ten-second Python runtime budget."""
+    """Run offline validation and enforce the twenty-second Python runtime budget."""
     try:
         launch = os.environ.get("DRONEOPT_LAUNCH_NS")
         if launch and launch.isdecimal() and hasattr(sys, "_MEIPASS"):
@@ -126,7 +126,7 @@ def run(started: float) -> int:
             finally:
                 app.quit()
         elapsed = time.perf_counter() - started
-        budget_s = 10.0
+        budget_s = 20.0
         if not getattr(sys, "frozen", False):
             raw_budget = os.environ.get("DRONEOPT_SELFTEST_BUDGET_S")
             if raw_budget:

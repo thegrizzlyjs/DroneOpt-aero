@@ -125,7 +125,7 @@ uv sync --locked
 uv run python packaging/build_onefile.py --verify
 ```
 
-La commande vérifie l’autotest, la version et huit évaluations NSGA-II dans un répertoire isolé. Elle dépose le fichier natif et son empreinte dans `dist/`. Le délai de 10 s couvre les imports applicatifs et les contrôles Python. Le temps de lancement complet est mesuré séparément. La ligne `Bootloader + extraction + initialisation Python` mesure le délai avant le point d’entrée Python. La ligne `--self-test wall` inclut aussi le nettoyage final. Les sous-étapes parallèles se recouvrent, leurs temps ne doivent donc pas être additionnés.
+La commande vérifie l’autotest, la version et huit évaluations NSGA-II dans un répertoire isolé. Elle dépose le fichier natif et son empreinte dans `dist/`. Le délai de 20 s couvre les imports applicatifs et les contrôles Python. Le temps de lancement complet est mesuré séparément. La ligne `Bootloader + extraction + initialisation Python` mesure le délai avant le point d’entrée Python. La ligne `--self-test wall` inclut aussi le nettoyage final. Les sous-étapes parallèles se recouvrent, leurs temps ne doivent donc pas être additionnés.
 
 Sur macOS, des processus auxiliaires contrôlent en parallèle les dépendances natives extraites pendant que le processus principal prépare le Studio. Leur nombre est limité à douze et au nombre de processeurs logiques disponibles. L’autotest chronomètre aussi leur arrêt. Si ce contrôle échoue, le lancement interactif peut reprendre avec le chargement standard. La validation de publication, elle, échoue.
 
