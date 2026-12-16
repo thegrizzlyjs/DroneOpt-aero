@@ -529,6 +529,8 @@ class SystemTelemetrySampler:
 
     def _sample_process_tree_linux(self) -> dict[str, Any] | None:
         """Measure Studio + recursive child processes on Linux via ``/proc``."""
+        if not sys.platform.startswith("linux"):
+            return None
         proc_root = Path("/proc")
         if not proc_root.is_dir():
             return None
@@ -829,6 +831,8 @@ class SystemTelemetrySampler:
                     return (rss_pages * int(os.sysconf("SC_PAGE_SIZE"))) / (1024.0**3)
             except (OSError, AttributeError, ValueError, IndexError, ArithmeticError, ctypes.ArgumentError):
                 pass
+        if sys.platform == "win32":
+            return None
         try:
             import resource
 

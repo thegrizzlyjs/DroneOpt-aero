@@ -431,10 +431,11 @@ def _which_any(
     which_fn: Callable[..., str | None] | None = None,
 ) -> str | None:
     """Return the first matching executable across candidate names."""
-    which = shutil.which if which_fn is None else which_fn
-    which_kw: dict[str, Any] = {} if search_path is None else {"path": search_path}
     for name in names:
-        hit = which(name, **which_kw)
+        if which_fn is None:
+            hit = shutil.which(name, path=search_path)
+        else:
+            hit = which_fn(name) if search_path is None else which_fn(name, path=search_path)
         if hit:
             return hit
     return None
