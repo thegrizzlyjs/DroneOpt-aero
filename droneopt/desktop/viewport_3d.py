@@ -230,6 +230,11 @@ def _streamlines_with_compat(
     source_radius: float = 0.15,
     n_points: int = 40,
     max_length: float = 2.0,
+    integration_direction: str = "both",
+    initial_step_length: float = 0.25,
+    max_step_length: float = 0.5,
+    terminal_speed: float = 1e-4,
+    max_steps: int = 2000,
 ) -> pv.PolyData:
     """Run PyVista RK45 streamline integration cleanly across PyVista 0.43..0.49+ APIs."""
     import pyvista as pv
@@ -238,13 +243,22 @@ def _streamlines_with_compat(
     kwargs: dict[str, Any] = {
         "vectors": vectors,
         "integrator_type": 45,
-        "integration_direction": "both",
+        "integration_direction": integration_direction,
         "progress_bar": False,
     }
     if "max_length" in sig_params:
         kwargs["max_length"] = float(max_length)
     elif "max_time" in sig_params:
         kwargs["max_time"] = float(max_length)
+    optional_numeric: dict[str, Any] = {
+        "initial_step_length": float(initial_step_length),
+        "max_step_length": float(max_step_length),
+        "terminal_speed": float(terminal_speed),
+        "max_steps": int(max_steps),
+    }
+    for opt_key, opt_val in optional_numeric.items():
+        if opt_key in sig_params:
+            kwargs[opt_key] = opt_val
 
     if source is not None:
         return cast(pv.PolyData, dataset.streamlines_from_source(source, **kwargs))
@@ -1058,6 +1072,10 @@ class AerodynamicViewport3D(QWidget):
         line_end: tuple[float, float, float] | None = None,
         cmap: str = "turbo",
         dataset: pv.DataSet | None = None,
+        opacity: float = 0.88,
+        n_sides: int = 10,
+        smooth_shading: bool = True,
+        integration_direction: str = "both",
     ) -> pv.PolyData | None:
         """Integrate RK45 streamlines along Velocity from a sphere or upstream injection line."""
         import pyvista as pv
@@ -1088,6 +1106,7 @@ class AerodynamicViewport3D(QWidget):
                 vectors=vec_key,
                 source=src,
                 max_length=max_length,
+                integration_direction=integration_direction,
             )
         else:
             raw_sl = _streamlines_with_compat(
@@ -1097,6 +1116,7 @@ class AerodynamicViewport3D(QWidget):
                 source_radius=max(1e-3, float(radius)),
                 n_points=n_pts,
                 max_length=max_length,
+                integration_direction=integration_direction,
             )
 
         if raw_sl.n_points > 0 and vec_key in raw_sl.point_data:
@@ -1112,14 +1132,29 @@ class AerodynamicViewport3D(QWidget):
             self.plotter.render()
             return raw_sl
 
-        tubes = raw_sl.tube(radius=max(0.0005, float(tube_radius)))
+        tubes = raw_sl.tube(radius=max(0.0005, float(tube_radius)), n_sides=max(6, int(n_sides)))
         self.current_streamlines_mesh = tubes
         color_scalar = "Velocity_Magnitude" if "Velocity_Magnitude" in tubes.point_data else vec_key
+        clim: tuple[float, float] | None = None
+        if color_scalar in tubes.point_data:
+            arr = np.asarray(tubes.point_data[color_scalar], dtype=float)
+            if arr.ndim == 2:
+                arr = np.linalg.norm(arr, axis=1)
+            finite = arr[np.isfinite(arr)]
+            if finite.size >= 4:
+                lo, hi = (float(v) for v in np.percentile(finite, [2.0, 98.0]))
+                if hi - lo > 1e-6:
+                    clim = (lo, hi)
         sl_cmap = cmap if cmap in ALLOWED_COLORMAPS else "turbo"
         self.current_streamlines_actor = self.plotter.add_mesh(
             tubes,
             scalars=color_scalar,
             cmap=sl_cmap,
+            clim=clim,
+            opacity=float(np.clip(opacity, 0.1, 1.0)),
+            smooth_shading=bool(smooth_shading),
+            specular=0.35,
+            specular_power=24.0,
             show_scalar_bar=False,
             name="cfd_streamlines",
         )

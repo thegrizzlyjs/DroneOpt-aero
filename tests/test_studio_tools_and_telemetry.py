@@ -491,3 +491,51 @@ def test_properties_to_outliner_to_viewport_fins_tail_jet_pipeline(qapp: QApplic
         assert vp.jet_nacelle_actor.GetProperty().GetRepresentation() == 1
     finally:
         ws.close()
+
+
+def test_preview_flow_volume_has_physical_downwash_and_tip_vortex_rollup() -> None:
+    """Verify _build_preview_flow_volume yields aft downwash, outboard upwash, and inward upper tip roll-up."""
+    import math
+
+    from droneopt.config import decode, planform
+    from droneopt.desktop.editors.viewport_3d_studio import _build_preview_flow_volume
+
+    job = JobConfig(winglets=WingletConfig(enabled=False))
+    design = decode(job.start(), job.param_mode)
+    pf = planform(design)
+    xmin, xmax = float(np.min(pf.x_le)), float(np.max(pf.x_le + pf.c))
+    half_span = 0.5 * float(pf.span)
+    wing_box = pv.Box(bounds=(xmin, xmax, -half_span, half_span, -0.02, 0.02))
+
+    v_inf = 18.0
+    alpha_deg = 4.0
+    vz_inf = v_inf * math.sin(math.radians(alpha_deg))
+    grid = _build_preview_flow_volume(
+        wing_box,
+        v_cruise=v_inf,
+        alpha_deg=alpha_deg,
+        planform_data=pf,
+        winglets=job.winglets,
+        dihedral_deg=0.0,
+        cl_target=0.55,
+    )
+
+    x_aft = xmax + 0.35
+    probes = pv.PolyData(
+        np.array(
+            [
+                [x_aft, 0.0, 0.0],  # Center wake: downwash expected
+                [x_aft, half_span + 0.14, 0.0],  # Outboard of right tip core: upwash expected
+                [x_aft, half_span, 0.08],  # Above right tip: inward vy < 0
+                [x_aft, half_span, -0.08],  # Below right tip: outward vy > 0
+            ],
+            dtype=float,
+        )
+    )
+    sampled = probes.sample(grid)
+    vel = np.asarray(sampled.point_data["Velocity"], dtype=float)
+    assert np.all(np.isfinite(vel))
+    assert vel[0, 2] < vz_inf, f"Expected aft downwash at centerline, got vz={vel[0, 2]} vs vz_inf={vz_inf}"
+    assert vel[1, 2] > vz_inf, f"Expected outboard upwash, got vz={vel[1, 2]} vs vz_inf={vz_inf}"
+    assert vel[2, 1] < 0.0, f"Expected inward roll-up above right tip, got vy={vel[2, 1]}"
+    assert vel[3, 1] > 0.0, f"Expected outward flow below right tip, got vy={vel[3, 1]}"

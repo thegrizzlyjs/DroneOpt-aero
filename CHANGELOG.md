@@ -1,6 +1,12 @@
 # Historique de DroneOPT
 
-## 1.0.0 — publication en préparation
+## 1.0.1
+
+- Restauration de la physique aérodynamique des lignes de courant dans le Studio (vortex lié suivant la flèche du quart de corde et le dièdre réel, correction du signe des tourbillons marginaux pour produire un vrai *downwash* aval et l'enroulement aux bouts d'aile/winglets, grille `32×40×24`, largeur par défaut du Peigne à `0.95` et test unitaire physique dédié).
+- Amélioration du rendu des streamlines CFD SU2 et aperçu dans `viewport_3d.py` : pas d'intégration RK45 affinés, tubes lissés (`n_sides=10`, `smooth_shading=True`, `opacity=0.88`, spéculaire doux) et calibrage automatique des couleurs par percentiles `2 %–98 %` sur `Velocity_Magnitude`.
+- Unification et tri des stations VLM `spanwise` (`y`/`cl` et `y_m`/`cl_local`) pour la modulation du champ aperçu et des flèches du Peigne.
+
+## 1.0.0
 
 ### Bloc 10
 

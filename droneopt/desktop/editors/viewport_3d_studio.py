@@ -699,28 +699,51 @@ def _has_3d_volume_cells(dataset: pv.DataSet | None) -> bool:
     return bool(np.any(np.asarray(cell_types) >= 10))
 
 
+def _extract_vlm_spanwise_cl(vlm_spanwise: Mapping[str, Any] | None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Extract sorted spanwise |y| stations and section lift coefficients from VLM metrics."""
+    if not isinstance(vlm_spanwise, Mapping):
+        return None
+    y_raw = vlm_spanwise.get("y") if vlm_spanwise.get("y") is not None else vlm_spanwise.get("y_m")
+    cl_raw = vlm_spanwise.get("cl") if vlm_spanwise.get("cl") is not None else vlm_spanwise.get("cl_local")
+    if y_raw is None or cl_raw is None:
+        return None
+    y_sp = np.asarray(y_raw, dtype=float).ravel()
+    cl_sp = np.asarray(cl_raw, dtype=float).ravel()
+    if y_sp.size < 2 or cl_sp.size != y_sp.size:
+        return None
+    order = np.argsort(np.abs(y_sp))
+    return np.abs(y_sp[order]), cl_sp[order]
+
+
 def _build_preview_flow_volume(
     mesh: pv.PolyData,
     *,
     v_cruise: float = 18.0,
     alpha_deg: float = 3.0,
     vlm_spanwise: Mapping[str, Any] | None = None,
+    planform_data: Any | None = None,
+    winglets: WingletConfig | None = None,
+    dihedral_deg: float = 0.0,
+    cl_target: float | None = None,
 ) -> pv.ImageData:
-    """Build a fast 3D aerodynamic preview velocity field around a wing surface for Peigne streamlines."""
+    """Build a 3D aerodynamic preview velocity field around a wing surface for Peigne streamlines."""
     import pyvista as pv
 
     xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in mesh.bounds)
-    span = max(0.4, ymax - ymin)
+    span_val = _to_finite(getattr(planform_data, "span", None))
+    span = max(0.4, span_val if span_val is not None and span_val > 0.0 else (ymax - ymin))
     chord = max(0.15, xmax - xmin)
+    mac_val = _to_finite(getattr(planform_data, "mac", None))
+    mac = max(0.12, mac_val if mac_val is not None and mac_val > 0.0 else (0.55 * chord))
+    half_span = 0.5 * span
     x_mid = 0.5 * (xmin + xmax)
     z_mid = 0.5 * (zmin + zmax)
-    half_span = 0.5 * span
 
-    ox0, ox1 = xmin - 0.50 * chord, xmax + 1.00 * span
+    ox0, ox1 = xmin - 0.55 * chord, xmax + 1.15 * span
     oy0, oy1 = ymin - 0.30 * span, ymax + 0.30 * span
-    oz0, oz1 = zmin - 0.55 * span - 0.20, zmax + 0.55 * span + 0.20
+    oz0, oz1 = zmin - 0.55 * span - 0.15, zmax + 0.55 * span + 0.15
 
-    nx, ny, nz = 20, 24, 16
+    nx, ny, nz = 32, 40, 24
     grid = pv.ImageData(
         dimensions=(nx, ny, nz),
         spacing=((ox1 - ox0) / (nx - 1), (oy1 - oy0) / (ny - 1), (oz1 - oz0) / (nz - 1)),
@@ -735,39 +758,77 @@ def _build_preview_flow_volume(
     vy = np.zeros_like(x)
     vz = np.full_like(x, v_inf * math.sin(alpha_rad))
 
-    # Bound lifting circulation & twin counter-rotating wingtip vortices downstream of quarter-chord
-    gamma_base = 0.14 * v_inf * chord * (math.sin(alpha_rad) + 0.08)
+    spanwise = _extract_vlm_spanwise_cl(vlm_spanwise)
     span_weight = np.ones_like(y)
-    if isinstance(vlm_spanwise, Mapping):
-        y_sp = np.asarray(vlm_spanwise.get("y", []), dtype=float).ravel()
-        cl_sp = np.asarray(vlm_spanwise.get("cl", []), dtype=float).ravel()
-        if y_sp.size >= 2 and cl_sp.size == y_sp.size:
-            cl_abs = np.abs(cl_sp)
-            cl_mean = float(np.mean(cl_abs))
-            if math.isfinite(cl_mean) and cl_mean > 1e-4:
-                span_weight = np.clip(
-                    np.interp(np.abs(y), np.abs(y_sp), cl_abs) / cl_mean,
-                    0.25,
-                    2.0,
-                )
+    if spanwise is not None:
+        y_sp, cl_sp = spanwise
+        cl_abs = np.abs(cl_sp)
+        cl_mean = float(np.mean(cl_abs))
+        if math.isfinite(cl_mean) and cl_mean > 1e-4:
+            span_weight = np.clip(np.interp(np.abs(y), y_sp, cl_abs) / cl_mean, 0.35, 1.85)
 
-    rc2 = (0.09 * span) ** 2
-    wake_gate = 0.5 * (1.0 + np.tanh((x - x_mid) / max(0.05, 0.25 * chord)))
-    dz = z - z_mid
+    # Quarter-chord swept lifting line & bound circulation producing upwash ahead, suction above, downwash aft
+    dihedral_tan = math.tan(math.radians(float(dihedral_deg)))
+    y_abs = np.clip(np.abs(y), 0.0, half_span)
+    pf_y = np.asarray(getattr(planform_data, "y", []), dtype=float).ravel() if planform_data is not None else np.array([])
+    pf_x = (
+        np.asarray(getattr(planform_data, "x_le", []), dtype=float).ravel()
+        if planform_data is not None
+        else np.array([])
+    )
+    pf_c = (
+        np.asarray(getattr(planform_data, "c", []), dtype=float).ravel() if planform_data is not None else np.array([])
+    )
+    if pf_y.size >= 2 and pf_x.size == pf_y.size and pf_c.size == pf_y.size:
+        x_v = np.interp(y_abs, pf_y, pf_x) + 0.25 * np.interp(y_abs, pf_y, pf_c)
+        z_v = y_abs * dihedral_tan
+        tip_x_q = float(pf_x[-1]) + 0.25 * float(pf_c[-1])
+        tip_z_base = half_span * dihedral_tan
+    else:
+        x_v = xmin + 0.25 * chord + 0.35 * (y_abs / max(0.1, half_span)) * chord
+        z_v = z_mid + y_abs * dihedral_tan
+        tip_x_q = xmin + 0.60 * chord
+        tip_z_base = z_mid + half_span * dihedral_tan
 
-    # Right tip vortex (+y_tip) and left tip vortex (-y_tip)
-    dy_r = y - half_span
-    r2_r = dy_r**2 + dz**2 + rc2
-    dy_l = y + half_span
-    r2_l = dy_l**2 + dz**2 + rc2
+    cl_eff = (
+        float(np.clip(abs(float(cl_target)), 0.20, 1.6))
+        if cl_target is not None and math.isfinite(float(cl_target))
+        else float(np.clip(2.0 * math.pi * math.sin(alpha_rad) + 0.24, 0.25, 1.4))
+    )
+    gamma_bound = 0.5 * v_inf * mac * cl_eff
+    dx_v = x - x_v
+    dz_v = z - z_v
+    r2_bound = dx_v**2 + dz_v**2 + (0.08 * mac) ** 2
+    span_decay = np.exp(-(np.maximum(0.0, np.abs(y) - half_span) ** 2) / max(1e-6, (0.08 * span) ** 2))
+    vx += (gamma_bound / (2.0 * math.pi)) * (dz_v / r2_bound) * span_weight * span_decay
+    vz += -(gamma_bound / (2.0 * math.pi)) * (dx_v / r2_bound) * span_weight * span_decay
 
-    vy += wake_gate * (gamma_base / (2.0 * math.pi)) * (dz / r2_r - dz / r2_l)
-    vz += wake_gate * (gamma_base / (2.0 * math.pi)) * (-dy_r / r2_r + dy_l / r2_l)
+    # Lamb-Oseen wingtip / winglet vortices rolling down inboard and up outboard in the wake
+    if winglets is not None and bool(getattr(winglets, "enabled", False)):
+        h_wl = float(getattr(winglets, "height_m", 0.08) or 0.08)
+        cant_rad = math.radians(max(5.0, float(getattr(winglets, "cant_angle_deg", 80.0) or 80.0)))
+        tip_y = half_span + h_wl / math.tan(cant_rad)
+        tip_z = tip_z_base + h_wl
+    else:
+        tip_y = half_span
+        tip_z = tip_z_base
 
-    # Slight acceleration over suction surface modulated by spanwise VLM lift loading
+    rc2 = (0.055 * span) ** 2
+    gamma_tip = 0.65 * gamma_bound
+    wake_gate = 0.5 * (1.0 + np.tanh((x - tip_x_q) / max(0.04, 0.15 * mac)))
+    dy_r, dz_r = y - tip_y, z - tip_z
+    r2_r = dy_r**2 + dz_r**2 + rc2
+    dy_l, dz_l = y + tip_y, z - tip_z
+    r2_l = dy_l**2 + dz_l**2 + rc2
+
+    vy += wake_gate * (gamma_tip / (2.0 * math.pi)) * (-dz_r / r2_r + dz_l / r2_l)
+    vz += wake_gate * (gamma_tip / (2.0 * math.pi)) * (dy_r / r2_r - dy_l / r2_l)
+
+    # Gentle suction acceleration near the upper wing surface
+    dz_m = z - z_mid
     in_span = np.exp(-((y / max(0.1, half_span * 1.05)) ** 4))
-    suction_bump = np.exp(-(((x - x_mid) / max(0.08, 0.6 * chord)) ** 2) - (dz / max(0.04, 0.20 * chord)) ** 2)
-    vx += 0.10 * v_inf * span_weight * in_span * suction_bump * np.where(dz >= 0.0, 1.0, -0.4)
+    suction_bump = np.exp(-(((x - x_mid) / max(0.08, 0.6 * chord)) ** 2) - (dz_m / max(0.04, 0.20 * chord)) ** 2)
+    vx += 0.06 * v_inf * span_weight * in_span * suction_bump * np.where(dz_m >= 0.0, 1.0, -0.4)
 
     vel = np.column_stack([vx, vy, vz])
     vel_mag = np.linalg.norm(vel, axis=1)
@@ -1037,7 +1098,7 @@ class AerodynamicViewportStudio(QWidget):
         self.chk_rake_visible.toggled.connect(self._on_rake_visibility_toggled)
         self.slider_rake_x = StudioDragSlider("Position X", 0.05, -0.50, 1.50, step=0.02, unit="m")
         self.slider_rake_z = StudioDragSlider("Hauteur Z", 0.00, -0.40, 0.40, step=0.01, unit="m")
-        self.slider_rake_span = StudioDragSlider("Largeur", 0.70, 0.15, 1.00, step=0.05, unit="b")
+        self.slider_rake_span = StudioDragSlider("Largeur", 0.95, 0.15, 1.00, step=0.05, unit="b")
         self.slider_rake_n_seeds = StudioDragSlider("Sondes", 24.0, 4.0, 60.0, step=2.0, unit="", decimals=0)
         for sl in (self.slider_rake_x, self.slider_rake_z, self.slider_rake_span, self.slider_rake_n_seeds):
             sl.valueChanged.connect(self._on_rake_param_changed)
@@ -1914,12 +1975,27 @@ class AerodynamicViewportStudio(QWidget):
         if self._preview_flow_volume is None:
             v_inf = float(getattr(self._job.mission, "v_cruise", 16.0) or 16.0)
             alpha_deg = float(getattr(self._job.mission, "alpha_deg", 3.0) or 3.0)
-            vlm_span = self._last_vlm_metrics.get("spanwise") if isinstance(self._last_vlm_metrics, Mapping) else None
+            metrics = self._last_vlm_metrics if isinstance(self._last_vlm_metrics, Mapping) else {}
+            vlm_span = metrics.get("spanwise") if isinstance(metrics.get("spanwise"), Mapping) else None
+            cl_target = _to_finite(metrics.get("CL_cruise"))
+            if cl_target is None:
+                cl_target = _to_finite(metrics.get("CL"))
+            try:
+                design = decode(self._current_vector, self._job.param_mode)
+                pf = planform(design)
+                dihedral_deg = float(getattr(design, "dihedral_deg", 0.0) or 0.0)
+            except (ValueError, TypeError, KeyError, IndexError):
+                pf = None
+                dihedral_deg = 0.0
             self._preview_flow_volume = _build_preview_flow_volume(
                 surf,
                 v_cruise=v_inf,
                 alpha_deg=alpha_deg,
-                vlm_spanwise=vlm_span if isinstance(vlm_span, Mapping) else None,
+                vlm_spanwise=vlm_span,
+                planform_data=pf,
+                winglets=self._job.winglets,
+                dihedral_deg=dihedral_deg,
+                cl_target=cl_target,
             )
         return self._preview_flow_volume
 
@@ -2163,11 +2239,10 @@ class AerodynamicViewportStudio(QWidget):
         alpha_rad = math.radians(float(getattr(self._job.mission, "alpha_deg", 3.0) or 3.0))
 
         cl_local: np.ndarray | None = None
-        if isinstance(vlm_span, Mapping):
-            y_sp = np.asarray(vlm_span.get("y", []), dtype=float).ravel()
-            cl_sp = np.asarray(vlm_span.get("cl", []), dtype=float).ravel()
-            if y_sp.size >= 2 and cl_sp.size == y_sp.size:
-                cl_local = np.interp(np.abs(y_vals), np.abs(y_sp), cl_sp)
+        spanwise = _extract_vlm_spanwise_cl(vlm_span)
+        if spanwise is not None:
+            y_sp, cl_sp = spanwise
+            cl_local = np.interp(np.abs(y_vals), y_sp, cl_sp)
 
         if cl_local is None:
             # Elliptical preview lift profile modulated by flight incidence
@@ -2279,10 +2354,13 @@ class AerodynamicViewportStudio(QWidget):
             line_end=p1,
             source_mode="line",
             n_points=seeds,
-            tube_radius=max(0.0012, 0.0015 * span_y),
+            tube_radius=max(0.0010, 0.0012 * span_y),
             max_length=max_len,
             cmap=self.combo_cmap.currentText() or "turbo",
             dataset=flow_ds,
+            opacity=0.88,
+            n_sides=10,
+            smooth_shading=True,
         )
         if not has_3d_cfd:
             self._render_vlm_spanwise_rake_vectors(seed_coords, span_y)

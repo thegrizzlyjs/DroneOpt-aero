@@ -5,7 +5,7 @@ title: "DroneOPT — Studio de conception et d’optimisation aérodynamique civ
 authors:
   - family-names: "thegrizzlyjs"
     website: "https://github.com/thegrizzlyjs"
-version: "1.0.0"
+version: "1.0.1"
 license: AGPL-3.0-or-later
 repository-code: "https://github.com/thegrizzlyjs/OFPMOPS"
 keywords:
