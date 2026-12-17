@@ -1,56 +1,55 @@
 # DroneOpt — Flying Wing Optimizer
 
-**DroneOpt** est un logiciel de conception, d'optimisation aéro-structurale multi-objectif et de validation CFD pour ailes volantes, doté d'une interface desktop native multi-plateforme (macOS, Linux, Windows).
+**DroneOpt** is a design, multi-objective aero-structural optimization, and CFD validation software tool for flying wings, featuring a native cross-platform desktop interface (macOS, Linux, Windows).
 
-> <!-- PHOTO 1 : Aperçu principal de l'application (Workspace Modeling avec l'aile volante en vue 3D, Outliner et Éditeur de propriétés) -->
-> ![Aperçu de DroneOpt Studio 3D](docs/images/overview_studio.png)
-> *Emplacement photo : Capture d'écran de l'interface principale (Workspace Modeling).*
-
----
-
-## Fonctionnalités principales
-
-- **Conception paramétrique 3D** : Modélisation d'ailes volantes (B-splines, cambrure, vrillage non-linéaire, profils réflexes), winglets, dérives verticales (`FinConfig` : aucune, centrale ou double dérive) et groupe propulsif arrière (`PropellerConfig` : cône ogival, moyeu et pales vrillées).
-- **Bilan massique & stabilité** : Calcul automatique de la masse totale, des moments d'inertie ($I_{xx}, I_{yy}, I_{zz}$), du centre de gravité ($X_{CG}, Z_{CG}$), de la marge statique (SM cible entre 3 % et 8 %) et de la stabilité directionnelle ($C_{n_\beta}$).
-- **Optimisation multi-objectif (NSGA-II)** : Couplage entre le solveur aérodynamique AeroSandbox (VLM + polaires 2D) et un algorithme génétique parallélisé avec suivi en direct du front de Pareto.
-- **Soufflerie numérique CFD (Gmsh + SU2)** : Génération automatique du maillage volumique (API OpenCASCADE de Gmsh), simulation RANS via `SU2_CFD` (avec disque actuateur `MARKER_ACTDISK` pour l'hélice) et validation batch multi-candidats.
-- **Interface Studio 3D (style Blender)** :
-  - **4 Workspaces** : *Modeling*, *Optimization*, *CFD Tunnel*, *Export & Fab*.
-  - **4 modes d'ombrage** : *Wireframe*, *Solid Clay*, *X-Ray* (visualisation interne et repères CG / foyer), *CFD Physics* (champs $C_p$, Mach, vitesse).
-  - **Timeline / Dope Sheet** : Navigation dans l'historique des générations NSGA-II avec morphing 3D et animation des particules CFD.
-- **Export CAO & Fabrication** : Export STL étanche (*watertight*) pour impression 3D, export STEP B-Rep, archive CFD autonome (`config.cfg`, `mesh.su2`) et rapport de synthèse (PDF / Markdown).
+> <!-- PHOTO 1: Main application overview (Modeling workspace with the flying wing in 3D view, Outliner, and Properties Editor) -->
+> ![DroneOpt Studio 3D overview](docs/images/overview_studio.png)
 
 ---
 
-## Prérequis
+## Key Features
 
-### Dépendances Python
-Les bibliothèques principales (listées dans `requirements.txt`) incluent :
+- **3D Parametric Design**: Modeling of flying wings (B-splines, camber, nonlinear twist, reflex airfoils), winglets, vertical fins (`FinConfig`: none, central, or twin fin), and rear propulsion unit (`PropellerConfig`: ogive spinner, hub, and twisted blades).
+- **Mass Breakdown & Stability**: Automatic calculation of total mass, moments of inertia ($I_{xx}, I_{yy}, I_{zz}$), center of gravity ($X_{CG}, Z_{CG}$), static margin (target SM between 3% and 8%), and directional stability ($C_{n_\beta}$).
+- **Multi-Objective Optimization (NSGA-II)**: Coupling between the AeroSandbox aerodynamic solver (VLM + 2D polars) and a parallelized genetic algorithm with live Pareto front tracking.
+- **CFD Wind Tunnel (Gmsh + SU2)**: Automatic volumetric mesh generation (Gmsh OpenCASCADE API), RANS simulation via `SU2_CFD` (with `MARKER_ACTDISK` actuator disk for the propeller), and multi-candidate batch validation.
+- **3D Studio Interface (Blender-style)**:
+  - **4 Workspaces**: *Modeling*, *Optimization*, *CFD Tunnel*, *Export & Fab*.
+  - **4 shading modes**: *Wireframe*, *Solid Clay*, *X-Ray* (internal view and CG / aerodynamic center markers), *CFD Physics* ($C_p$, Mach, and velocity fields).
+  - **Timeline / Dope Sheet**: Navigation through the NSGA-II generation history with 3D morphing and CFD particle animation.
+- **CAD & Manufacturing Export**: Watertight STL export for 3D printing, STEP B-Rep export, standalone CFD archive (`config.cfg`, `mesh.su2`), and summary report (PDF / Markdown).
+
+---
+
+## Prerequisites
+
+### Python Dependencies
+The core libraries (listed in `requirements.txt`) include:
 - `PySide6 >= 6.6.0`
 - `pyvistaqt >= 0.11.1`, `pyvista`
 - `pyqtgraph >= 0.13.3`
 - `qtawesome >= 1.3.0`
 - `gmsh`
 - `AeroSandbox`
-- `pytest-qt >= 4.3.1` (pour les tests)
+- `pytest-qt >= 4.3.1` (for testing)
 
-### Outils externes (optionnels — pour la CFD RANS)
+### External Tools (Optional — for RANS CFD)
 - **Gmsh** (`gmsh` / `gmsh.exe`)
-- **SU2** (`SU2_CFD`) et environnement MPI (`mpirun` ou `mpiexec`) accessibles dans le `PATH` système.
+- **SU2** (`SU2_CFD`) and an MPI environment (`mpirun` or `mpiexec`) available in the system `PATH`.
 
-> **Note :** Si `SU2_CFD` n'est pas installé localement, DroneOpt reste 100 % fonctionnel pour la modélisation 3D, le solveur VLM, le bilan structural, l'optimisation NSGA-II et l'export CAO.
+> **Note:** If `SU2_CFD` is not installed locally, DroneOpt remains 100% functional for 3D modeling, the VLM solver, structural analysis, NSGA-II optimization, and CAD export.
 
 ---
 
 ## Installation
 
-1. **Cloner le dépôt** :
+1. **Clone the repository**:
    ```bash
-   git clone <URL_DU_REPO>
+   git clone <REPO_URL>
    cd droneopt
    ```
 
-2. **Créer un environnement virtuel et installer les dépendances** :
+2. **Create a virtual environment and install dependencies**:
    ```bash
    python -m venv .venv
    source .venv/bin/activate        # macOS / Linux
@@ -59,75 +58,71 @@ Les bibliothèques principales (listées dans `requirements.txt`) incluent :
    pip install -r requirements.txt
    ```
 
-3. **Vérifier l'installation (optionnel)** :
+3. **Verify the installation (optional)**:
    ```bash
    pytest --tb=short -v tests/
    ```
-   *(En environnement sans affichage graphique / CI : `QT_QPA_PLATFORM=offscreen pytest --tb=short -v tests/`)*
+   *(In a headless / CI environment: `QT_QPA_PLATFORM=offscreen pytest --tb=short -v tests/`)*
 
 ---
 
-## Utilisation rapide
+## Quick Start
 
-### 1. Lancer l'application Desktop
+### 1. Launch the Desktop Application
 ```bash
 python run_desktop.py
 ```
 
-### 2. Workflow type dans l'interface
-1. **Configurer le drone (*Workspace Modeling*)** : Réglez la mission (vitesse, altitude, charge utile), la géométrie de l'aile, les winglets/dérives et l'hélice arrière via l'éditeur de propriétés. Vérifiez en temps réel les badges de **Marge Statique (SM)** et de **Masse Totale** dans le header.
-   > <!-- PHOTO 2 : Vue X-Ray montrant l'ossature interne, les composants et les sphères CG / Foyer -->
-   > ![Mode X-Ray et Bilan de Centrage](docs/images/xray_cg.png)
-   > *Emplacement photo : Mode X-Ray avec visualisation du centre de gravité et du foyer aérodynamique.*
+### 2. Typical Interface Workflow
+1. **Configure the drone (*Modeling workspace*)**: Set the mission parameters (speed, altitude, payload), wing geometry, winglets/fins, and rear propeller via the Properties Editor. Check the **Static Margin (SM)** and **Total Mass** badges in the header in real time.
+   > <!-- PHOTO 2: X-Ray view showing the internal structure, components, and CG / aerodynamic center spheres -->
+   > ![X-Ray mode and balance analysis](docs/images/xray_cg.png)
 
-2. **Optimiser (*Workspace Optimization*)** : Lancez l'algorithme NSGA-II pour explorer le compromis finesse / masse / stabilité et suivez la convergence en direct sur les graphiques PyQtGraph ou via la *Timeline*.
-   > <!-- PHOTO 3 : Workspace Optimization avec le front de Pareto PyQtGraph et la Timeline -->
-   > ![Optimisation NSGA-II et Front de Pareto](docs/images/optimization_pareto.png)
-   > *Emplacement photo : Workspace Optimization affichant les courbes de convergence et le front de Pareto.*
+2. **Optimize (*Optimization workspace*)**: Run the NSGA-II algorithm to explore the lift-to-drag / mass / stability trade-off and track convergence live on the PyQtGraph charts or via the *Timeline*.
+   > <!-- PHOTO 3: Optimization workspace with the PyQtGraph Pareto front and Timeline -->
+   > ![NSGA-II optimization and Pareto front](docs/images/optimization_pareto.png)
 
-3. **Valider en soufflerie (*Workspace CFD Tunnel*)** : Sélectionnez les meilleurs candidats du front de Pareto, lancez le maillage Gmsh et le calcul `SU2_CFD`, puis inspectez les champs de pression ($C_p$), plans de coupe et lignes de courant (*streamlines*).
-   > <!-- PHOTO 4 : Workspace CFD Tunnel avec champ Cp et lignes de courant autour de l'aile et de l'hélice -->
-   > ![Soufflerie Numérique 3D](docs/images/cfd_tunnel.png)
-   > *Emplacement photo : Post-traitement CFD 3D (champ de pression Cp et lignes de courant).*
+3. **Validate in the wind tunnel (*CFD Tunnel workspace*)**: Select the best candidates from the Pareto front, run Gmsh meshing and the `SU2_CFD` simulation, then inspect pressure fields ($C_p$), slice planes, and streamlines.
+   > <!-- PHOTO 4: CFD Tunnel workspace with Cp field and streamlines around the wing and propeller -->
+   > ![3D digital wind tunnel](docs/images/cfd_tunnel.png)
 
-4. **Exporter (*Workspace Export & Fab*)** : Générez le fichier `.stl` étanche (avec ou sans pales d'hélice) ou `.step` pour la fabrication, ou exportez le cas CFD et le rapport technique.
-   > <!-- PHOTO 5 : Export STL étanche / impression 3D -->
-   > ![Export CAO STL](docs/images/export_stl.png)
-   > *Emplacement photo : Modèle 3D prêt pour l'export STL/STEP.*
+4. **Export (*Export & Fab workspace*)**: Generate the watertight `.stl` file (with or without propeller blades) or `.step` file for manufacturing, or export the CFD case and technical report.
+   > <!-- PHOTO 5: Watertight STL export / 3D printing -->
+   > ![STL CAD export](docs/images/export_stl.png)
 
-### 3. Validation autonome en ligne de commande
-Pour exécuter une analyse aérodynamique indépendante (polaires $CL, CD, C_m, C_n$) avec un inventaire de masse personnalisé :
+### 3. Standalone Command-Line Validation
+To run an independent aerodynamic analysis ($CL, CD, C_m, C_n$ polars) with a custom mass inventory:
 ```bash
-python validation.py --mass-breakdown <chemin_fichier_masses>
+python validation.py --mass-breakdown <mass_breakdown_file_path>
 ```
 
 ---
 
-## Architecture du projet
+## Project Architecture
 
 ```text
 droneopt/
-├── run_desktop.py              # Point d'entrée de l'application desktop native
-├── validation.py               # Script de validation aérodynamique autonome (CLI)
-├── droneopt.spec               # Configuration PyInstaller (packaging multi-OS)
-├── requirements.txt            # Dépendances Python
+├── run_desktop.py              # Native desktop application entry point
+├── validation.py               # Standalone aerodynamic validation script (CLI)
+├── droneopt.spec               # PyInstaller configuration (cross-OS packaging)
+├── requirements.txt            # Python dependencies
 ├── droneopt/
-│   ├── config.py               # Dataclasses de configuration (PropellerConfig, FinConfig, etc.)
-│   ├── geometry.py             # Définition paramétrique de l'aile (VLM)
-│   ├── geometry_3d.py          # Reconstruction 3D, export STL/STEP, disque actuateur & maillage Gmsh
-│   ├── structure.py            # Bilan massique (MassBreakdown), inerties et centrage
-│   ├── aero.py                 # Solveur AeroSandbox (VLM) et dérivées de stabilité
-│   ├── evaluate.py             # Fonction d'évaluation et garde-fous physiques
-│   ├── optimizer.py            # Moteur d'optimisation NSGA-II
-│   ├── cfd_runner.py           # Orchestration asynchrone Gmsh / SU2_CFD
-│   ├── selection.py            # Classement hybride VLM + CFD du front de Pareto
-│   ├── service.py              # Couche de service métier
-│   └── desktop/                # Interface graphique native PySide6 / PyVistaQt / PyQtGraph
-│       ├── main_window.py      # Fenêtre principale, header KPI et docks
-│       ├── theme_blender.py    # Thème graphique QSS (Sombre / Clair)
-│       ├── workspaces.py       # Gestionnaire des 4 Workspaces
-│       ├── widgets/            # Composants UI (sliders, HUD, pie menu, timeline)
-│       ├── editors/            # Outliner, Properties, Viewport 3D, Analytics, Timeline
-│       └── tabs/               # Vues métier (Projet, Optimisation, Pareto CFD, 3D, Export)
-└── tests/                      # Suite de tests unitaires, d'intégration et UI (pytest)
+│   ├── config.py               # Configuration dataclasses (PropellerConfig, FinConfig, etc.)
+│   ├── geometry.py             # Parametric wing definition (VLM)
+│   ├── geometry_3d.py          # 3D reconstruction, STL/STEP export, actuator disk & Gmsh meshing
+│   ├── structure.py            # Mass breakdown (MassBreakdown), inertias, and balance
+│   ├── aero.py                 # AeroSandbox solver (VLM) and stability derivatives
+│   ├── evaluate.py             # Evaluation function and physical guardrails
+│   ├── optimizer.py            # NSGA-II optimization engine
+│   ├── cfd_runner.py           # Asynchronous Gmsh / SU2_CFD orchestration
+│   ├── selection.py            # Hybrid VLM + CFD Pareto front ranking
+│   ├── service.py              # Business service layer
+│   └── desktop/                # Native GUI (PySide6 / PyVistaQt / PyQtGraph)
+│       ├── main_window.py      # Main window, KPI header, and docks
+│       ├── theme_blender.py    # QSS graphical theme (Dark / Light)
+│       ├── workspaces.py       # Manager for the 4 workspaces
+│       ├── widgets/            # UI components (sliders, HUD, pie menu, timeline)
+│       ├── editors/            # Outliner, Properties, 3D Viewport, Analytics, Timeline
+│       └── tabs/               # Feature views (Project, Optimization, CFD Pareto, 3D, Export)
+└── tests/                      # Unit, integration, and UI test suite (pytest)
 ```
