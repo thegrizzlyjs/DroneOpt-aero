@@ -18,11 +18,11 @@ Dans les [versions publiées](https://github.com/thegrizzlyjs/OFPMOPS/releases),
 
 | Plateforme | Fichier | Vérification locale |
 |---|---|---|
-| Windows x64 | `droneopt.exe` | `Get-FileHash .\droneopt.exe -Algorithm SHA256` |
-| macOS Apple Silicon | `DroneOPT` | `shasum -a 256 DroneOPT` |
-| Linux x86_64 | `droneopt` | `sha256sum droneopt` |
+| Windows x64 | `droneopt-windows-x64.exe` | `Get-FileHash .\droneopt-windows-x64.exe -Algorithm SHA256` |
+| macOS Apple Silicon | `droneopt-macos-arm64` | `shasum -a 256 droneopt-macos-arm64` |
+| Linux x86_64 | `droneopt-linux-x86_64` | `sha256sum droneopt-linux-x86_64` |
 
-Ouvrez l’exécutable sous Windows. Sur macOS ou Linux, donnez-lui le droit d’exécution si nécessaire avec `chmod +x DroneOPT` ou `chmod +x droneopt`, puis lancez-le. À chaque démarrage, le binaire mono-fichier extrait ses bibliothèques dans un répertoire temporaire. Les pilotes graphiques et bibliothèques système restent nécessaires. Les builds actuels ne bénéficient pas d’une signature de distribution Windows ou d’une notarisation Apple.
+Ouvrez l’exécutable sous Windows. Sur macOS ou Linux, donnez-lui le droit d’exécution si nécessaire avec `chmod +x droneopt-macos-arm64` ou `chmod +x droneopt-linux-x86_64`, puis lancez-le. À chaque démarrage, le binaire mono-fichier extrait ses bibliothèques dans un répertoire temporaire. Les pilotes graphiques et bibliothèques système restent nécessaires. Les builds actuels ne bénéficient pas d’une signature de distribution Windows ou d’une notarisation Apple.
 
 Pour travailler depuis les sources, lancez `uv sync --locked` puis `uv run python -m droneopt`. Les options `--version` et `--self-test` fonctionnent aussi sur les binaires. L’autotest hors ligne contrôle les ressources, le calcul, un export STL et les quatre profils dans le Studio. Un code de sortie 1 indique un échec.
 
