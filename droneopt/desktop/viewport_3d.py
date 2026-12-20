@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import json
+import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -29,9 +31,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from droneopt.geometry_3d import build_propeller_3d_assembly
+from droneopt.geometry_3d import (
+    _resolve_propeller_config,
+    _resolve_tail_config,
+    build_propeller_3d_assembly,
+)
 from droneopt.service import select_cfd_result_file, select_render_backend
 
+from .i18n import tr
 from .theme import get_palette
 
 _TVData = TypeVar("_TVData", bound="pv.DataSet")
@@ -39,7 +46,7 @@ _TVData = TypeVar("_TVData", bound="pv.DataSet")
 if TYPE_CHECKING:
     import pyvista as pv
 
-    from droneopt.config import PropellerConfig
+    from droneopt.config import PropellerConfig, TailConfig
 
     from .offscreen import _HeadlessQtPlotter
 
@@ -221,6 +228,25 @@ def _resolve_scalar_key(requested: str, dataset: pv.DataSet | None) -> str | Non
     return None
 
 
+def load_cfd_case_metadata(vtu_path: str | Path) -> dict[str, Any] | None:
+    """Load adjacent SU2 case_metadata.json from a case directory or VTU path when available."""
+    raw = Path(vtu_path)
+    candidates = (
+        (raw / "case_metadata.json", raw.parent / "case_metadata.json")
+        if raw.is_dir()
+        else (raw.parent / "case_metadata.json", raw.parent.parent / "case_metadata.json")
+    )
+    for meta_path in candidates:
+        try:
+            if meta_path.is_file():
+                parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    return parsed
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
 def _streamlines_with_compat(
     dataset: pv.DataSet,
     *,
@@ -231,8 +257,8 @@ def _streamlines_with_compat(
     n_points: int = 40,
     max_length: float = 2.0,
     integration_direction: str = "both",
-    initial_step_length: float = 0.25,
-    max_step_length: float = 0.5,
+    initial_step_length: float = 0.05,
+    max_step_length: float = 0.25,
     terminal_speed: float = 1e-4,
     max_steps: int = 2000,
 ) -> pv.PolyData:
@@ -611,12 +637,27 @@ class AerodynamicViewport3D(QWidget):
         self.current_probe_actor = None
         self.last_probe_result = None
 
+    def _reference_scene_bounds(self) -> tuple[float, float, float, float, float, float] | None:
+        """Return aircraft-scale bounds by preferring mesh_surface over farfield mesh_volume."""
+        ds = (
+            self.mesh_surface
+            if (self.mesh_surface is not None and self.mesh_surface.n_points > 0)
+            else self.mesh_volume
+        )
+        if ds is None or ds.n_points == 0:
+            return None
+        bounds = tuple(float(v) for v in ds.bounds)
+        if len(bounds) != 6 or not all(math.isfinite(v) for v in bounds):
+            return None
+        return bounds
+
     def load_flow_results(
         self,
         vtu_path: str | Path,
         *,
         companion_surface_path: str | Path | None = None,
         propeller_cfg: PropellerConfig | None = None,
+        tail: TailConfig | None = None,
         propeller_mesh: pv.PolyData | None = None,
         x_te_root: float | None = None,
         scalar: str | None = None,
@@ -714,15 +755,43 @@ class AerodynamicViewport3D(QWidget):
         desired = scalar or default_scalar
         self.set_scalar_field(desired, cmap=self.active_cmap, auto_percentile=self.auto_percentile)
 
-        if propeller_mesh is not None or (propeller_cfg is not None and propeller_cfg.enabled):
+        meta = load_cfd_case_metadata(resolved_path)
+        eff_x_te_root = x_te_root
+        eff_tail = tail
+        eff_prop_cfg = propeller_cfg
+        if isinstance(meta, Mapping):
+            ref_meta = meta.get("reference")
+            if eff_x_te_root is None and isinstance(ref_meta, Mapping) and ref_meta.get("x_te_root_m") is not None:
+                try:
+                    cand_x = float(ref_meta["x_te_root_m"])
+                    if math.isfinite(cand_x):
+                        eff_x_te_root = cand_x
+                except (TypeError, ValueError):
+                    pass
+            if eff_tail is None and isinstance(meta.get("tail"), Mapping):
+                try:
+                    eff_tail = _resolve_tail_config(meta["tail"])
+                except (TypeError, ValueError, KeyError):
+                    eff_tail = None
+            meta_mode = str(meta.get("propulsion_mode") or "").strip().lower()
+            if meta_mode in {"none", "jet"} and propeller_mesh is None:
+                eff_prop_cfg = None
+            elif meta_mode == "propeller" and isinstance(meta.get("propeller"), Mapping) and eff_prop_cfg is not None:
+                try:
+                    eff_prop_cfg = _resolve_propeller_config(meta["propeller"])
+                except (TypeError, ValueError, KeyError):
+                    pass
+
+        if propeller_mesh is not None or (eff_prop_cfg is not None and eff_prop_cfg.enabled):
             te_x = (
-                float(x_te_root)
-                if x_te_root is not None
+                float(eff_x_te_root)
+                if eff_x_te_root is not None
                 else (float(self.mesh_surface.bounds[1]) if self.mesh_surface is not None else 0.0)
             )
             self.attach_propeller_mesh(
-                propeller_cfg,
+                eff_prop_cfg,
                 x_te_root=te_x,
+                tail=eff_tail,
                 propeller_mesh=propeller_mesh,
                 fuse_into_surface=False,
             )
@@ -740,8 +809,10 @@ class AerodynamicViewport3D(QWidget):
             "scalars": list(self.mesh_surface.point_data.keys()) if self.mesh_surface is not None else [],
         }
         self.osd_label.setText(
-            f"Chargé ({source_kind}) : {resolved_path.name} — champ {self.active_scalar} "
-            f"[{self.active_clim[0]:.3f}, {self.active_clim[1]:.3f}]"
+            tr(
+                f"Chargé ({source_kind}) : {resolved_path.name} — champ {self.active_scalar} "
+                f"[{self.active_clim[0]:.3f}, {self.active_clim[1]:.3f}]"
+            )
         )
         self.sig_scene_loaded.emit(info)
         return info
@@ -786,13 +857,14 @@ class AerodynamicViewport3D(QWidget):
         propeller_cfg: PropellerConfig | None = None,
         *,
         x_te_root: float = 0.36,
+        tail: TailConfig | None = None,
         propeller_mesh: pv.PolyData | None = None,
         fuse_into_surface: bool = False,
     ) -> pv.PolyData | None:
         """Attach or fuse a 3D propeller assembly (spinner + blades) seamlessly with the wing."""
         mesh = propeller_mesh
         if mesh is None and propeller_cfg is not None and propeller_cfg.enabled:
-            mesh = build_propeller_3d_assembly(propeller_cfg, x_te_root=float(x_te_root))
+            mesh = build_propeller_3d_assembly(propeller_cfg, x_te_root=float(x_te_root), tail=tail)
         if mesh is None or mesh.n_cells == 0:
             return None
 
@@ -816,6 +888,7 @@ class AerodynamicViewport3D(QWidget):
             roughness=0.4,
             smooth_shading=True,
             show_scalar_bar=False,
+            reset_camera=False,
             name="propeller_assembly",
         )
         self.plotter.render()
@@ -978,6 +1051,7 @@ class AerodynamicViewport3D(QWidget):
         cmap: str = "coolwarm",
         show_vectors: bool = False,
         glyph_factor: float = 0.015,
+        clip_bounds: tuple[float, float, float, float, float, float] | None = None,
     ) -> pv.PolyData | None:
         """Slice the CFD volume along an X/Y/Z (or XYZ) plane and optionally show velocity vectors."""
         import pyvista as pv
@@ -1007,6 +1081,30 @@ class AerodynamicViewport3D(QWidget):
         else:
             raise ValueError(f"Normale de coupe invalide : {normal!r} ('X', 'Y', 'Z' ou 'XYZ' attendu).")
 
+        if clip_bounds is not None and slice_poly.n_cells > 0:
+            bx0, bx1, by0, by1, bz0, bz1 = (float(v) for v in clip_bounds)
+            if axis == "X":
+                bx0, bx1 = min(bx0, float(position) - 0.05), max(bx1, float(position) + 0.05)
+            elif axis == "Y":
+                by0, by1 = min(by0, float(position) - 0.05), max(by1, float(position) + 0.05)
+            elif axis == "Z":
+                bz0, bz1 = min(bz0, float(position) - 0.05), max(bz1, float(position) + 0.05)
+            sb = slice_poly.bounds
+            exceeds = (
+                float(sb[0]) < bx0 - 1e-4
+                or float(sb[1]) > bx1 + 1e-4
+                or float(sb[2]) < by0 - 1e-4
+                or float(sb[3]) > by1 + 1e-4
+                or float(sb[4]) < bz0 - 1e-4
+                or float(sb[5]) > bz1 + 1e-4
+            )
+            if exceeds:
+                clipped = slice_poly.clip_box((bx0, bx1, by0, by1, bz0, bz1), invert=False).extract_surface(
+                    algorithm="dataset_surface"
+                )
+                if clipped.n_cells > 0:
+                    slice_poly = clipped
+
         self.current_slice_mesh = slice_poly
         if slice_poly.n_cells == 0:
             self.plotter.render()
@@ -1023,6 +1121,7 @@ class AerodynamicViewport3D(QWidget):
         add_kw: dict[str, Any] = {
             "lighting": False,
             "show_scalar_bar": False,
+            "reset_camera": False,
             "name": "cfd_slice",
         }
         if is_contour_only:
@@ -1051,6 +1150,7 @@ class AerodynamicViewport3D(QWidget):
                         glyphs,
                         color="#FACC15",
                         show_scalar_bar=False,
+                        reset_camera=False,
                         name="cfd_slice_vectors",
                     )
 
@@ -1156,6 +1256,7 @@ class AerodynamicViewport3D(QWidget):
             specular=0.35,
             specular_power=24.0,
             show_scalar_bar=False,
+            reset_camera=False,
             name="cfd_streamlines",
         )
         self.plotter.render()
@@ -1210,11 +1311,16 @@ class AerodynamicViewport3D(QWidget):
         cloud = pv.PolyData(np.vstack(marker_coords))
         b = self.current_streamlines_raw.bounds if self.current_streamlines_raw is not None else (0, 1, 0, 1, 0, 1)
         scale_len = max(0.05, float(max(b[1] - b[0], b[3] - b[2])))
+        ref_b = self._reference_scene_bounds()
+        if ref_b is not None:
+            ref_span = max(0.05, float(max(ref_b[1] - ref_b[0], ref_b[3] - ref_b[2])))
+            scale_len = min(scale_len, 1.5 * ref_span)
         sphere_glyphs = cloud.glyph(geom=pv.Sphere(radius=0.008 * scale_len), scale=False, orient=False)
         self.current_particles_actor = self.plotter.add_mesh(
             sphere_glyphs,
             color="#38BDF8",
             show_scalar_bar=False,
+            reset_camera=False,
             name="streamline_particles",
         )
         self.plotter.render()
@@ -1778,7 +1884,7 @@ class AerodynamicControlPanel(QFrame):
     def _on_generate_streamlines(self) -> None:
         if self._viewport is None or self._viewport.mesh_volume is None:
             return
-        b = self._viewport.mesh_volume.bounds
+        b = self._viewport._reference_scene_bounds() or self._viewport.mesh_volume.bounds
         cx = float(b[0] + 0.15 * (b[1] - b[0]))
         cy = 0.5 * float(b[2] + b[3])
         cz = 0.5 * float(b[4] + b[5])

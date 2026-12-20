@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import default_vector, keys_for
+from droneopt.desktop.i18n import translate_widget_tree
 from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.widgets.profile_selector_bar import ProfileSelectorBar
 
@@ -335,6 +336,7 @@ class AnalyticsDrawer(QFrame):
             " padding: 3px 8px; font-size: 11px;"
         )
         root.addWidget(self.lbl_active_candidate)
+        translate_widget_tree(self)
 
     def set_solver_state(
         self,

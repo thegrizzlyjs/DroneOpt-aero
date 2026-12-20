@@ -8,6 +8,8 @@ from PySide6.QtCore import QEvent, QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QEnterEvent, QKeyEvent, QMouseEvent, QPainter, QPaintEvent, QResizeEvent
 from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 
+from droneopt.desktop.i18n import tr
+
 
 def _infer_decimals(step: float) -> int:
     """Infer display precision from numerical step size."""
@@ -62,7 +64,7 @@ class StudioDragSlider(QWidget):
         """Initialize a compact 22 px Studio drag-slider with inline keyboard editing."""
         super().__init__(parent)
         self.setObjectName("StudioDragSlider")
-        self.label = str(label)
+        self.label = tr(str(label))
         self.min_val = float(min_val)
         self.max_val = float(max_val)
         if self.max_val < self.min_val:

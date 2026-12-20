@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import default_vector, keys_for
+from droneopt.desktop.i18n import tr, translate_widget_tree
 from droneopt.desktop.theme_studio import studio_icon
 
 TIMELINE_HEIGHT_PX: int = 95
@@ -487,6 +488,7 @@ class TimelineEditor(QFrame):
 
         self._refresh_counter_label()
         self._refresh_play_button_visual()
+        translate_widget_tree(self)
 
     def _build_transport_bar(self) -> None:
         self.transport_bar = QFrame(self)
@@ -504,8 +506,8 @@ class TimelineEditor(QFrame):
         self.combo_mode = QComboBox(self.transport_bar)
         self.combo_mode.setObjectName("TimelineModeCombo")
         self.combo_mode.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.combo_mode.addItem("NSGA-II Morphing", MODE_EVOLUTION)
-        self.combo_mode.addItem("CFD Particules", MODE_CFD_PARTICLES)
+        self.combo_mode.addItem(tr("NSGA-II Morphing"), MODE_EVOLUTION)
+        self.combo_mode.addItem(tr("CFD Particules"), MODE_CFD_PARTICLES)
         self.combo_mode.setFixedHeight(22)
         self.combo_mode.currentIndexChanged.connect(self._on_mode_combo_changed)
         bar.addWidget(self.combo_mode)

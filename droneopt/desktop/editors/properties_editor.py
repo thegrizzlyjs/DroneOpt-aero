@@ -43,6 +43,7 @@ from droneopt.config import (
     planform,
     variables_for,
 )
+from droneopt.desktop.i18n import tr, translate_widget_tree
 from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.widgets import CollapsibleSection, StudioDragSlider
 from droneopt.structure import AircraftMassBreakdown, compute_mass_and_cg
@@ -309,12 +310,14 @@ class PropertiesEditor(QFrame):
         sec_airfoil = CollapsibleSection("Profils & Vrillage", expanded=True)
         self.combo_wing_profile = QComboBox()
         self.combo_wing_profile.setObjectName("ComboRootProfile")
-        self.combo_wing_profile.addItems([*AIRFOIL_PRESETS.keys(), "Personnalisé"])
+        for _prof in (*AIRFOIL_PRESETS.keys(), "Personnalisé"):
+            self.combo_wing_profile.addItem(tr(_prof), _prof)
         self.combo_wing_profile.currentIndexChanged.connect(lambda _i: self._on_root_profile_selected())
         sec_airfoil.add_widget(self.combo_wing_profile)
         self.combo_tip_profile = QComboBox()
         self.combo_tip_profile.setObjectName("ComboTipProfile")
-        self.combo_tip_profile.addItems(["Identique emplanture", *AIRFOIL_PRESETS.keys()])
+        for _prof in ("Identique emplanture", *AIRFOIL_PRESETS.keys()):
+            self.combo_tip_profile.addItem(tr(_prof), _prof)
         self.combo_tip_profile.currentIndexChanged.connect(lambda _i: self._on_control_edited())
         sec_airfoil.add_widget(self.combo_tip_profile)
         sec_airfoil.add_widget(self._make_slider("tw_tip", "Vrillage bout", -3.5, -10.0, 5.0, 0.25, "°"))
@@ -352,7 +355,8 @@ class PropertiesEditor(QFrame):
         )
         self.combo_fin_mode = QComboBox()
         self.combo_fin_mode.setObjectName("ComboFinMode")
-        self.combo_fin_mode.addItems(["Aucune", "Simple dérive", "Double dérive"])
+        for _fm in ("Aucune", "Simple dérive", "Double dérive"):
+            self.combo_fin_mode.addItem(tr(_fm), _fm)
         self.combo_fin_mode.currentIndexChanged.connect(lambda _i: self._on_fin_mode_changed())
 
         fin_mode_card = QFrame(self.stack_host)
@@ -669,8 +673,11 @@ class PropertiesEditor(QFrame):
         sec_nsga = CollapsibleSection("Hyperparamètres NSGA-II", expanded=True)
         self.combo_effort = QComboBox()
         self.combo_effort.setObjectName("ComboNsgaEffort")
-        self.combo_effort.addItems([*EFFORT_PRESETS.keys(), "Personnalisé"])
-        self.combo_effort.setCurrentText("Standard")
+        for _eff in (*EFFORT_PRESETS.keys(), "Personnalisé"):
+            self.combo_effort.addItem(tr(_eff), _eff)
+        _std_idx = self.combo_effort.findData("Standard")
+        if _std_idx >= 0:
+            self.combo_effort.setCurrentIndex(_std_idx)
         self.combo_effort.currentIndexChanged.connect(lambda _i: self._on_effort_preset_selected())
         sec_nsga.add_widget(self.combo_effort)
         sec_nsga.add_widget(self._make_slider("pop_size", "Population", 120.0, 10.0, 600.0, 4.0, "", decimals=0))
@@ -743,6 +750,7 @@ class PropertiesEditor(QFrame):
 
         self.import_advanced_editor = ImportAdvancedEditor(self.stack_host)
         self.stacked_layout.addWidget(self._wrap_scroll_page([self.import_advanced_editor], self.stack_host))
+        translate_widget_tree(self)
 
     @property
     def active_tab_index(self) -> int:
@@ -773,7 +781,7 @@ class PropertiesEditor(QFrame):
         if not btn.isChecked():
             btn.setChecked(True)
         self.stacked_layout.setCurrentIndex(idx)
-        self.lbl_page_title.setText(PROPERTIES_TABS_SPEC[idx][1])
+        self.lbl_page_title.setText(tr(PROPERTIES_TABS_SPEC[idx][1]))
         self.tabChanged.emit(idx, self._tab_keys[idx])
         return idx
 
@@ -829,11 +837,17 @@ class PropertiesEditor(QFrame):
             self.sliders["excess_drag"].set_value_silent(job.mission.excess_drag)
             self.sliders["oswald_efficiency"].set_value_silent(job.mission.oswald_efficiency)
             root_prof = getattr(job, "root_profile", "MH 60 (Réf. Reflex)")
-            if self.combo_wing_profile.findText(root_prof) >= 0:
-                self.combo_wing_profile.setCurrentText(root_prof)
+            r_idx = self.combo_wing_profile.findData(root_prof)
+            if r_idx < 0:
+                r_idx = self.combo_wing_profile.findText(root_prof)
+            if r_idx >= 0:
+                self.combo_wing_profile.setCurrentIndex(r_idx)
             tip_prof = getattr(job, "tip_profile", "Identique emplanture")
-            if self.combo_tip_profile.findText(tip_prof) >= 0:
-                self.combo_tip_profile.setCurrentText(tip_prof)
+            t_idx = self.combo_tip_profile.findData(tip_prof)
+            if t_idx < 0:
+                t_idx = self.combo_tip_profile.findText(tip_prof)
+            if t_idx >= 0:
+                self.combo_tip_profile.setCurrentIndex(t_idx)
 
             # Appendages
             self.sec_winglets.set_section_enabled(job.winglets.enabled)
@@ -846,12 +860,10 @@ class PropertiesEditor(QFrame):
             self._fin_use_tip_chord = job.fins.tip_chord_m is not None
             self.sec_fins.set_section_enabled(job.fins.enabled)
             self.combo_fin_layout.setCurrentText(job.fins.layout)
-            if not job.fins.enabled:
-                self.combo_fin_mode.setCurrentText("Aucune")
-            elif job.fins.is_twin:
-                self.combo_fin_mode.setCurrentText("Double dérive")
-            else:
-                self.combo_fin_mode.setCurrentText("Simple dérive")
+            fm_key = "Aucune" if not job.fins.enabled else ("Double dérive" if job.fins.is_twin else "Simple dérive")
+            fm_idx = self.combo_fin_mode.findData(fm_key)
+            if fm_idx >= 0:
+                self.combo_fin_mode.setCurrentIndex(fm_idx)
             self.sliders["fin_height"].set_value_silent(job.fins.height_m)
             self.sliders["fin_chord"].set_value_silent(job.fins.root_chord_m)
             self.sliders["fin_taper"].set_value_silent(job.fins.taper_ratio)
@@ -1015,7 +1027,7 @@ class PropertiesEditor(QFrame):
     def _on_root_profile_selected(self) -> None:
         if self._syncing:
             return
-        name = self.combo_wing_profile.currentText()
+        name = str(self.combo_wing_profile.currentData() or self.combo_wing_profile.currentText())
         preset = AIRFOIL_PRESETS.get(name)
         if preset is not None:
             self._syncing = True
@@ -1048,7 +1060,7 @@ class PropertiesEditor(QFrame):
     def _on_effort_preset_selected(self) -> None:
         if self._syncing:
             return
-        name = self.combo_effort.currentText()
+        name = str(self.combo_effort.currentData() or self.combo_effort.currentText())
         preset = EFFORT_PRESETS.get(name)
         if preset is not None:
             self._syncing = True
@@ -1144,30 +1156,37 @@ class PropertiesEditor(QFrame):
                 f"color: {color}; font-weight: 700; font-size: 11px; padding: 1px 4px;"
             )
 
+    def _set_fin_mode_key(self, key: str) -> None:
+        idx = self.combo_fin_mode.findData(key)
+        if idx >= 0:
+            self.combo_fin_mode.setCurrentIndex(idx)
+        else:
+            self.combo_fin_mode.setCurrentText(tr(key))
+
     def set_fin_mode(self, mode: str) -> str:
         """Select fin configuration mode ('none'/'Aucune', 'central'/'Simple dérive', 'twin'/'Double dérive')."""
         norm = str(mode).strip().lower()
         if norm in {"none", "aucune", "off"}:
-            self.combo_fin_mode.setCurrentText("Aucune")
-        elif norm in {"twin", "double", "double dérive"}:
-            self.combo_fin_mode.setCurrentText("Double dérive")
-        elif norm in {"central", "single", "simple", "simple dérive"}:
+            self._set_fin_mode_key("Aucune")
+        elif norm in {"twin", "double", "double dérive", "twin fins"}:
+            self._set_fin_mode_key("Double dérive")
+        elif norm in {"central", "single", "simple", "simple dérive", "single fin"}:
             if norm == "single":
                 self._syncing = True
                 try:
                     self.combo_fin_layout.setCurrentText("single")
                 finally:
                     self._syncing = False
-            self.combo_fin_mode.setCurrentText("Simple dérive")
+            self._set_fin_mode_key("Simple dérive")
         return self.combo_fin_mode.currentText()
 
     def set_propulsion_mode(self, mode: str) -> str:
-        """Switch active propulsion mode ('propeller', 'jet', 'none' or French UI labels)."""
+        """Switch active propulsion mode ('propeller', 'jet', 'none' or French/English UI labels)."""
         norm = str(mode).strip().lower()
         target_code = "none"
-        if norm in {"propeller", "prop", "hélice", "hélice pusher"}:
+        if norm in {"propeller", "prop", "hélice", "hélice pusher", "pusher propeller"}:
             target_code = "propeller"
-        elif norm in {"jet", "edf", "micro_turbine", "réacteur-edf", "réacteur / edf"}:
+        elif norm in {"jet", "edf", "micro_turbine", "réacteur-edf", "réacteur / edf", "jet / edf"}:
             target_code = "jet"
         idx = self.combo_propulsion_mode.findData(target_code)
         if idx >= 0:
@@ -1207,7 +1226,7 @@ class PropertiesEditor(QFrame):
     def _on_fin_mode_changed(self) -> None:
         if self._syncing:
             return
-        mode_txt = self.combo_fin_mode.currentText()
+        mode_txt = str(self.combo_fin_mode.currentData() or self.combo_fin_mode.currentText())
         self._syncing = True
         try:
             if mode_txt == "Aucune":
@@ -1236,11 +1255,11 @@ class PropertiesEditor(QFrame):
         self._syncing = True
         try:
             if not self.sec_fins.is_section_enabled:
-                self.combo_fin_mode.setCurrentText("Aucune")
+                self._set_fin_mode_key("Aucune")
             elif layout_txt == "twin":
-                self.combo_fin_mode.setCurrentText("Double dérive")
+                self._set_fin_mode_key("Double dérive")
             else:
-                self.combo_fin_mode.setCurrentText("Simple dérive")
+                self._set_fin_mode_key("Simple dérive")
             self._update_fin_controls_visibility()
         finally:
             self._syncing = False
@@ -1253,11 +1272,11 @@ class PropertiesEditor(QFrame):
         self._syncing = True
         try:
             if not self.sec_fins.is_section_enabled:
-                self.combo_fin_mode.setCurrentText("Aucune")
+                self._set_fin_mode_key("Aucune")
             elif self.combo_fin_layout.currentText() == "twin":
-                self.combo_fin_mode.setCurrentText("Double dérive")
+                self._set_fin_mode_key("Double dérive")
             else:
-                self.combo_fin_mode.setCurrentText("Simple dérive")
+                self._set_fin_mode_key("Simple dérive")
             self._update_fin_controls_visibility()
         finally:
             self._syncing = False
@@ -1387,8 +1406,8 @@ class PropertiesEditor(QFrame):
         job.mission.cap_sigma_pa = float(self.sliders["cap_sigma_mpa"].value) * 1e6
         job.mission.spar_knockdown = float(self.sliders["spar_knockdown"].value)
 
-        job.root_profile = self.combo_wing_profile.currentText() or job.root_profile
-        job.tip_profile = self.combo_tip_profile.currentText() or job.tip_profile
+        job.root_profile = str(self.combo_wing_profile.currentData() or self.combo_wing_profile.currentText() or job.root_profile)
+        job.tip_profile = str(self.combo_tip_profile.currentData() or self.combo_tip_profile.currentText() or job.tip_profile)
 
         # Synchroniser les bornes/actifs depuis le tableau NSGA-II d'abord
         for row, var_key in enumerate(self._bounds_keys):

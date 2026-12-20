@@ -168,7 +168,7 @@ class PostProc3DTab(QWidget):
     def _on_toolbar_streamlines(self) -> None:
         if self._viewport is None or self._viewport.mesh_volume is None:
             return
-        b = self._viewport.mesh_volume.bounds
+        b = self._viewport._reference_scene_bounds() or self._viewport.mesh_volume.bounds
         seed = (float(b[0] + 0.15 * (b[1] - b[0])), 0.5 * float(b[2] + b[3]), 0.5 * float(b[4] + b[5]))
         self._viewport.generate_streamlines(seed_point=seed, radius=0.20, n_points=50)
 

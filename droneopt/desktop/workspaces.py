@@ -59,6 +59,7 @@ from droneopt.desktop.editors.timeline_editor import (
     MODE_EVOLUTION,
     TimelineEditor,
 )
+from droneopt.desktop.i18n import get_language, set_language, tr, translate_widget_tree
 from droneopt.desktop.theme_studio import apply_studio_theme, studio_icon
 from droneopt.desktop.viewport_3d import is_headless_qt
 from droneopt.desktop.widgets.profile_selector_bar import ProfileSelectorBar
@@ -1127,19 +1128,19 @@ class WorkspaceTopBar(QFrame):
         self.last_telemetry_snapshot = snapshot
         text = str(snapshot["text"])
         self.lbl_system_status.setText(text)
-        self.lbl_system_status.setToolTip(str(snapshot["tooltip"]))
+        self.lbl_system_status.setToolTip(tr(str(snapshot["tooltip"])))
         return text
 
     def _apply_run_solver_style(self, *, running: bool) -> None:
         if running:
-            self.btn_run_solver.setText("■ Arrêter")
+            self.btn_run_solver.setText(tr("■ Arrêter"))
             self.btn_run_solver.setStyleSheet(
                 "QPushButton { background-color: #E05252; border: 1px solid #E05252;"
                 " border-radius: 4px; padding: 2px 10px; font-size: 11px; font-weight: 700; color: #FFFFFF; }"
                 "QPushButton:hover { background-color: #EF4444; }"
             )
         else:
-            self.btn_run_solver.setText("▶ Lancer Solveur")
+            self.btn_run_solver.setText(tr("▶ Lancer Solveur"))
             self.btn_run_solver.setStyleSheet(
                 "QPushButton { background-color: #E87D0D; border: 1px solid #E87D0D;"
                 " border-radius: 4px; padding: 2px 10px; font-size: 11px; font-weight: 700; color: #1A1A1A; }"
@@ -1657,19 +1658,20 @@ class CfdBatchDrawer(QFrame):
 
     def set_candidate_status(self, idx: int, design_id: str, status_text: str) -> None:
         """Update live candidate status string in the CFD table."""
+        status_disp = tr(status_text)
         if 0 <= idx < self.table.rowCount():
             it_id = self.table.item(idx, 0)
             if it_id is not None and not it_id.text():
                 it_id.setText(design_id)
             it_st = self.table.item(idx, 1)
             if it_st is None:
-                it_st = QTableWidgetItem(status_text)
+                it_st = QTableWidgetItem(status_disp)
                 it_st.setFlags(it_st.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self.table.setItem(idx, 1, it_st)
             else:
-                it_st.setText(status_text)
+                it_st.setText(status_disp)
         if 0 <= idx < len(self._rows_data):
-            self._rows_data[idx]["status"] = status_text
+            self._rows_data[idx]["status"] = status_disp
 
     def populate_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
         """Populate 7-column VLM vs CFD comparison table without failing on None/NaN values."""
@@ -1703,7 +1705,7 @@ class CfdBatchDrawer(QFrame):
                 except (TypeError, ValueError):
                     delta_ld_pct = None
 
-            status_str = str(row.get("status", "En attente"))
+            status_str = tr(str(row.get("status", "En attente")))
             err_msg = str(row.get("error_message") or "")
             vals = (
                 str(row.get("id") or row.get("design_id") or f"#{r_idx + 1:03d}"),
@@ -1783,6 +1785,7 @@ class StudioWorkspaceManager(QWidget):
         self._active_design_vector: list[float] | None = None
         self._last_vlm_payload: dict[str, Any] | None = None
         self._last_cfd_results: list[BatchCfdCandidateResult] = []
+        self._last_cfd_rows: list[dict[str, Any]] = []
         self._last_cfd_vtu_paths: list[Path | None] = []
         self._nsga2_log_offset: int = 0
         self._custom_shortcuts: dict[str, str] = dict(DEFAULT_SHORTCUTS)
@@ -2024,13 +2027,14 @@ class StudioWorkspaceManager(QWidget):
             self.restore_workspace_state()
         else:
             self.set_workspace("Modeling")
+        translate_widget_tree(self)
         if self._auto_eval_vlm_on_start:
             QTimer.singleShot(150, lambda: self.evaluate_vlm())
 
     def check_solvers(self) -> None:
         """Start the application-level probe without blocking the Qt event loop."""
         self._use_internal()
-        self.cfd_drawer.solver_indicator.setText("Vérification CFD…")
+        self.cfd_drawer.solver_indicator.setText(tr("Vérification CFD…"))
         self.cfd_drawer.setup_dialog.refresh(prompt=True)
 
     def _use_internal(self) -> None:
@@ -2048,14 +2052,14 @@ class StudioWorkspaceManager(QWidget):
         drawer = self.cfd_drawer
         drawer.solver_indicator.setText(text)
         drawer.solver_indicator.setToolTip(
-            "Les audits Top N nécessitent SU2. OpenFOAM est disponible pour les cas compatibles."
+            tr("Les audits Top N nécessitent SU2. OpenFOAM est disponible pour les cas compatibles.")
             if foam.ready
             else text
         )
         self.properties_editor.combo_cfd_solver.setCurrentText("su2" if su2.ready else "fallback")
-        drawer.btn_audit_current.setText("Auditer Géométrie Courante" if su2.ready else "Évaluer en VLM")
+        drawer.btn_audit_current.setText(tr("Auditer Géométrie Courante" if su2.ready else "Évaluer en VLM"))
         drawer.btn_launch_batch.setEnabled(su2.ready)
-        drawer.btn_launch_batch.setToolTip("Audit RANS" if su2.ready else "Installez SU2 pour auditer le front.")
+        drawer.btn_launch_batch.setToolTip(tr("Audit RANS" if su2.ready else "Installez SU2 pour auditer le front."))
 
     @property
     def active_workspace(self) -> str:
@@ -2190,7 +2194,7 @@ class StudioWorkspaceManager(QWidget):
             self.solver_console.appendPlainText(txt)
 
     def _set_status_message(self, message: str, *, is_error: bool = False) -> None:
-        self.lbl_status_message.setText(message)
+        self.lbl_status_message.setText(tr(message))
         color = "#E05252" if is_error else "#9E9E9E"
         weight = "700" if is_error else "400"
         self.lbl_status_message.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: {weight};")
@@ -2237,9 +2241,9 @@ class StudioWorkspaceManager(QWidget):
     def _on_browse_vtu_clicked(self) -> None:
         picked, _ = QFileDialog.getOpenFileName(
             self,
-            "Charger un résultat CFD (.vtu / .vtk)",
+            tr("Charger un résultat CFD (.vtu / .vtk)"),
             "runs",
-            "Fichiers VTU/VTK (*.vtu *.vtk);;Tous les fichiers (*)",
+            tr("Fichiers VTU/VTK (*.vtu *.vtk);;Tous les fichiers (*)"),
         )
         if picked:
             self._load_vtu_into_viewport(picked)
@@ -2561,6 +2565,7 @@ class StudioWorkspaceManager(QWidget):
             cfd_scalar_field=cfd_field,
             custom_shortcuts=dict(self._custom_shortcuts),
             recent_projects=list(self._recent_projects),
+            language=get_language(),
         )
 
     def apply_workspace_state(self, state: WorkspaceState) -> None:
@@ -2568,6 +2573,8 @@ class StudioWorkspaceManager(QWidget):
         self._custom_shortcuts = dict(state.custom_shortcuts)
         self._recent_projects = list(state.recent_projects)
         self._last_splitter_sizes = {k: list(v) for k, v in state.splitters.items()}
+        if state.language:
+            set_language(state.language)
 
         if bool(state.dark_mode) != self._dark_mode:
             self._dark_mode = bool(state.dark_mode)
@@ -3281,12 +3288,27 @@ class StudioWorkspaceManager(QWidget):
         try:
             info = loader(str(vtu_path))
             self.append_log(f"[CFD VTK] Chargé -> {vtu_path}")
+            if self.chk_slice.isChecked():
+                self._on_tunnel_slice_changed()
+            if self.chk_streamlines.isChecked():
+                self._on_tunnel_streamlines_toggled(True)
+            if self.chk_isosurface.isChecked():
+                self._on_tunnel_isosurface_changed()
             return info if isinstance(info, dict) else {}
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             self._report_error("VTK", f"Impossible de charger {vtu_path}: {exc}")
             return None
 
     def _on_cfd_table_row_selected(self, row_idx: int) -> None:
+        if 0 <= row_idx < len(self._last_cfd_rows):
+            raw_x = self._last_cfd_rows[row_idx].get("x")
+            if isinstance(raw_x, Sequence) and not isinstance(raw_x, (str, bytes)) and len(raw_x) > 0:
+                vec = [float(v) for v in raw_x]
+                self._active_design_vector = vec
+                if hasattr(self.viewport_studio, "_current_vector"):
+                    import numpy as np
+
+                    self.viewport_studio._current_vector = np.asarray(vec, dtype=float)
         if 0 <= row_idx < len(self._last_cfd_vtu_paths):
             vtu = self._last_cfd_vtu_paths[row_idx]
             if vtu is not None and vtu.is_file():
@@ -3334,13 +3356,13 @@ class StudioWorkspaceManager(QWidget):
                 row["delta_ld_pct"] = res.delta_ld_pct
                 row["error_message"] = res.error_message
                 if res.status in {"SUCCESS", "SKIPPED"} and not res.cauchy_converged:
-                    row["status"] = "Non convergé"
+                    row["status"] = tr("Non convergé")
                 elif res.status == "SUCCESS":
-                    row["status"] = "Convergé"
+                    row["status"] = tr("Convergé")
                 elif res.status == "SKIPPED":
-                    row["status"] = "Convergé (Cache)"
+                    row["status"] = tr("Convergé (Cache)")
                 else:
-                    row["status"] = "Erreur"
+                    row["status"] = tr("Erreur")
 
                 if res.folder_path:
                     cpath = Path(res.folder_path)
@@ -3357,6 +3379,7 @@ class StudioWorkspaceManager(QWidget):
         if best_vtu is None:
             best_vtu = next((p for p in vtu_paths if p is not None), None)
 
+        self._last_cfd_rows = merged_rows
         self._last_cfd_vtu_paths = vtu_paths
         self.cfd_drawer.populate_rows(merged_rows)
         has_valid_cfd = any(r.status in {"SUCCESS", "SKIPPED"} and

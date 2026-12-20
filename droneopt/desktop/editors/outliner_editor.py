@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import JobConfig
+from droneopt.desktop.i18n import tr, translate_widget_tree
 from droneopt.desktop.theme_studio import studio_icon
 
 ROLE_KEY = int(Qt.ItemDataRole.UserRole)
@@ -177,6 +178,7 @@ class OutlinerEditor(QFrame):
         root.addWidget(self.tree, stretch=1)
 
         self.populate_from_job(self._job)
+        translate_widget_tree(self)
 
     @property
     def collection_count(self) -> int:
@@ -201,7 +203,7 @@ class OutlinerEditor(QFrame):
                 wire_col = prev_wire.get(col_key, False)
                 col_item = self._make_tree_item(
                     key=col_key,
-                    label=col_label,
+                    label=tr(col_label),
                     context=col_ctx,
                     icon_name=col_icon,
                     visible=vis_col,
@@ -211,7 +213,7 @@ class OutlinerEditor(QFrame):
                 self._items_by_key[col_key] = col_item
 
                 for ch_key, ch_label, ch_ctx, ch_icon in children:
-                    dyn_label = self._resolve_item_label(ch_key, ch_label, self._job)
+                    dyn_label = tr(self._resolve_item_label(ch_key, ch_label, self._job))
                     vis_ch = prev_vis.get(ch_key, True)
                     wire_ch = prev_wire.get(ch_key, False)
                     ch_item = self._make_tree_item(
@@ -298,7 +300,7 @@ class OutlinerEditor(QFrame):
             item.setText(1, "")
         else:
             item.setText(1, "👁" if visible else "—")
-        item.setToolTip(1, "Afficher / masquer dans le Viewport 3D")
+        item.setToolTip(1, tr("Afficher / masquer dans le Viewport 3D"))
 
         wire_icon = studio_icon(
             "fa5s.border-all",
@@ -309,10 +311,10 @@ class OutlinerEditor(QFrame):
             item.setText(2, "")
         else:
             item.setText(2, "W" if wireframe else "·")
-        item.setToolTip(2, "Forcer le rendu filaire / rayon-X local")
+        item.setToolTip(2, tr("Forcer le rendu filaire / rayon-X local"))
 
     def find_item(self, key_or_label: str) -> QTreeWidgetItem | None:
-        """Resolve an Outliner item by exact key or case-insensitive label substring."""
+        """Resolve an Outliner item by exact key, canonical label, or translated label substring."""
         needle = str(key_or_label).strip()
         if not needle:
             return None
@@ -322,6 +324,12 @@ class OutlinerEditor(QFrame):
         for item in self._items_by_key.values():
             if lowered in item.text(0).lower():
                 return item
+        for col_key, col_label, _ctx, _icon, children in OUTLINER_COLLECTIONS_SPEC:
+            if lowered in col_label.lower() and col_key in self._items_by_key:
+                return self._items_by_key[col_key]
+            for ch_key, ch_label, _c_ctx, _c_icon in children:
+                if lowered in ch_label.lower() and ch_key in self._items_by_key:
+                    return self._items_by_key[ch_key]
         return None
 
     def bind_actor(self, key_or_label: str, actor: Any) -> None:

@@ -4,6 +4,7 @@ import qtawesome as qta
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QPushButton, QWidget
 
+from droneopt.desktop.i18n import tr
 from droneopt.selection import PROFILE_WEIGHTS
 
 
@@ -22,9 +23,10 @@ class ProfileSelectorBar(QWidget):
         icons = ("balance-scale", "shield-alt", "battery-full", "arrow-right")
         colors = ("#4772B3", "#6BBF4E", "#E5B567", "#E87D0D")
         for name, icon, color in zip(PROFILE_WEIGHTS, icons, colors, strict=True):
-            button = QPushButton(qta.icon("fa5s." + icon, color=color), "" if compact else name, self)
+            label = tr(name)
+            button = QPushButton(qta.icon("fa5s." + icon, color=color), "" if compact else label, self)
             button.setAccessibleName(name)
-            button.setToolTip(f"Priorité de la prochaine optimisation · {name}")
+            button.setToolTip(tr(f"Priorité de la prochaine optimisation · {label}"))
             button.setCheckable(True)
             button.setFixedHeight(24)
             if compact:

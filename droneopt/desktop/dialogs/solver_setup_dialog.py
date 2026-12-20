@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.cancellation import cancellation_scope, checkpoint
+from droneopt.desktop.i18n import translate_widget_tree
 from droneopt.solvers_manager import SOLVERS, Probe, default_source, discover, register, setup
 
 
@@ -107,6 +108,7 @@ class SolverSetupDialog(QDialog):
         self._prompt = False
         self.solver.currentTextChanged.connect(self._defaults)
         self._defaults(self.solver.currentText())
+        translate_widget_tree(self)
 
     def _defaults(self, solver: str) -> None:
         source, digest = default_source(solver)

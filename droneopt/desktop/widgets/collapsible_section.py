@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from droneopt.desktop.i18n import tr
+
 
 class CollapsibleSection(QFrame):
     """Compact 24 px collapsible section with optional header enable checkbox."""
@@ -41,7 +43,7 @@ class CollapsibleSection(QFrame):
             "}"
         )
 
-        self._title = str(title)
+        self._title = tr(str(title))
         self._expanded = bool(expanded)
 
         root = QVBoxLayout(self)
@@ -91,7 +93,7 @@ class CollapsibleSection(QFrame):
             self.enable_checkbox = QCheckBox(self.header_frame)
             self.enable_checkbox.setObjectName("CollapsibleEnableCheckbox")
             self.enable_checkbox.setChecked(bool(enabled_checked))
-            self.enable_checkbox.setToolTip(f"Activer / désactiver {self._title}")
+            self.enable_checkbox.setToolTip(tr(f"Activer / désactiver {self._title}"))
             self.enable_checkbox.toggled.connect(self._on_enable_toggled)
             hdr_layout.addWidget(self.enable_checkbox)
 

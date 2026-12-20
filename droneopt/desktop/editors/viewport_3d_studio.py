@@ -50,8 +50,9 @@ from droneopt.config import (
     keys_for,
     planform,
 )
+from droneopt.desktop.i18n import tr, translate_widget_tree
 from droneopt.desktop.theme_studio import studio_icon
-from droneopt.desktop.viewport_3d import AerodynamicViewport3D
+from droneopt.desktop.viewport_3d import AerodynamicViewport3D, load_cfd_case_metadata
 from droneopt.desktop.widgets import (
     CollapsibleSection,
     HudOverlayWidget,
@@ -61,6 +62,8 @@ from droneopt.desktop.widgets import (
 from droneopt.errors import DroneOptPhysicsError
 from droneopt.geometry import _fin_section_points_3d
 from droneopt.geometry_3d import (
+    _resolve_propeller_config,
+    _resolve_tail_config,
     build_afterbody_preview_parts,
     build_fins_preview_mesh,
     naca4412_modified_coordinates,
@@ -967,6 +970,7 @@ class AerodynamicViewportStudio(QWidget):
 
         self.set_job_config(self._job)
         self._reposition_overlays()
+        translate_widget_tree(self)
 
     @property
     def shading_mode(self) -> str:
@@ -1004,11 +1008,11 @@ class AerodynamicViewportStudio(QWidget):
         self.tool_buttons: dict[str, QPushButton] = {}
 
         tool_specs = (
-            ("select", "Sélection / Orbite Caméra (Échap)", "fa5s.mouse-pointer"),
-            ("probe", "Sonde Ponctuelle — Cp, |V|, δ (P)", "fa5s.crosshairs"),
-            ("slice", "Plan de Coupe Dynamique X/Y/Z (C)", "fa5s.cut"),
-            ("streamlines", "Peigne d'Injection de Lignes de Courant (S)", "fa5s.wind"),
-            ("ruler", "Réglage Métrique / Règle 3D (M)", "fa5s.ruler"),
+            ("select", tr("Sélection / Orbite Caméra (Échap)"), "fa5s.mouse-pointer"),
+            ("probe", tr("Sonde Ponctuelle — Cp, |V|, δ (P)"), "fa5s.crosshairs"),
+            ("slice", tr("Plan de Coupe Dynamique X/Y/Z (C)"), "fa5s.cut"),
+            ("streamlines", tr("Peigne d'Injection de Lignes de Courant (S)"), "fa5s.wind"),
+            ("ruler", tr("Réglage Métrique / Règle 3D (M)"), "fa5s.ruler"),
         )
         for key, tip, icon_name in tool_specs:
             btn = QPushButton(self.t_panel)
@@ -1764,10 +1768,50 @@ class AerodynamicViewportStudio(QWidget):
 
     def load_cfd_results(self, vtu_path: str | Path) -> dict[str, Any]:
         """Load an external SU2 VTU dataset and switch viewport into CFD Physics mode."""
-        prop_cfg = self._job.propeller if self._job.propeller.enabled else None
+        fallback_x_te: float | None = None
+        try:
+            design = decode(self._current_vector, self._job.param_mode, self._job.mission)
+            pf = planform(design)
+            fallback_x_te = float(pf.x_le[0]) + float(pf.c[0])
+        except (ValueError, TypeError, KeyError, IndexError):
+            fallback_x_te = None
+        fallback_tail = self._job.tail if self._job.tail.enabled else None
+        fallback_prop = (
+            self._job.propeller
+            if (self._job.active_propulsion_mode == "propeller" and self._job.propeller.enabled)
+            else None
+        )
+
+        meta = load_cfd_case_metadata(vtu_path)
+        resolved_x_te = fallback_x_te
+        resolved_tail = fallback_tail
+        prop_cfg = fallback_prop
+        if isinstance(meta, Mapping):
+            ref_meta = meta.get("reference")
+            if isinstance(ref_meta, Mapping) and ref_meta.get("x_te_root_m") is not None:
+                cand_x = _to_finite(ref_meta.get("x_te_root_m"))
+                if cand_x is not None:
+                    resolved_x_te = cand_x
+            if isinstance(meta.get("tail"), Mapping):
+                try:
+                    resolved_tail = _resolve_tail_config(meta["tail"])
+                except (ValueError, TypeError, KeyError):
+                    resolved_tail = fallback_tail
+            meta_mode = str(meta.get("propulsion_mode") or "").strip().lower()
+            if meta_mode in {"none", "jet"}:
+                prop_cfg = None
+            elif meta_mode == "propeller" and isinstance(meta.get("propeller"), Mapping):
+                try:
+                    resolved_prop = _resolve_propeller_config(meta["propeller"])
+                    prop_cfg = resolved_prop if (resolved_prop is not None and resolved_prop.enabled) else None
+                except (ValueError, TypeError, KeyError):
+                    prop_cfg = fallback_prop
+
         info = self.viewport_3d.load_flow_results(
             vtu_path,
             propeller_cfg=prop_cfg,
+            tail=resolved_tail,
+            x_te_root=resolved_x_te,
             cmap=self.combo_cmap.currentText() or "viridis",
         )
         if self.plotter is not None:
@@ -1788,11 +1832,11 @@ class AerodynamicViewportStudio(QWidget):
         for overlay in self._propulsion_overlays.values():
             self._safe_remove_actor(overlay)
         self._propulsion_overlays.clear()
-        self.prop_blades_actor = None
-        self.propeller_actor = None
+        self.prop_blades_actor = self.viewport_3d.current_propeller_actor
+        self.propeller_actor = self.viewport_3d.current_propeller_actor
         self.jet_nacelle_actor = None
         self._reset_tool_actor_refs()
-        self._sync_tool_slider_bounds()
+        self._sync_tool_slider_bounds(force_reset=True)
         self.main_surface_actor = self.viewport_3d.current_surface_actor
         active_scalar = str(info.get("active_scalar") or "Pressure_Coefficient")
         self._active_cfd_field = active_scalar
@@ -1915,25 +1959,87 @@ class AerodynamicViewportStudio(QWidget):
             try:
                 self.chk_clip_visible.setChecked(False)
                 self.chk_rake_visible.setChecked(False)
-                self.lbl_ruler_readout.setText("Distance : —")
+                self.lbl_ruler_readout.setText(tr("Distance : —"))
             finally:
                 self._syncing_tool_controls = False
 
     def _active_scene_bounds(self) -> tuple[float, float, float, float, float, float] | None:
-        """Return finite 3D bounds of the active volume or surface mesh."""
+        """Return aircraft-scale finite 3D bounds, preferring surface over farfield volume."""
         ds = (
-            self.viewport_3d.mesh_volume
-            if (self.viewport_3d.mesh_volume is not None and self.viewport_3d.mesh_volume.n_points > 0)
-            else self.viewport_3d.mesh_surface
+            self.viewport_3d.mesh_surface
+            if (self.viewport_3d.mesh_surface is not None and self.viewport_3d.mesh_surface.n_points > 0)
+            else self.viewport_3d.mesh_volume
         )
         if ds is None or ds.n_points == 0:
             return None
         bounds = tuple(float(v) for v in ds.bounds)
         if len(bounds) != 6 or not all(math.isfinite(v) for v in bounds):
             return None
+
+        # Guard against farfield-only datasets where mesh_surface itself is the outer boundary.
+        if _has_3d_volume_cells(self.viewport_3d.mesh_volume):
+            try:
+                pf = planform(decode(self._current_vector, self._job.param_mode, self._job.mission))
+                span_pf = max(0.4, float(pf.span))
+                if (bounds[3] - bounds[2]) > 4.0 * span_pf:
+                    x0 = float(np.min(pf.x_le))
+                    x_te = float(pf.x_le[0]) + float(pf.c[0])
+                    tail = self._job.tail
+                    if tail.enabled and tail.afterbody is not None:
+                        ab = tail.afterbody
+                        if ab.architecture in {"single_boom", "twin_boom"}:
+                            tail_len = max(float(ab.length_m), float(ab.boom_length_m) + float(ab.panel_chord_m))
+                        else:
+                            tail_len = float(ab.length_m)
+                    elif tail.enabled:
+                        tail_len = float(tail.length_m)
+                    else:
+                        tail_len = 0.0
+                    bounds = (
+                        x0,
+                        max(float(np.max(pf.x_le + pf.c)), x_te + tail_len),
+                        -0.5 * span_pf,
+                        0.5 * span_pf,
+                        -0.10 * span_pf,
+                        0.15 * span_pf,
+                    )
+            except (ValueError, TypeError, KeyError, IndexError):
+                pass
+
+        prop_mesh = self.viewport_3d.propeller_mesh
+        if prop_mesh is not None and prop_mesh.n_points > 0:
+            pb = tuple(float(v) for v in prop_mesh.bounds)
+            if len(pb) == 6 and all(math.isfinite(v) for v in pb):
+                bounds = (
+                    min(bounds[0], pb[0]),
+                    max(bounds[1], pb[1]),
+                    min(bounds[2], pb[2]),
+                    max(bounds[3], pb[3]),
+                    min(bounds[4], pb[4]),
+                    max(bounds[5], pb[5]),
+                )
         return bounds
 
-    def _sync_tool_slider_bounds(self) -> None:
+    def _slice_window_bounds(
+        self,
+        bounds: tuple[float, float, float, float, float, float],
+    ) -> tuple[float, float, float, float, float, float]:
+        """Compute a local wind-tunnel cutting window matched to aircraft bounds."""
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+        cx, cy, cz = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax)
+        dx = max(0.25, (xmax - xmin) * 1.20)
+        dy = max(0.25, (ymax - ymin) * 1.18)
+        dz = max(0.22, max((zmax - zmin) * 1.50, 0.30 * (ymax - ymin)))
+        return (
+            cx - 0.5 * dx,
+            cx + 0.5 * dx,
+            cy - 0.5 * dy,
+            cy + 0.5 * dy,
+            cz - 0.5 * dz,
+            cz + 0.5 * dz,
+        )
+
+    def _sync_tool_slider_bounds(self, *, force_reset: bool = False) -> None:
         """Align N-Panel slice and rake slider bounds with the active 3D scene bounds."""
         bounds = self._active_scene_bounds()
         if bounds is None or not hasattr(self, "slider_clip_pos"):
@@ -1941,6 +2047,7 @@ class AerodynamicViewportStudio(QWidget):
         xmin, xmax, ymin, ymax, zmin, zmax = bounds
         span_x = max(0.05, xmax - xmin)
         span_z = max(0.05, zmax - zmin)
+        has_3d_cfd = _has_3d_volume_cells(self.viewport_3d.mesh_volume)
 
         axis = (self.combo_clip_axis.currentText() or "X").strip().upper()
         ax_map = {"X": (xmin, xmax), "Y": (ymin, ymax), "Z": (zmin, zmax)}
@@ -1950,17 +2057,17 @@ class AerodynamicViewportStudio(QWidget):
         self._syncing_tool_controls = True
         try:
             self.slider_clip_pos.set_range(lo - pad, hi + pad)
-            if not (lo - pad <= self.slider_clip_pos.value <= hi + pad):
+            if force_reset or not (lo - pad <= self.slider_clip_pos.value <= hi + pad):
                 self.slider_clip_pos.set_value_silent(0.5 * (lo + hi))
 
             self.slider_rake_x.set_range(xmin - 0.35 * span_x, xmax + 0.50 * span_x)
-            default_x = xmin + 0.10 * span_x
-            if not (self.slider_rake_x.min_val <= self.slider_rake_x.value <= self.slider_rake_x.max_val):
+            default_x = (xmin - 0.08 * span_x) if has_3d_cfd else (xmin + 0.10 * span_x)
+            if force_reset or not (self.slider_rake_x.min_val <= self.slider_rake_x.value <= self.slider_rake_x.max_val):
                 self.slider_rake_x.set_value_silent(default_x)
 
             self.slider_rake_z.set_range(zmin - 0.60 * span_z - 0.15, zmax + 0.60 * span_z + 0.15)
             z_mid = 0.5 * (zmin + zmax)
-            if not (self.slider_rake_z.min_val <= self.slider_rake_z.value <= self.slider_rake_z.max_val):
+            if force_reset or not (self.slider_rake_z.min_val <= self.slider_rake_z.value <= self.slider_rake_z.max_val):
                 self.slider_rake_z.set_value_silent(z_mid)
         finally:
             self._syncing_tool_controls = False
@@ -2015,11 +2122,9 @@ class AerodynamicViewportStudio(QWidget):
         bounds = self._active_scene_bounds()
         if bounds is None:
             return
-        xmin, xmax, ymin, ymax, zmin, zmax = bounds
-        cx, cy, cz = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax)
-        dx = max(0.25, (xmax - xmin) * 1.15)
-        dy = max(0.25, (ymax - ymin) * 1.15)
-        dz = max(0.20, (zmax - zmin) * 1.35)
+        wx0, wx1, wy0, wy1, wz0, wz1 = self._slice_window_bounds(bounds)
+        cx, cy, cz = 0.5 * (wx0 + wx1), 0.5 * (wy0 + wy1), 0.5 * (wz0 + wz1)
+        dx, dy, dz = wx1 - wx0, wy1 - wy0, wz1 - wz0
 
         ax = str(axis).strip().upper()
         if ax == "Y":
@@ -2042,6 +2147,7 @@ class AerodynamicViewportStudio(QWidget):
             lighting=False,
             show_scalar_bar=False,
             pickable=False,
+            reset_camera=False,
             name="studio_slice_plane",
         )
         border = plane.extract_feature_edges(boundary_edges=True, feature_edges=False, manifold_edges=False)
@@ -2053,6 +2159,7 @@ class AerodynamicViewportStudio(QWidget):
                 lighting=False,
                 show_scalar_bar=False,
                 pickable=False,
+                reset_camera=False,
                 name="studio_slice_frame",
             )
 
@@ -2123,7 +2230,7 @@ class AerodynamicViewportStudio(QWidget):
         self._ruler_points = []
         self._last_ruler_point = None
         if hasattr(self, "lbl_ruler_readout"):
-            self.lbl_ruler_readout.setText("Distance : —")
+            self.lbl_ruler_readout.setText(tr("Distance : —"))
         if self._active_tool != "probe":
             self.hud_overlay.set_probe_text("")
         if self.plotter is not None:
@@ -2132,7 +2239,7 @@ class AerodynamicViewportStudio(QWidget):
     def _reset_ruler_on_right_click(self) -> None:
         """Reset active ruler measurement on right-click while keeping the ruler tool armed."""
         self.clear_ruler()
-        self.hud_overlay.set_probe_text("Règle 3D : mesure réinitialisée — cliquez P1 (Échap pour quitter)")
+        self.hud_overlay.set_probe_text(tr("Règle 3D : mesure réinitialisée — cliquez P1 (Échap pour quitter)"))
 
     def clear_tool_overlays(self, *, keep_tool: str | None = None) -> None:
         """Cleanly remove/hide VTK overlays for all T-Panel tools other than keep_tool."""
@@ -2205,16 +2312,20 @@ class AerodynamicViewportStudio(QWidget):
         ax = str(axis).strip().upper()
         if ax not in {"X", "Y", "Z"}:
             ax = "X"
+        bounds = self._active_scene_bounds()
+        has_3d_cfd = _has_3d_volume_cells(self.viewport_3d.mesh_volume)
+        clip_box = self._slice_window_bounds(bounds) if (bounds is not None and has_3d_cfd) else None
         self._render_slice_plane_gizmo(ax, float(pos_m))
         res = self.viewport_3d.update_orthogonal_slice(
             ax,
             float(pos_m),
             scalar=self._active_cfd_field,
             cmap=self.combo_cmap.currentText() or "coolwarm",
+            clip_bounds=clip_box,
         )
-        mode_tag = "CFD" if _has_3d_volume_cells(self.viewport_3d.mesh_volume) else "coupe"
+        mode_tag = "CFD" if has_3d_cfd else "coupe"
         self.hud_overlay.set_probe_text(
-            f"Plan de coupe : {ax} = {float(pos_m):.3f} m ({float(pos_m) * 1e3:.0f} mm, {mode_tag})"
+            tr(f"Plan de coupe : {ax} = {float(pos_m):.3f} m ({float(pos_m) * 1e3:.0f} mm, {mode_tag})")
         )
         return res
 
@@ -2267,6 +2378,7 @@ class AerodynamicViewportStudio(QWidget):
                 cmap=self.combo_cmap.currentText() or "turbo",
                 show_scalar_bar=False,
                 pickable=False,
+                reset_camera=False,
                 name="studio_rake_vectors",
             )
         return self.rake_vectors_actor
@@ -2329,6 +2441,7 @@ class AerodynamicViewportStudio(QWidget):
             color="#E87D0D",
             show_scalar_bar=False,
             pickable=False,
+            reset_camera=False,
             name="studio_rake_bar",
         )
         seed_coords = np.asarray(rake_line.points, dtype=float)
@@ -2339,6 +2452,7 @@ class AerodynamicViewportStudio(QWidget):
             color="#38BDF8",
             show_scalar_bar=False,
             pickable=False,
+            reset_camera=False,
             name="studio_rake_seeds",
         )
 
@@ -2348,7 +2462,13 @@ class AerodynamicViewportStudio(QWidget):
             self.plotter.render()
             return None
 
-        max_len = max(1.5, 2.2 * max(xmax - xmin, span_y))
+        span_x = max(0.20, xmax - xmin)
+        if has_3d_cfd:
+            integration_dir = "forward" if x_val <= (xmin + 0.15 * span_x) else "both"
+            max_len = max(1.2, 1.65 * max(span_x, span_y))
+        else:
+            integration_dir = "both"
+            max_len = max(1.5, 2.2 * max(span_x, span_y))
         tubes = self.viewport_3d.generate_streamlines(
             seed_point=p0,
             line_end=p1,
@@ -2361,6 +2481,7 @@ class AerodynamicViewportStudio(QWidget):
             opacity=0.88,
             n_sides=10,
             smooth_shading=True,
+            integration_direction=integration_dir,
         )
         if not has_3d_cfd:
             self._render_vlm_spanwise_rake_vectors(seed_coords, span_y)
@@ -2368,7 +2489,7 @@ class AerodynamicViewportStudio(QWidget):
 
         has_vlm = isinstance(self._last_vlm_metrics, Mapping) and bool(self._last_vlm_metrics.get("spanwise"))
         source_tag = "CFD 3D" if has_3d_cfd else ("VLM + flux" if has_vlm else "flux aperçu")
-        self.hud_overlay.set_probe_text(f"Peigne ({source_tag}) : {seeds} lignes | X={x_val:.2f} m, Z={z_val:.2f} m")
+        self.hud_overlay.set_probe_text(tr(f"Peigne ({source_tag}) : {seeds} lignes | X={x_val:.2f} m, Z={z_val:.2f} m"))
         return tubes
 
     def trigger_streamlines(self, n_seeds: int = 24, visible: bool = True) -> Any:
@@ -2730,6 +2851,13 @@ class AerodynamicViewportStudio(QWidget):
                                 new_actor.mapper.scalar_visibility = True
                                 setattr(self, actor_attr, new_actor)
                         self.propeller_actor = self.prop_blades_actor
+                    elif self.prop_blades_actor is not None:
+                        prop = self.prop_blades_actor.GetProperty()
+                        prop.SetRepresentationToSurface()
+                        prop.SetOpacity(1.0)
+                        qc = QColor("#94A3B8")
+                        prop.SetColor(qc.redF(), qc.greenF(), qc.blueF())
+                        self.prop_blades_actor.mapper.scalar_visibility = False
                 self._set_internal_structure_visibility(False)
 
             for key, actor in self._propulsion_overlays.items():

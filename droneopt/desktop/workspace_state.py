@@ -27,6 +27,19 @@ VALID_SHADING_MODES: tuple[str, ...] = (
     "X-Ray",
     "CFD Physics",
 )
+VALID_LANGUAGES: tuple[str, ...] = ("fr", "en")
+
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "fr": "fr",
+    "fra": "fr",
+    "french": "fr",
+    "français": "fr",
+    "francais": "fr",
+    "en": "en",
+    "eng": "en",
+    "english": "en",
+    "anglais": "en",
+}
 
 DEFAULT_SHORTCUTS: dict[str, str] = {
     "toggle_t_panel": "T",
@@ -159,6 +172,7 @@ class WorkspaceState:
     cfd_scalar_field: str = "Cp"
     custom_shortcuts: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_SHORTCUTS))
     recent_projects: list[str] = field(default_factory=list)
+    language: str = "fr"
 
     @classmethod
     def factory_defaults(cls) -> WorkspaceState:
@@ -234,6 +248,10 @@ class WorkspaceState:
         custom_shortcuts = _sanitize_shortcuts(raw.get("custom_shortcuts"))
         recent_projects = _sanitize_recent_projects(raw.get("recent_projects"))
 
+        lang_raw = raw.get("language", defaults.language)
+        lang_norm = _LANGUAGE_ALIASES.get(str(lang_raw).strip().lower(), "")
+        language = lang_norm if lang_norm in VALID_LANGUAGES else defaults.language
+
         state = cls(
             schema_version=SCHEMA_VERSION,
             active_workspace=active_workspace,
@@ -248,6 +266,7 @@ class WorkspaceState:
             cfd_scalar_field=cfd_scalar_field,
             custom_shortcuts=custom_shortcuts,
             recent_projects=recent_projects,
+            language=language,
         )
         return (state, False)
 
