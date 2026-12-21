@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from droneopt.config import default_vector, keys_for
-from droneopt.desktop.i18n import translate_widget_tree
+from droneopt.desktop.i18n import tr, translate_widget_tree
 from droneopt.desktop.theme_studio import studio_icon
 from droneopt.desktop.widgets.profile_selector_bar import ProfileSelectorBar
 
@@ -225,8 +225,8 @@ class AnalyticsDrawer(QFrame):
         self.convergence_plot.setBackground("#242424")
         self.convergence_plot.showGrid(x=True, y=True, alpha=0.22)
         self.convergence_plot.addLegend(offset=(8, 8))
-        self.convergence_plot.setLabel("bottom", "Génération")
-        self.convergence_plot.setLabel("left", "Fitness / L/D")
+        self.convergence_plot.setLabel("bottom", tr("Génération"))
+        self.convergence_plot.setLabel("left", tr("Fitness / L/D"))
         self.curve_mean_fitness = self.convergence_plot.plot(
             [],
             [],
@@ -273,8 +273,8 @@ class AnalyticsDrawer(QFrame):
         self.polar_cl_plot.setBackground("#242424")
         self.polar_cl_plot.showGrid(x=True, y=True, alpha=0.22)
         self.polar_cl_plot.addLegend(offset=(8, 8))
-        self.polar_cl_plot.setLabel("bottom", "Incidence α (°)")
-        self.polar_cl_plot.setLabel("left", "CL / Cm")
+        self.polar_cl_plot.setLabel("bottom", tr("Incidence α (°)"))
+        self.polar_cl_plot.setLabel("left", tr("CL / Cm"))
         self.curve_polar_cl = self.polar_cl_plot.plot(
             [], [], pen=pg.mkPen("#4A90E2", width=2), symbol="o", symbolSize=5, name="CL(α)"
         )
@@ -288,8 +288,8 @@ class AnalyticsDrawer(QFrame):
         self.polar_drag_plot.setBackground("#242424")
         self.polar_drag_plot.showGrid(x=True, y=True, alpha=0.22)
         self.polar_drag_plot.addLegend(offset=(8, 8))
-        self.polar_drag_plot.setLabel("bottom", "Incidence α (°)")
-        self.polar_drag_plot.setLabel("left", "L/D / 100·CD")
+        self.polar_drag_plot.setLabel("bottom", tr("Incidence α (°)"))
+        self.polar_drag_plot.setLabel("left", tr("L/D / 100·CD"))
         self.curve_polar_ld = self.polar_drag_plot.plot(
             [], [], pen=pg.mkPen("#6BBF4E", width=2), symbol="t", symbolSize=5, name="L/D(α)"
         )
@@ -303,8 +303,8 @@ class AnalyticsDrawer(QFrame):
         self.spanwise_plot.setBackground("#242424")
         self.spanwise_plot.showGrid(x=True, y=True, alpha=0.22)
         self.spanwise_plot.addLegend(offset=(8, 8))
-        self.spanwise_plot.setLabel("bottom", "Demi-envergure y (m)")
-        self.spanwise_plot.setLabel("left", "cl local")
+        self.spanwise_plot.setLabel("bottom", tr("Demi-envergure y (m)"))
+        self.spanwise_plot.setLabel("left", tr("cl local"))
         self.curve_spanwise_cl = self.spanwise_plot.plot(
             [], [], pen=pg.mkPen("#38BDF8", width=2), name="cl(y) croisière"
         )
@@ -545,11 +545,11 @@ class AnalyticsDrawer(QFrame):
     def _refresh_pareto_scatter(self) -> None:
         axes_mode = self.combo_axes.currentText() or "CD vs CL"
         if axes_mode == "Masse vs L/D":
-            self.pareto_plot.setLabel("bottom", "Masse Totale (kg)")
-            self.pareto_plot.setLabel("left", "Finesse (L/D)")
+            self.pareto_plot.setLabel("bottom", tr("Masse Totale (kg)"))
+            self.pareto_plot.setLabel("left", tr("Finesse (L/D)"))
         else:
-            self.pareto_plot.setLabel("bottom", "Traînée CD")
-            self.pareto_plot.setLabel("left", "Portance CL")
+            self.pareto_plot.setLabel("bottom", tr("Traînée CD"))
+            self.pareto_plot.setLabel("left", tr("Portance CL"))
 
         if not self._candidates:
             self.pareto_scatter.setData([])

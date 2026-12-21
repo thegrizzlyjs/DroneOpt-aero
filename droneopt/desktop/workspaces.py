@@ -1004,7 +1004,7 @@ class WorkspaceTopBar(QFrame):
         self.lbl_project_title.setStyleSheet("color: #E6E6E6; font-weight: 700; font-size: 12px;")
         layout.addWidget(self.lbl_project_title)
         self.preset_selector = QComboBox(self)
-        self.preset_selector.addItems(["Préréglages", *CIVIL_PRESETS])
+        self.preset_selector.addItems([tr("Préréglages"), *CIVIL_PRESETS])
         layout.addWidget(self.preset_selector)
 
         io_btn_style = (
@@ -2028,6 +2028,8 @@ class StudioWorkspaceManager(QWidget):
         else:
             self.set_workspace("Modeling")
         translate_widget_tree(self)
+        if self.top_bar.preset_selector.count() > 0 and self.top_bar.preset_selector.itemText(0) == "Préréglages":
+            self.top_bar.preset_selector.setItemText(0, tr("Préréglages"))
         if self._auto_eval_vlm_on_start:
             QTimer.singleShot(150, lambda: self.evaluate_vlm())
 

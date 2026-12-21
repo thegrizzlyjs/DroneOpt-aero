@@ -226,12 +226,18 @@ def test_startup_language_dialog_and_english_french_ui_switching(qtbot, tmp_path
             assert studio_en.top_bar.btn_open_project.text() == "Open"
             assert studio_en.top_bar.btn_save_project.text() == "Save"
             assert studio_en.top_bar.btn_run_solver.text() == "▶ Run Solver"
+            assert studio_en.top_bar.preset_selector.itemText(0) == "Presets"
+            assert studio_en.top_bar.preset_selector.itemText(1) in CIVIL_PRESETS
             assert set(studio_en.top_bar.workspace_buttons.keys()) == set(WORKSPACES)
             assert set(studio_en.analytics_drawer.profiles.buttons.keys()) == set(PROFILE_WEIGHTS.keys())
             assert studio_en.analytics_drawer.profiles.buttons["Équilibré"].text() == "Balanced"
+            assert studio_en.analytics_drawer.view_tabs.tabText(0) == "Optimization & Pareto"
+            assert studio_en.analytics_drawer.view_tabs.tabText(1) == "2D/3D VLM Polars"
             assert studio_en.outliner_editor.find_item("collection_wing").text(0) == "Main Wing Collection"
             assert studio_en.outliner_editor.find_item("Collection Aile Principale") is not None
             assert studio_en.properties_editor.btn_run_nsga2.text() == "Run NSGA-II Optimization"
+            assert "Airspeed V∞" in studio_en.properties_editor.sliders["v_cruise"].formatted_text()
+            assert "Fins & Empennage" in studio_en.properties_editor.sec_fins.toggle_btn.text()
             assert studio_en.properties_editor.set_fin_mode("Twin Fins") == "Twin Fins"
             assert studio_en.properties_editor.job_config.fins.is_twin is True
             assert studio_en.chk_slice.text() == "Slice Plane"

@@ -514,8 +514,8 @@ def translate_widget_tree(root: QWidget) -> None:
         if hasattr(widget, "_title") and hasattr(widget, "_apply_expanded_state") and hasattr(widget, "is_expanded"):
             widget._title = tr(str(widget._title))
             widget._apply_expanded_state(bool(widget.is_expanded), animate=False)
-        elif hasattr(widget, "formatted_text") and isinstance(getattr(widget, "label", None), str):
-            widget.label = tr(widget.label)
+        elif hasattr(widget, "formatted_text") and isinstance(label_val := getattr(widget, "label", None), str):
+            widget.label = tr(label_val)  # type: ignore[attr-defined]
             widget.update()
 
     _apply_one(root)

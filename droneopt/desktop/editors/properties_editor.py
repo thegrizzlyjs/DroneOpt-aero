@@ -499,9 +499,9 @@ class PropertiesEditor(QFrame):
         lbl_pm.setStyleSheet("color: #CCCCCC; font-size: 11px; font-weight: 600;")
         self.combo_propulsion_mode = QComboBox(prop_mode_card)
         self.combo_propulsion_mode.setObjectName("ComboPropulsionMode")
-        self.combo_propulsion_mode.addItem("Planeur", "none")
-        self.combo_propulsion_mode.addItem("Hélice Pusher", "propeller")
-        self.combo_propulsion_mode.addItem("Réacteur-EDF", "jet")
+        self.combo_propulsion_mode.addItem(tr("Planeur"), "none")
+        self.combo_propulsion_mode.addItem(tr("Hélice Pusher"), "propeller")
+        self.combo_propulsion_mode.addItem(tr("Réacteur-EDF"), "jet")
         self.combo_propulsion_mode.currentIndexChanged.connect(lambda _i: self._on_propulsion_mode_changed())
         pm_layout.addWidget(lbl_pm)
         pm_layout.addWidget(self.combo_propulsion_mode, stretch=1)
@@ -517,8 +517,8 @@ class PropertiesEditor(QFrame):
         )
         self.sec_prop.add_widget(self._make_slider("prop_pitch", "Pas p", 0.1524, 0.05, 0.50, 0.005, "m", decimals=3))
         self.combo_prop_model = QComboBox()
-        self.combo_prop_model.addItem("Disque de Froude", "froude")
-        self.combo_prop_model.addItem("BEMT · polaire analytique", "bemt")
+        self.combo_prop_model.addItem(tr("Disque de Froude"), "froude")
+        self.combo_prop_model.addItem(tr("BEMT · polaire analytique"), "bemt")
         self.combo_prop_model.currentIndexChanged.connect(lambda _i: self._on_control_edited())
         self.sec_prop.add_widget(self.combo_prop_model)
         self.combo_prop_blades = QComboBox()
@@ -1144,14 +1144,14 @@ class PropertiesEditor(QFrame):
         if endur is not None and math.isfinite(float(endur)):
             parts.append(f"Auto={float(endur):.1f} min")
         txt = " | ".join(parts) if parts else "VLM calculé"
-        self.lbl_vlm_summary.setText(f"VLM : {txt}")
-        self.lbl_vlm_readouts.setText(f"VLM : {txt}")
+        self.lbl_vlm_summary.setText(tr(f"VLM : {txt}"))
+        self.lbl_vlm_readouts.setText(tr(f"VLM : {txt}"))
         if mass is not None and math.isfinite(float(mass)):
-            self.lbl_total_mass.setText(f"Masse totale : {float(mass):.3f} kg")
+            self.lbl_total_mass.setText(tr(f"Masse totale : {float(mass):.3f} kg"))
         if sm is not None and math.isfinite(float(sm)):
             sm_val = float(sm)
             color = "#6BBF4E" if 3.0 <= sm_val <= 15.0 else ("#E87D0D" if 0.0 <= sm_val <= 20.0 else "#E05252")
-            self.lbl_static_margin.setText(f"Marge statique SM : {sm_val:.2f} %")
+            self.lbl_static_margin.setText(tr(f"Marge statique SM : {sm_val:.2f} %"))
             self.lbl_static_margin.setStyleSheet(
                 f"color: {color}; font-weight: 700; font-size: 11px; padding: 1px 4px;"
             )
@@ -1665,29 +1665,29 @@ class PropertiesEditor(QFrame):
             mdot = self._job.jet.static_mass_flow_kg_s(rho)
             self.lbl_jet_perf.setText(f"V_e = {ve:.0f} m/s | ṁ = {mdot:.3f} kg/s | T_net = {t_net:.1f} N")
         else:
-            self.lbl_jet_perf.setText("Réacteur : inactif")
+            self.lbl_jet_perf.setText(tr("Réacteur : inactif"))
 
         try:
             pf = planform(decode(self._job.start(), self._job.param_mode, self._job.mission))
             if self._job.tail.enabled:
                 tp = self._job.tail.mass_properties(pf)
                 self.lbl_tail_mass.setText(
-                    f"Queue : {tp['mass_kg'] * 1e3:.0f} g | f = {self._job.tail.fineness_ratio():.1f}"
+                    tr(f"Queue : {tp['mass_kg'] * 1e3:.0f} g | f = {self._job.tail.fineness_ratio():.1f}")
                 )
             else:
-                self.lbl_tail_mass.setText("Queue : inactive")
+                self.lbl_tail_mass.setText(tr("Queue : inactive"))
 
             mass = self._compute_live_mass_cg(pf)
             x_cg = mass.x_cg
             x_np_est = float(pf.x_mac_le + 0.25 * pf.mac)
             sm_pct = float((x_np_est - x_cg) / max(pf.mac, 1e-6) * 100.0)
-            self.lbl_total_mass.setText(f"Masse totale : {mass.total_mass:.3f} kg")
+            self.lbl_total_mass.setText(tr(f"Masse totale : {mass.total_mass:.3f} kg"))
             cg_text = f"X {x_cg * 1e3:.1f} mm"
             if detailed:
                 cg_text += f" · Y {mass.y_cg * 1e3:.1f} mm · Z {mass.z_cg * 1e3:.1f} mm"
-            self.lbl_xcg.setText(f"Centre de gravité · {cg_text}")
+            self.lbl_xcg.setText(tr(f"Centre de gravité · {cg_text}"))
             color = "#6BBF4E" if 3.0 <= sm_pct <= 8.0 else ("#E87D0D" if 0.0 <= sm_pct <= 12.0 else "#E05252")
-            self.lbl_static_margin.setText(f"Marge statique SM : {sm_pct:.2f} %")
+            self.lbl_static_margin.setText(tr(f"Marge statique SM : {sm_pct:.2f} %"))
             self.lbl_static_margin.setStyleSheet(
                 f"color: {color}; font-weight: 700; font-size: 11px; padding: 1px 4px;"
             )
