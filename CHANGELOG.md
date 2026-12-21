@@ -1,5 +1,11 @@
 # Historique de DroneOPT
 
+## 1.0.2
+
+- Correction du détachement de l’hélice propulsive sur l’architecture *Twin-Boom* dans l’onglet `CFD Tunnel` lors de l’activation du plan de coupe : lecture de `case_metadata.json`, transmission de `x_te_root`, `tail` et `propeller_cfg` à `load_flow_results` / `attach_propeller_mesh`, liaison de l’acteur hélice à l’Outliner et réapplication des couches actives (`plan de coupe`, `streamlines`, `iso-surface`).
+- Correction de l’échelle des lignes de courant (*streamlines*) et du plan de coupe sur les candidats audités dans `CFD Tunnel` : priorité à `mesh_surface` (avec union de l’hélice et garde-fou farfield) dans `_active_scene_bounds()`, découpage local `clip_box` préservant les scalaires pour la coupe CFD, pas d’intégration RK45 affinés et utilisation de `_reference_scene_bounds()` pour les particules et barres d’outils.
+- Ajout d’un sélecteur de langue modal au démarrage (`Français` / `English`, persisté dans `WorkspaceState.language`, surchargeable via `--lang` / `DRONEOPT_LANG`, non bloquant en mode headless) et couche i18n complète couvrant la TopBar, l’Outliner, `PropertiesEditor`, `AnalyticsDrawer`, `TimelineEditor`, `CFD Tunnel`, `CfdBatchDrawer`, `SolverSetupDialog` et les widgets personnalisés (`CollapsibleSection`, `StudioDragSlider`, `ProfileSelectorBar`).
+
 ## 1.0.1
 
 - Restauration de la physique aérodynamique des lignes de courant dans le Studio (vortex lié suivant la flèche du quart de corde et le dièdre réel, correction du signe des tourbillons marginaux pour produire un vrai *downwash* aval et l'enroulement aux bouts d'aile/winglets, grille `32×40×24`, largeur par défaut du Peigne à `0.95` et test unitaire physique dédié).
